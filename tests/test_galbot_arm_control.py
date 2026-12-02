@@ -26,10 +26,10 @@ class FakeBackend:
         self.events.append(("read", arm))
         return self.pose
 
-    def send_pose(self, arm, pose, verify_current):
+    def send_pose(self, arm, current, linear, angular, verify_current):
         """Capture only the current bounded target and optionally fail the native write."""
         verify_current()
-        self.events.append(("pose", arm, pose))
+        self.events.append(("pose", arm, arms.pose_target(current, linear, angular)))
         if self.fail_send:
             raise RuntimeError("native pose failure")
 
@@ -42,6 +42,9 @@ class FakeBackend:
         verify_current()
         self.events.append(("tool", arm, rate))
 
+    def hold_tool(self, arm):
+        """Simulate releasing a closing trigger, which needs no new command."""
+
 
 class ArmTest(unittest.TestCase):
     """Check pose math, feedback validity, small steps, hold, and grasp preservation."""
@@ -51,11 +54,11 @@ class ArmTest(unittest.TestCase):
         root_half = math.sqrt(0.5)
         pose = (0.4, 0.2, 0.8, 0, 0, root_half, root_half)
         moved = arms.pose_target(pose, (0.02, 0, 0), protocol.ZERO3)
-        self.assertAlmostEqual(moved[0], 0.405)
+        self.assertAlmostEqual(moved[0], 0.402)
         self.assertEqual(moved[1:], pose[1:])
         rotated = arms.pose_target(pose, protocol.ZERO3, (math.radians(5), 0, 0))
         self.assertEqual(rotated[:3], pose[:3])
-        half = math.radians(1.25) / 2
+        half = math.radians(0.5) / 2
         self.assertAlmostEqual(rotated[3], root_half * math.sin(half))
         self.assertAlmostEqual(rotated[4], root_half * math.sin(half))
         self.assertAlmostEqual(math.hypot(*rotated[3:]), 1.0)
@@ -94,6 +97,9 @@ class ArmTest(unittest.TestCase):
         steady[0] += 1
         driver.drive(cmd, lambda: None)
         self.assertEqual(fake.events[1], fake.events[4])
+        self.assertEqual([event[0] for event in fake.events].count("tool"), 1)
+        steady[0] = arms.GRIPPER_UPDATE_NS
+        driver.drive(cmd, lambda: None)
         driver.drive(cmd.stopped(), lambda: None)
         driver.stop()
         self.assertEqual(fake.events[-1], ("hold", protocol.ARM_RIGHT))
@@ -146,6 +152,225 @@ class ArmTest(unittest.TestCase):
         self.assertIsNone(arms.gripper_target(0.0, -0.01, 0.0, 0.1))
         with self.assertRaises(RuntimeError):
             arms.gripper_target(float("nan"), 0.01, 0.0, 0.1)
+
+
+class NativeArmRobot:
+    """Expose the native SDK's selected-arm methods and capture exact attempted writes."""
+
+    def __init__(self):
+        """Keep deterministic, fresh readings with no movement requested by construction."""
+        self.writes = []
+        self.joint_names = []
+        self.ns = 2_000_000_000
+        self.pose = (0.4, 0.2, 1.0, 0, 0, 0, 1)
+        self.torso = (0.1, 0, 0.9, 0, 0, 0, 1)
+        self.position = 0.0
+        self.transform_age = 0
+        self.gripper = SimpleNamespace(timestamp_ns=self.ns, width=0.05, is_moving=False)
+        self.fail = set()
+        self.switch_hook = lambda: None
+
+    def switch_controller(self, controller):
+        """Trace a scoped switch and allow a slow-management clock simulation."""
+        self.writes.append(("switch", controller))
+        self.switch_hook()
+        return "fault" if "switch" in self.fail else "ok"
+
+    def start_controller(self, group):
+        """Trace a restart for exactly the selected arm."""
+        self.writes.append(("start", group))
+        return "fault" if "start" in self.fail else "ok"
+
+    def stop_controller(self, group):
+        """Trace the MCU hold separately from task cancellation."""
+        self.writes.append(("stop", group))
+        return "fault" if "stop" in self.fail else "ok"
+
+    def publish_target(self, native):
+        """Record the raw task map, with a per-action failure status."""
+        task = next(iter(native.target_task_trajectory_map.values()))
+        action = "clear" if task.target_config.target_type == 2 else "pose"
+        self.writes.append((action, native))
+        return "fault" if action in self.fail else "ok"
+
+    def get_joint_states(self, joint_names):
+        """Return each requested joint and a fresh timestamp."""
+        self.joint_names.append(joint_names)
+        return [SimpleNamespace(joint_name=name, position=self.position, timestamp_ns=self.ns)
+                for name in joint_names]
+
+    def get_transform(self, source, frame, when, timeout):
+        """Return torso or TCP feedback in the expected physical base reference."""
+        if (source, when, timeout) != ("base_link", 0, arms.FEEDBACK_TIMEOUT_MS):
+            raise AssertionError("wrong transform reference")
+        return (self.torso if frame == "torso_base_link" else self.pose,
+                self.ns - self.transform_age)
+
+    def get_gripper_state(self, end_effector):
+        """Check tool scope and return fresh measured aperture."""
+        if end_effector not in ("left_gripper", "right_gripper"):
+            raise AssertionError(end_effector)
+        return self.gripper
+
+    def set_gripper_command(self, end_effector, width, velocity, effort, is_blocking):
+        """Trace the selected aperture, rate, effort and native blocking argument."""
+        self.writes.append(("grip", end_effector, width, velocity, effort, is_blocking))
+        return "fault" if "grip" in self.fail else "ok"
+
+
+def fake_sdk():
+    """Construct a minimal mirror of the native SDK classes used by the arm backend."""
+    names = ("Header", "Point", "Quaternion", "Pose", "FrameTriad", "TaskCommand",
+             "TargetConfig", "TargetTaskTrajectory", "SingoriXTarget")
+    types = {name: SimpleNamespace for name in names}
+    return SimpleNamespace(**types, ControlStatus=SimpleNamespace(SUCCESS="ok"),
+                           TARGET_TYPE_CLEAR=2, TARGET_TYPE_PROVERRIDE=14,
+                           TARGET_DATA_FRAME_POSE=16,
+                           TargetSampling=SimpleNamespace(TARGET_SAMPLING_S_CURVE_PROFILE=5))
+
+
+class PvtPoseBackendTest(unittest.TestCase):
+    """Exercise the real native adapter using the SDK mirror and measured feedback."""
+
+    def setUp(self):
+        """Build a motion-less adapter; no SDK calls occur until deliberate input."""
+        self.robot = NativeArmRobot()
+        self.sdk = fake_sdk()
+        self.backend = arms.PvtPoseBackend(self.robot, self.sdk, lambda: self.robot.ns)
+        self.now = 0
+        self.driver = arms.ArmController(
+            self.robot, self.sdk, lambda: self.now, backend_factory=lambda *_: self.backend
+        )
+
+    def move(self, arm, gripper=0.0):
+        """Apply a deliberate positive base-X arm request or optional trigger."""
+        self.driver.drive(protocol.Command(
+            1, protocol.MODE_ARM, arm, True, linear=(0.02, 0, 0), gripper=gripper
+        ), lambda: None)
+
+    def test_target_contains_only_selected_native_pose_task(self):
+        """One arm's mount pose is the only scope in the exact SDK trajectory mirror."""
+        self.assertEqual(self.robot.writes, [])
+        for arm, side in arms.SIDE_NAMES.items():
+            with self.subTest(side=side):
+                self.robot.writes.clear()
+                self.move(arm)
+                self.assertEqual(self.robot.writes[0], ("switch", f"{side}_pvt_pose_ctrl"))
+                _, native = self.robot.writes[1]
+                task = native.target_task_trajectory_map[side]
+                self.assertEqual(list(native.target_task_trajectory_map), [side])
+                self.assertFalse(hasattr(native, "target_group_trajectory_map"))
+                self.assertEqual(task.group_names, [side])
+                self.assertEqual(task.subtask_names, [f"{side}_end_effector_mount_link"])
+                self.assertEqual(task.target_config.target_type, 14)
+                self.assertEqual(task.target_config.target_data, 16)
+                self.assertEqual(task.target_config.target_sampling, 5)
+                cmd, = task.task_commands
+                self.assertEqual(cmd.time_from_start_s, arms.POSE_DURATION)
+                triad, = cmd.subtask_commands
+                self.assertEqual((triad.header.frame_id, triad.reference_frame_id),
+                                 ("base_link", "base_link"))
+                self.assertEqual(triad.body_frame_id, f"{side}_end_effector_mount_link")
+                self.assertAlmostEqual(triad.pose.position.x, 0.402)
+                self.assertEqual(triad.pose.orientation.w, 1)
+                self.assertEqual(self.robot.joint_names[-1],
+                                 [f"{side}_joint{i}" for i in range(1, 8)])
+                self.driver.stop()
+                self.assertEqual(self.robot.writes[-2], ("stop", side))
+                clear = self.robot.writes[-1][1].target_task_trajectory_map
+                self.assertEqual(list(clear), [side])
+                self.assertEqual(clear[side].target_config.target_type, 2)
+
+    def test_resume_clears_prior_task_then_starts_same_group(self):
+        """A released arm restarts only after its previous target received scoped cleanup."""
+        self.move(protocol.ARM_LEFT)
+        self.driver.stop()
+        self.move(protocol.ARM_LEFT)
+        self.assertEqual([event[0] for event in self.robot.writes],
+                         ["switch", "pose", "stop", "clear", "start", "pose"])
+        self.assertEqual(self.robot.writes[-2], ("start", "left_arm"))
+
+    def test_management_deadline_expires_before_target_publish(self):
+        """A switch that consumes the source-time budget can only lead to hold and CLEAR."""
+        self.robot.switch_hook = lambda: setattr(self, "now", protocol.COMMAND_TIMEOUT_NS)
+
+        def verify_current():
+            """Use a controlled elapsed clock to enforce the original input deadline."""
+            if self.now >= protocol.COMMAND_TIMEOUT_NS:
+                raise RuntimeError("expired")
+
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True,
+                               linear=(0.02, 0, 0))
+        with self.assertRaisesRegex(RuntimeError, "expired"):
+            self.driver.drive(cmd, verify_current)
+        self.driver.stop()
+        self.assertEqual([event[0] for event in self.robot.writes], ["switch", "stop", "clear"])
+
+    def test_bad_feedback_stops_before_switch_and_rejected_target_is_never_sent(self):
+        """Old, out-of-bound, or implausible feedback is rejected without commands."""
+        invalid = (
+            ("position", 4.0),
+            ("transform_age", protocol.COMMAND_TIMEOUT_NS),
+            ("pose", (1.2, 0, 0.9, 0, 0, 0, 1)),
+        )
+        for field, value in invalid:
+            with self.subTest(field=field):
+                previous = getattr(self.robot, field)
+                setattr(self.robot, field, value)
+                with self.assertRaises(RuntimeError):
+                    self.move(protocol.ARM_LEFT)
+                self.driver.stop()
+                setattr(self.robot, field, previous)
+        self.assertEqual(self.robot.writes, [])
+
+    def test_stop_and_clear_are_attempted_even_when_other_operation_fails(self):
+        """Cleanup reports failures but attempts both operations and preserves retry state."""
+        self.move(protocol.ARM_RIGHT)
+        for action in ("stop", "clear"):
+            with self.subTest(action=action):
+                self.robot.fail = {action}
+                with self.assertRaises(RuntimeError):
+                    self.driver.stop()
+                self.assertEqual([event[0] for event in self.robot.writes[-2:]],
+                                 ["stop", "clear"])
+        self.robot.fail.clear()
+        self.driver.stop()
+        self.assertEqual([event[0] for event in self.robot.writes[-2:]], ["stop", "clear"])
+
+    def test_gripper_open_freezes_measured_width_but_closing_and_idle_preserve_grasp(self):
+        """Release freezes only our opening and does not reset existing effort or close goals."""
+        self.robot.gripper.width = 0.1
+        self.robot.gripper.effort = 100.0
+        self.driver.stop()
+        self.assertEqual(self.robot.writes, [])
+        self.robot.gripper.width = 0.05
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True, gripper=0.01)
+        self.driver.drive(cmd, lambda: None)
+        _, endpoint, target, velocity, effort, blocking = self.robot.writes[-1]
+        self.assertEqual((endpoint, velocity, effort, blocking),
+                         ("right_gripper", 0.01, arms.GRIPPER_EFFORT, False))
+        self.assertAlmostEqual(target, 0.0525)
+        self.robot.gripper.width = 0.051
+        self.robot.gripper.is_moving = True
+        self.driver.stop()
+        self.assertEqual(self.robot.writes[-1],
+                         ("grip", "right_gripper", 0.051, 0.01, arms.GRIPPER_EFFORT, False))
+        self.robot.gripper.is_moving = False
+        close = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True, gripper=-0.01)
+        self.driver.drive(close, lambda: None)
+        self.assertAlmostEqual(self.robot.writes[-1][2], 0.0485)
+        self.driver.stop()
+        self.assertEqual(len(self.robot.writes), 3)
+
+    def test_gripper_freeze_is_attempted_if_arm_hold_fails(self):
+        """A pose cleanup error cannot bypass cancellation of an outstanding jaw opening."""
+        self.move(protocol.ARM_LEFT, gripper=0.01)
+        self.robot.fail = {"stop"}
+        with self.assertRaises(RuntimeError):
+            self.driver.stop()
+        self.assertEqual([event[0] for event in self.robot.writes[-3:]],
+                         ["stop", "clear", "grip"])
+        self.assertEqual(self.robot.writes[-1][1:3], ("left_gripper", 0.05))
 
 
 if __name__ == "__main__":

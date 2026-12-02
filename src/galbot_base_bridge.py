@@ -178,10 +178,10 @@ def check_sdk_watchdog(session, last_received_ns, last_motion_ns, now_ns):
         raise RuntimeError("银河 SDK 指令输入超时。请重启遥控入口。")
 
 
-def newest_command(connection, first_packet, ready_ns):
+def newest_command(connection, first_packet, ready_ns, previous=None):
     """Drain a bounded IPC batch and retain cancellation and epoch boundaries."""
     packet = first_packet
-    batch = PacketBatch()
+    batch = PacketBatch(previous)
     connection.setblocking(False)
     try:
         for _ in range(256):
@@ -220,7 +220,7 @@ def serve_sdk(connection, session, clock=time.monotonic_ns):
                 continue
             if not packet:
                 return
-            latest = newest_command(connection, packet, ready_ns)
+            latest = newest_command(connection, packet, ready_ns, gate.last)
             now_ns = clock()
             check_sdk_watchdog(session, last_received_ns, last_motion_ns, now_ns)
             if latest is None:
@@ -397,7 +397,10 @@ class BaseBridge:
     def _send(self, command, sample_ns):
         """Route to the SDK process or log the dry-run result behind the same epoch barrier."""
         if self._worker is not None:
-            self._worker.send(command, sample_ns or 0, sample_ns is not None)
+            if sample_ns is None:
+                self._worker.send(command.stopped(), 0, False)
+            else:
+                self._worker.send(command, sample_ns, True)
             return
         self._dry_gate.observe(command)
         if sample_ns is None:

@@ -143,8 +143,8 @@ def unpack(packet):
         raise ValueError("SDK 遥控授权标志无效")
     cmd = validate(Command(epoch, mode, arm, bool(enabled), bool(rotation), bool(precision))
                    .with_speeds(values))
-    if not live and (sent_ns != 0 or cmd.moving):
-        raise ValueError("仅取消的 SDK 心跳不能包含来源时间或运动")
+    if not live and (sent_ns != 0 or cmd.enabled):
+        raise ValueError("仅取消的 SDK 心跳不能包含来源时间或授权")
     return sent_ns, cmd, bool(live)
 
 
@@ -183,10 +183,11 @@ class CommandGate:
 
 
 class PacketBatch:
-    """Coalesce one epoch without losing partial releases or synthesizing a rearm zero."""
+    """Coalesce packets without losing cancellation, partial releases, or fresh zero evidence."""
 
-    def __init__(self):
-        """Start with no usable packet or zero evidence."""
+    def __init__(self, previous=None):
+        """Start without candidates, retaining the previous processed route for order checks."""
+        self.previous = previous
         self.latest = None
         self.zero_ns = None
         self.last_sample_ns = None
@@ -195,15 +196,14 @@ class PacketBatch:
         self.crossed_arm_boundary = False
 
     def add(self, sample_ns, command, live):
-        """Use only the latest epoch and remember its actual zero sample and zero axes."""
-        if self.latest is not None:
-            _, previous = self.latest
-            verify_order(previous, command)
-            if command.epoch != previous.epoch:
-                self.crossed_arm_boundary |= MODE_ARM in (previous.mode, command.mode)
-                self.zero_ns = None
+        """Keep cancellation across epochs, plus zero axes across compatible BASE epochs."""
+        verify_order(self.previous, command)
+        if self.previous is not None and command.epoch != self.previous.epoch:
+            if MODE_ARM in (self.previous.mode, command.mode):
+                self.crossed_arm_boundary = True
                 self.stopped = None
-                self.cancel = False
+            self.zero_ns = None
+        self.previous = command
         if live:
             if self.last_sample_ns is not None and sample_ns < self.last_sample_ns:
                 raise ValueError("SDK 遥控采样时间倒退")
@@ -219,7 +219,7 @@ class PacketBatch:
             self.zero_ns = sample_ns
 
     def result(self):
-        """Preserve stops from the current epoch while retaining only its latest nonzero values."""
+        """Use the latest route and speeds behind latched cancellation and partial stops."""
         if self.latest is None:
             return None
         sample_ns, command = self.latest

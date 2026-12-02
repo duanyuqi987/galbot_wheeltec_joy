@@ -48,6 +48,8 @@ class ProtocolTest(unittest.TestCase):
             protocol.unpack(protocol.pack(0, cmd, False))
         with self.assertRaises(ValueError):
             protocol.unpack(protocol.pack(12, cmd.stopped(), False))
+        with self.assertRaises(ValueError):
+            protocol.unpack(protocol.pack(0, replace(cmd, body=protocol.ZERO4), False))
         self.assertEqual(protocol.unpack(protocol.pack(0, cmd.stopped(), False)),
                          (0, cmd.stopped(), False))
 
@@ -111,6 +113,31 @@ class ProtocolTest(unittest.TestCase):
         latest = replace(cmd, enabled=True, linear=(0.01, 0, 0))
         batch.add(13, latest, True)
         self.assertEqual(batch.result(), (0, cmd, None, False, False))
+
+    def test_cancel_survives_a_queued_base_epoch_change(self):
+        """An input fault in a drained batch cannot be overwritten by newer BASE motion."""
+        cancel = protocol.Command(10)
+        batch = protocol.PacketBatch()
+        batch.add(0, cancel, False)
+        moving = protocol.Command(11, enabled=True, body=(0.20, 0, 0, 0))
+        batch.add(100, moving, True)
+        self.assertEqual(batch.result(), (0, moving.stopped(), None, False, False))
+
+    def test_partial_base_stop_survives_epoch_while_other_axis_continues(self):
+        """A BASE shoulder edge preserves an earlier waist stop without stopping height."""
+        before = protocol.Command(10, enabled=True, body=(0.2, 0, 0.01, 0))
+        newer = replace(before, epoch=11, body=(0, 0.10, 0.01, 0))
+        batch = protocol.PacketBatch()
+        batch.add(100, before, True)
+        batch.add(101, newer, True)
+        self.assertEqual(batch.result(), (101, replace(newer, body=(0, 0, 0.01, 0)),
+                                          None, True, False))
+
+    def test_previous_batch_epoch_is_enforced_before_coalescing(self):
+        """A newer packet cannot hide rollback relative to an already processed batch."""
+        batch = protocol.PacketBatch(protocol.Command(5))
+        with self.assertRaisesRegex(ValueError, "epoch"):
+            batch.add(100, protocol.Command(4), True)
 
     def test_hard_caps_remain_hard_when_source_rounds_over_boundary(self):
         """A representational overshoot is projected back, never passed to the SDK."""
