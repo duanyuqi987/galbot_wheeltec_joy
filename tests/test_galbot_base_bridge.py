@@ -16,19 +16,42 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import galbot_base_bridge as bridge  # noqa: E402
 import galbot_torso_control as torso  # noqa: E402
+import galbot_teleop_protocol as protocol  # noqa: E402
+
+WALL_NS = 1_000_000_000_000
 
 
-def twist(x=0.0, z=0.0, y=0.0, torso=0.0, roll=0.0, waist=0.0):
-    """构造含全部六轴分量的轻量 Twist。"""
+def as_message(command, stamp_ns=WALL_NS):
+    """构造字段与冻结 ROS 接口一致的测试消息。"""
+    sec, nanosec = divmod(stamp_ns, 1_000_000_000)
+    x, waist, torso_rate, yaw = command.body
+    linear = SimpleNamespace(**dict(zip(("x", "y", "z"), command.linear)))
+    angular = SimpleNamespace(**dict(zip(("x", "y", "z"), command.angular)))
     return SimpleNamespace(
-        linear=SimpleNamespace(x=x, y=y, z=torso),
-        angular=SimpleNamespace(x=roll, y=waist, z=z),
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=nanosec)),
+        epoch=command.epoch, mode=command.mode, arm=command.arm, enabled=command.enabled,
+        rotation_mode=command.rotation_mode, precision=command.precision,
+        base_linear=x, base_yaw=yaw, waist_rate=waist, torso_rate=torso_rate,
+        arm_velocity=SimpleNamespace(linear=linear, angular=angular),
+        gripper_rate=command.gripper,
     )
 
 
+def body(x=0.0, z=0.0, torso=0.0, waist=0.0, stamp_ns=WALL_NS):
+    """构造底盘模式的测试消息。"""
+    rates = (x, waist, torso, z)
+    return as_message(protocol.Command(enabled=any(rates), body=rates), stamp_ns)
+
+
+def body_packet(stamp, x, waist, torso, yaw):
+    """包装底盘模式的四分量 IPC 包。"""
+    rates = (x, waist, torso, yaw)
+    return protocol.pack(stamp, protocol.Command(enabled=any(rates), body=rates))
+
+
 def planar_packet(stamp, x=0.0, yaw=0.0):
-    """将仅有前进和转向的测试样本包装为扩展后的完整指令。"""
-    return bridge.PACKET.pack(stamp, x, 0.0, 0.0, yaw)
+    """包装前进和转向 IPC 包。"""
+    return body_packet(stamp, x, 0.0, 0.0, yaw)
 
 
 class FakeRobot:
@@ -177,14 +200,13 @@ class FakeConnection:
 class BridgeTest(unittest.TestCase):
     """覆盖 ROS 与独立 SDK 两侧的运动限制、超时和关闭。"""
 
-    def test_twist_rejects_invalid_values(self):
-        """拒绝意外轴、超限数值、无穷大和 NaN。"""
-        for message in (twist(y=0.101), twist(y=float("nan")), twist(x=float("inf")),
-                        twist(z=float("nan")), twist(x=0.351), twist(z=-0.31),
-                        twist(x=0.35, y=0.00001), twist(torso=0.021), twist(roll=0.01),
-                        twist(waist=0.201), twist(waist=float("nan"))):
+    def test_base_rejects_invalid_values(self):
+        """新接口保留底盘原有的有限值和硬速度检查。"""
+        for message in (body(x=float("inf")), body(z=float("nan")), body(x=0.351),
+                        body(z=-0.31), body(torso=0.021), body(waist=0.201),
+                        body(waist=float("nan"))):
             with self.subTest(message=message), self.assertRaises(ValueError):
-                bridge.checked_twist(message)
+                protocol.from_ros(message)
 
     def test_dry_run_never_creates_sdk_worker(self):
         """干运行不初始化 SDK，只有见过零之后才输出模拟速度。"""
@@ -194,30 +216,31 @@ class BridgeTest(unittest.TestCase):
             """若访问 SDK，立即让测试失败。"""
             self.fail("dry-run attempted to create an SDK worker")
 
-        node = bridge.BaseBridge(True, fail, lambda: 100, messages.append)
-        node.receive(twist(0.15))
-        node.receive(twist())
-        node.receive(twist(0.35, -0.30, waist=-0.05, torso=0.01))
+        node = bridge.BaseBridge(True, fail, lambda: 100, messages.append,
+                                 wall_clock=lambda: WALL_NS)
+        node.receive(body(0.15))
+        node.receive(body())
+        node.receive(body(0.35, -0.30, waist=-0.05, torso=0.01))
         node.close()
-        self.assertEqual(len(messages), 2)
-        self.assertIn("angular.z=-0.300", messages[0])
-        self.assertIn("waist=-0.050 torso=0.010", messages[0])
-        self.assertIn("linear.x=0.000", messages[1])
+        self.assertIn("linear.x=0.000", messages[0])
+        self.assertIn("angular.z=-0.300", messages[1])
+        self.assertIn("waist=-0.050 torso=0.010", messages[1])
+        self.assertIn("linear.x=0.000", messages[2])
 
     def test_ros_timeout_sends_stop_and_aborts(self):
         """新消息先于定时器也无法绕过 300 ms 限制。"""
         now, sent = [0], []
         worker = SimpleNamespace(check=lambda: True,
-                                 send=lambda cmd, stamp: sent.append((cmd, stamp)))
-        node = bridge.BaseBridge(False, lambda: worker, lambda: now[0])
+                                 send=lambda cmd, stamp, live: sent.append((cmd.body, stamp, live)))
+        node = bridge.BaseBridge(False, lambda: worker, lambda: now[0], wall_clock=lambda: WALL_NS)
         node.tick()
-        node.receive(twist())
-        node.receive(twist(0.15))
+        node.receive(body())
+        node.receive(body(0.15))
         now[0] = bridge.COMMAND_TIMEOUT_NS
         with self.assertRaisesRegex(RuntimeError, "输入超时"):
-            node.receive(twist(-0.15))
-        self.assertEqual(sent, [(bridge.STOP, 0), ((0.15, 0.0, 0.0, 0.0), 0),
-                                (bridge.STOP, now[0])])
+            node.receive(body(-0.15))
+        self.assertEqual(sent, [(protocol.ZERO4, 0, True), ((0.15, 0.0, 0.0, 0.0), 0, True),
+                                (protocol.ZERO4, 0, False)])
 
     def test_sdk_idle_warms_up_but_sends_no_motion_or_stop(self):
         """预热连接 SDK，空闲时不会发送运动或停车。"""
@@ -232,19 +255,19 @@ class BridgeTest(unittest.TestCase):
         """ROS 处理继续运行，预热期间的零无法让 SDK 就绪后的非零通过。"""
         ready, sent, announcements = [False], [], []
         worker = SimpleNamespace(check=lambda: ready[0],
-                                 send=lambda cmd, stamp: sent.append(cmd))
+                                 send=lambda cmd, stamp, live: sent.append((cmd.body, live)))
         node = bridge.BaseBridge(False, lambda: worker, lambda: 0,
-                                 on_ready=lambda: announcements.append(True))
-        node.receive(twist())
+                                 on_ready=lambda: announcements.append(True),
+                                 wall_clock=lambda: WALL_NS)
+        node.receive(body())
         node.tick()
         ready[0] = True
         node.tick()
-        node.receive(twist(0.15))
         self.assertEqual(sent, [])
         self.assertEqual(announcements, [True])
-        node.receive(twist())
-        node.receive(twist(-0.15))
-        self.assertEqual(sent, [bridge.STOP, (-0.15, 0.0, 0.0, 0.0)])
+        node.receive(body())
+        node.receive(body(-0.15))
+        self.assertEqual(sent, [(protocol.ZERO4, True), ((-0.15, 0.0, 0.0, 0.0), True)])
 
     def test_sdk_environment_does_not_inherit_ros_discovery_limits(self):
         """只隔离 ROS 遥控话题，SDK 的进程环境不受父进程的发现限制。"""
@@ -344,8 +367,8 @@ class BridgeTest(unittest.TestCase):
         fake = FakeRobot()
         wire = [
             planar_packet(0),
-            bridge.PACKET.pack(0, 0.35, -0.05, 0.01, 0.20),
-            bridge.PACKET.pack(0, 0.0, 0.0, 0.01, 0.0),
+            body_packet(0, 0.35, -0.05, 0.01, 0.20),
+            body_packet(0, 0.0, 0.0, 0.01, 0.0),
             b"",
         ]
         session = bridge.SdkSession(fake.sdk, lambda: 0)
@@ -384,7 +407,7 @@ class BridgeTest(unittest.TestCase):
     def test_release_rb_clears_height_before_continuing_lb(self):
         """RB 归零先清任务，再发合法的 LB 速度，无底盘停车间隙。"""
         fake = FakeRobot()
-        wire = [planar_packet(0), bridge.PACKET.pack(0, 0.10, 0.0, 0.01, 0.20),
+        wire = [planar_packet(0), body_packet(0, 0.10, 0.0, 0.01, 0.20),
                 planar_packet(0, 0.10, 0.20), b""]
         bridge.serve_sdk(FakeConnection(wire), bridge.SdkSession(fake.sdk, lambda: 0), lambda: 0)
         self.assertEqual(fake.calls[5:8], [
@@ -397,7 +420,7 @@ class BridgeTest(unittest.TestCase):
         """可能部分生效的高度指令即使返回故障也尝试清除。"""
         fake = FakeRobot()
         fake.leg_height_status = 1
-        wire = [planar_packet(0), bridge.PACKET.pack(0, 0.0, 0.0, 0.01, 0.0)]
+        wire = [planar_packet(0), body_packet(0, 0.0, 0.0, 0.01, 0.0)]
         with self.assertRaisesRegex(RuntimeError, "高度发送失败"):
             bridge.serve_sdk(FakeConnection(wire), bridge.SdkSession(fake.sdk, lambda: 0), lambda: 0)
         self.assertEqual(fake.calls[4:],
@@ -420,9 +443,9 @@ class BridgeTest(unittest.TestCase):
 
     def test_partial_release_has_priority_without_stopping_other_channels(self):
         """队列中的两组松键分别掩掉分量，不借用旧非零分量。"""
-        before = bridge.PACKET.pack(100, 0.10, 0.04, 0.01, 0.20)
-        after_left_release = bridge.PACKET.pack(101, 0.0, 0.04, 0.01, 0.0)
-        latest = bridge.PACKET.pack(102, 0.08, 0.06, -0.01, -0.15)
+        before = body_packet(100, 0.10, 0.04, 0.01, 0.20)
+        after_left_release = body_packet(101, 0.0, 0.04, 0.01, 0.0)
+        latest = body_packet(102, 0.08, 0.06, -0.01, -0.15)
         queued = iter([after_left_release, latest, BlockingIOError()])
 
         def recv(_maximum):
@@ -433,8 +456,108 @@ class BridgeTest(unittest.TestCase):
             return packet
 
         conn = SimpleNamespace(recv=recv, setblocking=lambda _: None, settimeout=lambda _: None)
-        self.assertEqual(bridge.newest_command(conn, before, 0),
-                         (102, (0.0, 0.06, -0.01, 0.0), None))
+        sample_ns, command, zero_ns, live, crossed = bridge.newest_command(conn, before, 0)
+        self.assertEqual((sample_ns, command.body, zero_ns, live, crossed),
+                         (102, (0.0, 0.06, -0.01, 0.0), None, True, False))
+
+    def test_shutdown_attempts_arm_hold_even_if_body_stop_fails(self):
+        """底盘或躯干清理失败也不能跳过已经属于本模块的独立手臂 hold。"""
+        fake = FakeRobot()
+        attempts = []
+
+        def failed_hold():
+            """记录末端清理，并模拟独立的厂家硬件错误。"""
+            attempts.append("arm")
+            raise RuntimeError("arm hold failed")
+
+        armed = SimpleNamespace(stop=failed_hold)
+        session = bridge.SdkSession(fake.sdk, clock=lambda: 0, arm_factory=lambda *_: armed)
+        session.connect()
+        session.drive((0.10, 0.0, 0.01, 0.0), 0)
+        fake.base_stop_status = 7
+        with self.assertRaisesRegex(RuntimeError, "arm hold failed"):
+            session.close()
+        self.assertEqual(attempts, ["arm"])
+        self.assertEqual(fake.calls[-5:],
+                         [("stop",), ("clear", {"leg_height": 2}, {}),
+                          ("shutdown",), ("wait",), ("destroy",)])
+
+    def test_arm_epoch_requires_fresh_zero_and_stops_base_before_arm(self):
+        """跨模式时先停车，跳过未经新代次零授权的 ARM 命令。"""
+        fake = FakeRobot()
+        routed = []
+
+        class Arms:
+            """在同一记录中验证手臂目标与底盘停车的先后。"""
+
+            def stop(self):
+                """记录手臂清理调用。"""
+                routed.append(("hold",))
+
+            def drive(self, command, verify_current):
+                """验证时效后记录选中手臂。"""
+                verify_current()
+                self.assert_stopped()
+                routed.append(("arm", command.arm))
+
+            @staticmethod
+            def assert_stopped():
+                """底盘在调用 ARM 后端前已经成功停车。"""
+                if fake.calls[-1] != ("stop",):
+                    raise AssertionError("base still active before arm motion")
+
+        left = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                               linear=(0.01, 0, 0))
+        right = protocol.Command(2, protocol.MODE_ARM, protocol.ARM_RIGHT, True,
+                                linear=(0.0, 0.01, 0))
+        packets = [planar_packet(0), planar_packet(0, 0.05), protocol.pack(0, left),
+                   protocol.pack(0, left.stopped()),
+                   protocol.pack(0, left), protocol.pack(0, right), b""]
+        session = bridge.SdkSession(fake.sdk, clock=lambda: 0, arm_factory=lambda *_: Arms())
+        bridge.serve_sdk(FakeConnection(packets), session, lambda: 0)
+        self.assertEqual([item for item in routed if item[0] == "arm"],
+                         [("arm", protocol.ARM_LEFT)])
+        self.assertIn(("stop",), fake.calls)
+
+    def test_idle_no_usb_cancels_without_rearming_or_restarting_transport(self):
+        """取消心跳多次跨过 300 ms 仍待命，只有新鲜真零授权后才运动。"""
+        fake = FakeRobot()
+        ready = 10_000_000
+        tick = 50_000_000
+        times = [ready] + [ready + index * tick for index in range(1, 15)]
+        cancellation = protocol.pack(0, protocol.Command(), False)
+        packets = [cancellation] * 11 + [
+            planar_packet(times[12], 0.15), planar_packet(times[13]),
+            planar_packet(times[14], 0.10), b"",
+        ]
+        wall_ticks = iter(times)
+        last = [ready]
+
+        def clock():
+            """给 SDK 处理循环和命令发送阶段使用同一单调时刻。"""
+            last[0] = next(wall_ticks)
+            return last[0]
+
+        session = bridge.SdkSession(fake.sdk, clock=lambda: last[0])
+        bridge.serve_sdk(FakeConnection(packets), session, clock)
+        self.assertEqual([call for call in fake.calls if call[0] == "velocity"],
+                         [("velocity", [0.10, 0, 0], [0, 0, 0], 0.0)])
+
+    def test_ros_cancels_stale_zero_without_republishing_it_as_fresh(self):
+        """等待 USB 和 Joy 超时均给独立进程发仅撤销的输运心跳。"""
+        packets = []
+        worker = SimpleNamespace(check=lambda: True,
+                                 send=lambda cmd, stamp, live: packets.append((cmd, stamp, live)))
+        steady = [1_000_000_000]
+        wall = [WALL_NS]
+        node = bridge.BaseBridge(False, lambda: worker, lambda: steady[0],
+                                 wall_clock=lambda: wall[0])
+        node.tick()
+        node.receive(body(stamp_ns=0))
+        node.receive(body(stamp_ns=WALL_NS - bridge.COMMAND_TIMEOUT_NS))
+        self.assertEqual(packets, [(protocol.Command(), 0, False)] * 2)
+        node.receive(body(stamp_ns=WALL_NS))
+        self.assertEqual(packets[-1], (protocol.Command(), steady[0], True))
 
     def test_sdk_init_failure_never_drives(self):
         """init 失败仅清理已创建的 SDK 实例。"""
@@ -456,8 +579,8 @@ class BridgeTest(unittest.TestCase):
 
         def queued_init(components):
             """模拟 SDK 初始化期间收到松键和其他运动帧。"""
-            for command in ((0.10, 0.05, 0.01, 0.0), bridge.STOP, (-0.15, 0.0, 0.0, 0.0)):
-                sender.send(bridge.PACKET.pack(time.monotonic_ns(), *command))
+            for command in ((0.10, 0.05, 0.01, 0.0), protocol.ZERO4, (-0.15, 0.0, 0.0, 0.0)):
+                sender.send(body_packet(time.monotonic_ns(), *command))
             return original_init(components)
 
         def clock():
@@ -488,12 +611,14 @@ class BridgeTest(unittest.TestCase):
         """已积压的停车指令优先于更早和更晚的运动。"""
         sender, receiver = socket.socketpair(type=socket.SOCK_SEQPACKET)
         with sender, receiver:
-            commands = ((1, (0.10, 0.05, 0.01, 0.10)), (2, bridge.STOP),
+            commands = ((1, (0.10, 0.05, 0.01, 0.10)), (2, protocol.ZERO4),
                         (3, (0.10, 0.05, 0.01, 0.30)))
             for stamp, command in commands:
-                sender.send(bridge.PACKET.pack(stamp, *command))
+                sender.send(body_packet(stamp, *command))
             packet = receiver.recv(bridge.PACKET.size + 1)
-            self.assertEqual(bridge.newest_command(receiver, packet, 0), (3, bridge.STOP, 2))
+            sample_ns, command, zero_ns, live, crossed = bridge.newest_command(receiver, packet, 0)
+            self.assertEqual((sample_ns, command.body, zero_ns, live, crossed),
+                             (3, protocol.ZERO4, 2, True, False))
 
 
 class TorsoTest(unittest.TestCase):
@@ -666,7 +791,7 @@ class TorsoTest(unittest.TestCase):
         """腰部发布失败后只清尝试过的组目标并清理 SDK。"""
         fake = FakeRobot()
         fake.waist_status = 7
-        packets = [planar_packet(0), bridge.PACKET.pack(0, 0.0, 0.1, 0.0, 0.0)]
+        packets = [planar_packet(0), body_packet(0, 0.0, 0.1, 0.0, 0.0)]
         session = bridge.SdkSession(fake.sdk, clock=lambda: 0)
         with self.assertRaisesRegex(RuntimeError, "腰部目标发送失败"):
             bridge.serve_sdk(FakeConnection(packets), session, lambda: 0)

@@ -1,0 +1,230 @@
+"""Validation and versioned IPC for the Galbot teleoperation command."""
+
+from dataclasses import dataclass
+import math
+import struct
+
+
+MODE_BASE, MODE_ARM = 0, 1
+ARM_NONE, ARM_LEFT, ARM_RIGHT = 0, 1, 2
+COMMAND_TIMEOUT_NS = 300_000_000
+SDK_READY = b"galbot-teleop-ready/arms-1"
+ZERO3 = (0.0, 0.0, 0.0)
+ZERO4 = (0.0, 0.0, 0.0, 0.0)
+BODY_LIMITS = (0.35, 0.20, 0.02, 0.30)
+# Source monotonic time, epoch, mode/arm/enabled/rotation/precision,
+# then base X, waist, torso, base yaw, arm XYZ, arm RPY, gripper.
+# A sixth flag distinguishes source-authorized frames from cancel-only heartbeats.
+PACKET = struct.Struct("!QQ6B11d")
+UINT64_MAX = (1 << 64) - 1
+
+
+@dataclass(frozen=True)
+class Command:
+    """Validated mode and velocities with base channels in SDK bridge order."""
+
+    epoch: int = 0
+    mode: int = MODE_BASE
+    arm: int = ARM_NONE
+    enabled: bool = False
+    rotation_mode: bool = False
+    precision: bool = False
+    body: tuple = ZERO4
+    linear: tuple = ZERO3
+    angular: tuple = ZERO3
+    gripper: float = 0.0
+
+    @property
+    def scope(self):
+        """A mode, arm or rotation-layer change requires a new epoch."""
+        return self.mode, self.arm, self.rotation_mode
+
+    @property
+    def speeds(self):
+        """Flatten the independent velocity channels in the IPC wire order."""
+        return (*self.body, *self.linear, *self.angular, self.gripper)
+
+    def stopped(self):
+        """Preserve route metadata in a zero, disabled cancellation."""
+        return Command(self.epoch, self.mode, self.arm, False, self.rotation_mode, self.precision)
+
+    @property
+    def moving(self):
+        """True if any channel actually requests movement."""
+        return any(self.speeds)
+
+    def with_speeds(self, values):
+        """Return a command with the same authorization and replacement speeds."""
+        return Command(
+            self.epoch, self.mode, self.arm, self.enabled, self.rotation_mode, self.precision,
+            tuple(values[:4]), tuple(values[4:7]), tuple(values[7:10]), values[10],
+        )
+
+
+def _limit_vector(values, limit):
+    """Allow representational roundoff at the limit and reduce it back to the limit."""
+    norm = math.hypot(*values)
+    if norm <= limit:
+        return values
+    if norm > limit * (1.0 + 1e-12) or not math.isfinite(norm):
+        raise ValueError("手臂速度超限或包含非有限数值")
+    scale = (limit / norm) * (1.0 - 1e-15)
+    return tuple(value * scale for value in values)
+
+
+def validate(command):
+    """Reject malformed, unsafe and inconsistent commands on both process boundaries."""
+    if type(command.epoch) is not int or not 0 <= command.epoch <= UINT64_MAX:
+        raise ValueError("遥控 epoch 超出范围")
+    if (type(command.mode) is not int or command.mode not in (MODE_BASE, MODE_ARM) or
+            type(command.arm) is not int or command.arm not in (ARM_NONE, ARM_LEFT, ARM_RIGHT)):
+        raise ValueError("遥控模式或选臂无效")
+    if any(type(flag) is not bool for flag in
+           (command.enabled, command.rotation_mode, command.precision)):
+        raise ValueError("遥控授权标志无效")
+    if len(command.body) != 4 or len(command.linear) != 3 or len(command.angular) != 3:
+        raise ValueError("遥控速度分量数量无效")
+    if not all(math.isfinite(value) for value in command.speeds):
+        raise ValueError("遥控速度包含非有限数值")
+    if not command.enabled and command.moving:
+        raise ValueError("未使能的遥控指令包含运动")
+    if command.mode == MODE_BASE:
+        if (command.arm != ARM_NONE or command.rotation_mode or
+                any((*command.linear, *command.angular, command.gripper))):
+            raise ValueError("底盘模式包含手臂动作")
+        if any(abs(value) > limit for value, limit in zip(command.body, BODY_LIMITS)):
+            raise ValueError("底盘或躯干速度超限")
+        return command
+    if any(command.body) or (command.arm == ARM_NONE and command.enabled):
+        raise ValueError("手臂模式包含底盘动作，或在未选臂时使能")
+    if any(command.linear if command.rotation_mode else command.angular):
+        raise ValueError("手臂速度与当前平移或姿态层不符")
+    linear_limit = 0.005 if command.precision else 0.02
+    angular_limit = math.radians(1.0 if command.precision else 5.0)
+    if abs(command.gripper) > (0.005 if command.precision else 0.01):
+        raise ValueError("夹爪速度超限")
+    linear = _limit_vector(command.linear, linear_limit)
+    angular = _limit_vector(command.angular, angular_limit)
+    return command.with_speeds((*command.body, *linear, *angular, command.gripper))
+
+
+def from_ros(message):
+    """Convert the frozen ROS message fields without importing ROS in the SDK worker."""
+    linear = message.arm_velocity.linear
+    angular = message.arm_velocity.angular
+    return validate(Command(
+        message.epoch, message.mode, message.arm, message.enabled, message.rotation_mode,
+        message.precision, (message.base_linear, message.waist_rate, message.torso_rate,
+                            message.base_yaw),
+        (linear.x, linear.y, linear.z), (angular.x, angular.y, angular.z), message.gripper_rate,
+    ))
+
+
+def source_stamp_ns(stamp):
+    """Return the original Joy epoch nanoseconds, including zero for an idle startup frame."""
+    if (type(stamp.sec) is not int or type(stamp.nanosec) is not int or stamp.sec < 0 or
+            not 0 <= stamp.nanosec < 1_000_000_000):
+        raise ValueError("遥控采样时间戳格式无效")
+    return stamp.sec * 1_000_000_000 + stamp.nanosec
+
+
+def pack(sample_ns, command, live=True):
+    """Encode qualified source time or an explicit cancel-only heartbeat."""
+    return PACKET.pack(
+        sample_ns, command.epoch, command.mode, command.arm, command.enabled,
+        command.rotation_mode, command.precision, live, *command.speeds,
+    )
+
+
+def unpack(packet):
+    """Decode and revalidate the entire packet in the independent SDK process."""
+    sent_ns, epoch, mode, arm, enabled, rotation, precision, live, *values = PACKET.unpack(packet)
+    if any(flag not in (0, 1) for flag in (enabled, rotation, precision, live)):
+        raise ValueError("SDK 遥控授权标志无效")
+    cmd = validate(Command(epoch, mode, arm, bool(enabled), bool(rotation), bool(precision))
+                   .with_speeds(values))
+    if not live and (sent_ns != 0 or cmd.moving):
+        raise ValueError("仅取消的 SDK 心跳不能包含来源时间或运动")
+    return sent_ns, cmd, bool(live)
+
+
+def verify_order(previous, command):
+    """Reject epoch rollback or reuse with inconsistent control metadata."""
+    if previous is None:
+        return
+    if command.epoch < previous.epoch:
+        raise ValueError("遥控 epoch 倒退")
+    if command.epoch == previous.epoch and command.scope != previous.scope:
+        raise ValueError("遥控模式、选臂或姿态层变化时必须更新 epoch")
+
+
+class CommandGate:
+    """Stop across arm epochs and require a genuine fresh zero before motion resumes."""
+
+    def __init__(self):
+        """Start unarmed even if the SDK process is already initialized."""
+        self.last = None
+        self.armed = False
+
+    def observe(self, command):
+        """Update route metadata and report transitions that must stop prior SDK goals."""
+        verify_order(self.last, command)
+        boundary = (self.last is not None and command.epoch != self.last.epoch and
+                    (self.last.mode == MODE_ARM or command.mode == MODE_ARM))
+        self.last = command
+        if boundary:
+            self.armed = False
+        return boundary
+
+    def allow(self, observed_zero):
+        """Only an actually received valid zero frame can open an unarmed generation."""
+        self.armed = self.armed or observed_zero
+        return self.armed
+
+
+class PacketBatch:
+    """Coalesce one epoch without losing partial releases or synthesizing a rearm zero."""
+
+    def __init__(self):
+        """Start with no usable packet or zero evidence."""
+        self.latest = None
+        self.zero_ns = None
+        self.last_sample_ns = None
+        self.stopped = None
+        self.cancel = False
+        self.crossed_arm_boundary = False
+
+    def add(self, sample_ns, command, live):
+        """Use only the latest epoch and remember its actual zero sample and zero axes."""
+        if self.latest is not None:
+            _, previous = self.latest
+            verify_order(previous, command)
+            if command.epoch != previous.epoch:
+                self.crossed_arm_boundary |= MODE_ARM in (previous.mode, command.mode)
+                self.zero_ns = None
+                self.stopped = None
+                self.cancel = False
+        if live:
+            if self.last_sample_ns is not None and sample_ns < self.last_sample_ns:
+                raise ValueError("SDK 遥控采样时间倒退")
+            self.last_sample_ns = sample_ns
+        else:
+            self.cancel = True
+        self.latest = (sample_ns, command)
+        zeros = tuple(value == 0.0 for value in command.speeds)
+        self.stopped = zeros if self.stopped is None else tuple(
+            seen or zero for seen, zero in zip(self.stopped, zeros)
+        )
+        if live and not command.moving:
+            self.zero_ns = sample_ns
+
+    def result(self):
+        """Preserve stops from the current epoch while retaining only its latest nonzero values."""
+        if self.latest is None:
+            return None
+        sample_ns, command = self.latest
+        if self.cancel:
+            return 0, command.stopped(), None, False, self.crossed_arm_boundary
+        speeds = tuple(0.0 if stopped else value
+                       for stopped, value in zip(self.stopped, command.speeds))
+        return sample_ns, command.with_speeds(speeds), self.zero_ns, True, self.crossed_arm_boundary

@@ -7,94 +7,68 @@ from pathlib import Path
 import select
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import time
 
+from galbot_arm_control import ArmController
+from galbot_teleop_protocol import (
+    COMMAND_TIMEOUT_NS, MODE_ARM, PACKET, SDK_READY, Command, CommandGate, PacketBatch, from_ros,
+    pack, source_stamp_ns, unpack, verify_order,
+)
 from galbot_torso_control import TorsoController
 
-MAX_LINEAR = 0.35
-MAX_WAIST = 0.20
-MAX_TORSO = 0.02
-MAX_ANGULAR = 0.30
-COMMAND_TIMEOUT_NS = 300_000_000
 WATCHDOG_PERIOD = 0.02
 SDK_DEFAULT_DIR = "/data/galbot/lib"
-STOP = (0.0, 0.0, 0.0, 0.0)
-# 单调时戳，底盘前后，腰部旋转，躯干升降，底盘偏航。
-PACKET = struct.Struct("!Qdddd")
-# 旧版第二分量是底盘横移，拒绝与旧 SDK 子进程或 ROS 桥混用。
-SDK_READY = b"galbot-joy-ready/waist-1"
 SDK_STARTUP_TIMEOUT_NS = 30_000_000_000
 
 
-def checked_velocity(linear_x, waist_rate, torso_rate, angular_z):
-    """限制四个遥控分量，拒绝非有限值和超限请求。"""
-    if not (abs(linear_x) <= MAX_LINEAR and abs(waist_rate) <= MAX_WAIST and
-            abs(torso_rate) <= MAX_TORSO and abs(angular_z) <= MAX_ANGULAR):
-        raise ValueError("底盘、腰部或升降速度超限，或包含非有限数值")
-    return (linear_x, waist_rate, torso_rate, angular_z)
+class SourceClock:
+    """Logically separate the joystick sample time from the transport heartbeat."""
+
+    def __init__(self):
+        """Track the last sample mapping so repeat publications cannot renew permission."""
+        self._stamp_ns = None
+        self._sample_ns = None
+
+    def sample(self, stamp, now_ns, wall_ns):
+        """Translate original wall-clock age without extending repeated or older samples."""
+        stamp_ns = source_stamp_ns(stamp)
+        age_ns = wall_ns - stamp_ns
+        if stamp_ns == 0 or not 0 <= age_ns < COMMAND_TIMEOUT_NS or age_ns > now_ns:
+            return None
+        if stamp_ns == self._stamp_ns:
+            return self._sample_ns if now_ns - self._sample_ns < COMMAND_TIMEOUT_NS else None
+        sample_ns = now_ns - age_ns
+        if self._sample_ns is not None and sample_ns < self._sample_ns:
+            return None
+        self._stamp_ns = stamp_ns
+        self._sample_ns = sample_ns
+        return sample_ns
 
 
-def checked_twist(message):
-    """从私有 Twist 解出腰部和升降意图，拒绝任何底盘横移分量。"""
-    if message.linear.y != 0.0 or message.angular.x != 0.0:
-        raise ValueError("遥控指令禁止底盘横移和滚转")
-    return checked_velocity(
-        message.linear.x, message.angular.y, message.linear.z, message.angular.z
-    )
-
-
-class CommandWatchdog:
-    """以单调时钟监控 ROS 或进程间链路，只在收到零后接受恢复的速度。"""
-
-    def __init__(self, ready=False):
-        """启动默认等待零指令，SDK 子进程由已经完成检查的桥接器启动。"""
-        self.ready = ready
-        self.last_command_ns = None
-
-    def accept(self, command, sent_ns, now_ns):
-        """记录有效的新指令，过期指令会撤销本次使能。"""
-        if not 0 <= now_ns - sent_ns < COMMAND_TIMEOUT_NS:
-            self.reject()
-            return False
-        if command == STOP:
-            self.ready = True
-            self.last_command_ns = sent_ns
-            return True
-        if self.ready:
-            self.last_command_ns = sent_ns
-        return self.ready
-
-    def expired(self, now_ns):
-        """连续指令中断达到 300 ms 后清除记录并且只报告一次超时。"""
-        if self.last_command_ns is None or now_ns - self.last_command_ns < COMMAND_TIMEOUT_NS:
-            return False
-        self.reject()
-        return True
-
-    def reject(self):
-        """使失效链路只能从下一条新的零指令恢复。"""
-        self.ready = False
-        self.last_command_ns = None
+def deadline_exceeded(sample_ns, now_ns):
+    """Treat missing evidence as idle and enforce the exact 300 ms boundary otherwise."""
+    return sample_ns is not None and now_ns - sample_ns >= COMMAND_TIMEOUT_NS
 
 
 class SdkSession:
     """在独立进程内创建 G1 SDK 实例，初始化期间只连接服务。"""
 
     def __init__(self, load_sdk, clock=time.monotonic_ns, connected=lambda: True,
-                 log=print, wall_clock=time.time_ns):
-        """保存延迟加载器和单调时钟，不调用 SDK。"""
+                 log=print, wall_clock=time.time_ns, arm_factory=ArmController):
+        """保存延迟加载器、手臂配置工厂及单调时钟，不调用 SDK。"""
         self._load_sdk = load_sdk
         self._clock = clock
         self._wall_clock = wall_clock
         self._connected = connected
         self._log = log
+        self._arm_factory = arm_factory
         self._sdk = None
         self._robot = None
         self._stop_needed = False
         self._torso = None
+        self._arms = None
 
     def connect(self):
         """启动 SDK，初始化失败交给调用者统一清理并退出。"""
@@ -104,12 +78,25 @@ class SdkSession:
             raise RuntimeError("银河 G1 SDK 初始化失败")
 
         self._torso = TorsoController(self._robot, self._sdk, self._clock, self._wall_clock)
+        self._arms = self._arm_factory(self._robot, self._sdk, self._clock, self._wall_clock)
         self._log("银河 G1 SDK 已就绪。请松开 LB 和 RB 并将双摇杆归中，再使用对应肩键操作。")
 
     def _require_current(self, sent_ns):
         """在每次 SDK 运动发送前重新验证指令时效和父进程连接。"""
         if not self._connected() or not 0 <= self._clock() - sent_ns < COMMAND_TIMEOUT_NS:
             raise RuntimeError("银河 SDK 发送前指令已超时或连接断开。请重启遥控入口。")
+
+    def apply(self, command, sent_ns):
+        """Route ARM only after stopping body controls; BASE never sends an arm target."""
+        if command.mode != MODE_ARM:
+            self._arms.stop()
+            return self.drive(command.body, sent_ns)
+        self._stop_base()
+        self._torso.stop()
+        if not self._connected():
+            return False
+        self._arms.drive(command, lambda: self._require_current(sent_ns))
+        return True
 
     def drive(self, command, sent_ns):
         """分别清除已归零的躯干目标，然后独立控制底盘和躯干。"""
@@ -145,11 +132,14 @@ class SdkSession:
             self._stop_needed = False
 
     def stop(self):
-        """底盘停车与厂家升降目标清除分别尝试，一项失败不跳过另一项。"""
+        """Always attempt base, leg and owned arm cleanup independently."""
         if self._torso is None:
             return
         errors = []
-        for operation in (self._stop_base, self._torso.stop):
+        operations = [self._stop_base, self._torso.stop]
+        if self._arms is not None:
+            operations.append(self._arms.stop)
+        for operation in operations:
             try:
                 operation()
             except Exception as error:
@@ -180,33 +170,26 @@ def load_galbot_sdk():
     return sdk
 
 
-def check_sdk_watchdog(watchdog, session, now_ns):
-    """SDK 侧进程独立计时，ROS 停滞或 IPC 无数据时也可主动停车。"""
-    if watchdog.expired(now_ns):
+def check_sdk_watchdog(session, last_received_ns, last_motion_ns, now_ns):
+    """Stop on loss of the IPC transport or the currently active source authorization."""
+    if (deadline_exceeded(last_received_ns, now_ns) or
+            deadline_exceeded(last_motion_ns, now_ns)):
         session.stop()
         raise RuntimeError("银河 SDK 指令输入超时。请重启遥控入口。")
 
 
 def newest_command(connection, first_packet, ready_ns):
-    """取最新速度，保留同批各轴的零值，返回最后一条真实全零帧的时间。"""
+    """Drain a bounded IPC batch and retain cancellation and epoch boundaries."""
     packet = first_packet
-    latest = None
-    stop_ns = None
-    stopped_axes = [False] * len(STOP)
+    batch = PacketBatch()
     connection.setblocking(False)
     try:
         for _ in range(256):
             if not packet:
                 return None
-            sent_ns, *values = PACKET.unpack(packet)
-            command = checked_velocity(*values)
-            if sent_ns >= ready_ns:
-                if latest is not None and sent_ns < latest[0]:
-                    raise RuntimeError("银河 SDK 指令时间倒退")
-                latest = (sent_ns, command)
-                stopped_axes = [seen or value == 0.0 for seen, value in zip(stopped_axes, command)]
-                if command == STOP:
-                    stop_ns = sent_ns
+            sample_ns, command, live = unpack(packet)
+            if not live or sample_ns >= ready_ns:
+                batch.add(sample_ns, command, live)
             try:
                 packet = connection.recv(PACKET.size + 1)
             except BlockingIOError:
@@ -215,16 +198,14 @@ def newest_command(connection, first_packet, ready_ns):
             raise RuntimeError("银河 SDK 指令队列积压过多")
     finally:
         connection.settimeout(WATCHDOG_PERIOD)
-    if latest is None:
-        return None
-    sent_ns, command = latest
-    bounded = tuple(0.0 if stopped else value for stopped, value in zip(stopped_axes, command))
-    return sent_ns, bounded, stop_ns
+    return batch.result()
 
 
 def serve_sdk(connection, session, clock=time.monotonic_ns):
-    """先预热 SDK，随后丢弃就绪之前的消息，异常或断开时停车。"""
-    watchdog = CommandWatchdog()
+    """Warm up read-only, then enforce source deadlines and new-epoch zero barriers."""
+    gate = CommandGate()
+    last_received_ns = None
+    last_motion_ns = None
     connection.settimeout(WATCHDOG_PERIOD)
     try:
         session.connect()
@@ -235,27 +216,39 @@ def serve_sdk(connection, session, clock=time.monotonic_ns):
             try:
                 packet = connection.recv(PACKET.size + 1)
             except socket.timeout:
-                check_sdk_watchdog(watchdog, session, clock())
+                check_sdk_watchdog(session, last_received_ns, last_motion_ns, clock())
                 continue
             if not packet:
                 return
             latest = newest_command(connection, packet, ready_ns)
             now_ns = clock()
-            check_sdk_watchdog(watchdog, session, now_ns)
+            check_sdk_watchdog(session, last_received_ns, last_motion_ns, now_ns)
             if latest is None:
                 continue
-            sent_ns, command, stop_ns = latest
-            if not 0 <= now_ns - sent_ns < COMMAND_TIMEOUT_NS:
+            last_received_ns = now_ns
+            sample_ns, command, zero_ns, live, crossed_arm_boundary = latest
+            boundary = gate.observe(command) or crossed_arm_boundary
+            if boundary:
+                gate.armed = False
                 session.stop()
-                raise RuntimeError("银河 SDK 收到过期速度。请重启遥控入口。")
-            if not watchdog.ready and (
-                stop_ns is None or not 0 <= now_ns - stop_ns < COMMAND_TIMEOUT_NS
-            ):
+                last_motion_ns = None
+                now_ns = clock()
+            fresh = live and 0 <= now_ns - sample_ns < COMMAND_TIMEOUT_NS
+            if not fresh:
+                session.stop()
+                last_motion_ns = None
+                gate.armed = False
+                if command.moving:
+                    raise RuntimeError("银河 SDK 收到过期速度。请重启遥控入口。")
                 continue
-            if not watchdog.accept(command, sent_ns, now_ns) or command == STOP:
+            if not gate.allow(zero_ns is not None and 0 <= now_ns - zero_ns < COMMAND_TIMEOUT_NS):
+                continue
+            last_motion_ns = sample_ns if command.moving else None
+            if command.moving:
+                if not session.apply(command, sample_ns):
+                    return
+            else:
                 session.stop()
-            elif not session.drive(command, sent_ns):
-                return
     finally:
         session.close()
 
@@ -323,11 +316,11 @@ class SdkWorker:
         self._ready = True
         return True
 
-    def send(self, command, sent_ns):
-        """通过单个完整数据包传递已校验速度和接收时间，不阻塞 ROS。"""
+    def send(self, command, sample_ns, live):
+        """Send the original validated source time or cancel-only heartbeat without blocking."""
         if not self.check():
             raise RuntimeError("银河 SDK 尚未就绪")
-        packet = PACKET.pack(sent_ns, *command)
+        packet = pack(sample_ns, command, live)
         if self._connection.send(packet) != len(packet):
             raise RuntimeError("银河 SDK 指令未完整发送")
 
@@ -351,13 +344,17 @@ class BaseBridge:
     """在 ROS 侧验证速度、管理超时，并允许完全无 SDK 的干运行。"""
 
     def __init__(self, dry_run, worker_factory=SdkWorker, clock=time.monotonic_ns,
-                 log=print, on_ready=lambda: None):
+                 log=print, on_ready=lambda: None, wall_clock=time.time_ns):
         """干运行时不创建 SDK 子进程，不加载 SDK 或检查 SDK 路径。"""
         self._worker = None if dry_run else worker_factory()
-        self._watchdog = CommandWatchdog()
+        self._source = SourceClock()
         self._clock = clock
+        self._wall_clock = wall_clock
         self._log = log
-        self._last_command = STOP
+        self._last_command = Command()
+        self._last_received_ns = None
+        self._dry_gate = CommandGate()
+        self._dry_last_result = None
         self._ready = dry_run
         self._on_ready = on_ready
 
@@ -365,14 +362,20 @@ class BaseBridge:
         """只将收到的合法新指令传给 SDK，报告异常给 ROS 退出流程。"""
         if not self._ready:
             return
-        command = checked_twist(message)
+        command = from_ros(message)
+        verify_order(self._last_command, command)
         now = self._clock()
         self._check_timeout(now)
-        if self._watchdog.accept(command, now, now):
-            self._send(command, now)
+        sample_ns = self._source.sample(message.header.stamp, now, self._wall_clock())
+        if sample_ns is None and command.moving:
+            self._send(command.stopped(), None)
+            raise RuntimeError("收到来源无效或过期的遥控运动指令")
+        self._last_received_ns = now
+        self._last_command = command
+        self._send(command, sample_ns)
 
     def tick(self):
-        """由 ROS wall timer 调用，即使没有 Twist 回调也检查超时及子进程。"""
+        """由 ROS wall timer 调用，即使没有速度回调也检查超时及子进程。"""
         if self._worker is not None and self._worker.check() and not self._ready:
             self._ready = True
             self._on_ready()
@@ -383,25 +386,35 @@ class BaseBridge:
         if self._worker is not None:
             self._worker.close()
         else:
-            self._send(STOP, self._clock())
+            self._send(self._last_command.stopped(), None)
 
     def _check_timeout(self, now):
         """速度链路超时后停车并退出，重启后由手柄状态机要求重新使能。"""
-        if self._watchdog.expired(now):
-            self._send(STOP, now)
-            raise RuntimeError("银河底盘速度输入超时。请重启遥控入口。")
+        if deadline_exceeded(self._last_received_ns, now):
+            self._send(self._last_command.stopped(), None)
+            raise RuntimeError("银河遥控输入超时。请重启遥控入口。")
 
-    def _send(self, command, now):
-        """真实模式转发本次命令。干运行仅记录速度变化，便于验证操作。"""
+    def _send(self, command, sample_ns):
+        """Route to the SDK process or log the dry-run result behind the same epoch barrier."""
         if self._worker is not None:
-            self._worker.send(command, now)
-        elif command != self._last_command:
-            x, waist, torso, yaw = command
-            self._log(f"干运行 linear.x={x:.3f} waist={waist:.3f} torso={torso:.3f} angular.z={yaw:.3f}")
-        self._last_command = command
+            self._worker.send(command, sample_ns or 0, sample_ns is not None)
+            return
+        self._dry_gate.observe(command)
+        if sample_ns is None:
+            self._dry_gate.armed = False
+        allowed = sample_ns is not None and self._dry_gate.allow(not command.moving)
+        result = command if allowed else command.stopped()
+        if result != self._dry_last_result:
+            self._dry_last_result = result
+            x, waist, torso, yaw = result.body
+            self._log(
+                f"干运行 mode={result.mode} arm={result.arm} linear.x={x:.3f} "
+                f"waist={waist:.3f} torso={torso:.3f} angular.z={yaw:.3f} "
+                f"arm_xyz={result.linear} arm_rpy={result.angular} grip={result.gripper:.3f}"
+            )
 
 
-def make_ros_node(Node, ParameterDescriptor, Twist, Bool, qos, ready_qos, Clock, ClockType):
+def make_ros_node(Node, ParameterDescriptor, Teleop, Bool, qos, ready_qos, Clock, ClockType):
     """创建 Foxy 桥接节点，SDK 子进程不会进入此分支。"""
     node = Node("galbot_base_bridge")
     bridge = None
@@ -413,7 +426,7 @@ def make_ros_node(Node, ParameterDescriptor, Twist, Bool, qos, ready_qos, Clock,
         ready = node.create_publisher(Bool, "/galbot_joy/sdk_ready", ready_qos)
         bridge = BaseBridge(dry_run, log=node.get_logger().info,
                             on_ready=lambda: ready.publish(Bool(data=True)))
-        node.create_subscription(Twist, "/galbot_joy/cmd_vel", bridge.receive, qos)
+        node.create_subscription(Teleop, "/galbot_joy/control", bridge.receive, qos)
         node.create_timer(WATCHDOG_PERIOD, bridge.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
     except BaseException:
         try:
@@ -428,12 +441,12 @@ def make_ros_node(Node, ParameterDescriptor, Twist, Bool, qos, ready_qos, Clock,
 def run_ros_bridge():
     """运行 ROS 入口，退出前优先停车并关闭 SDK 进程。"""
     import rclpy
-    from geometry_msgs.msg import Twist
     from rcl_interfaces.msg import ParameterDescriptor
     from rclpy.clock import Clock, ClockType
     from rclpy.node import Node
     from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
     from std_msgs.msg import Bool
+    from wheeltec_joy.msg import GalbotTeleopCommand
 
     qos = QoSProfile(
         depth=1, reliability=QoSReliabilityPolicy.RELIABLE,
@@ -448,7 +461,7 @@ def run_ros_bridge():
     node = None
     try:
         node, bridge = make_ros_node(
-            Node, ParameterDescriptor, Twist, Bool, qos, ready_qos, Clock, ClockType
+            Node, ParameterDescriptor, GalbotTeleopCommand, Bool, qos, ready_qos, Clock, ClockType
         )
         try:
             rclpy.spin(node)
