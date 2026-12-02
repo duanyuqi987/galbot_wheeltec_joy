@@ -32,7 +32,7 @@ def device_node(context, remappings, joy_topic):
     if path:
         mapping = {
             "axis_linear": "1", "axis_angular": "0", "enable_button": "4",
-            "axis_lateral": "3", "axis_torso": "4", "right_enable_button": "5",
+            "axis_waist": "3", "axis_torso": "4", "right_enable_button": "5",
         }
         if any(LaunchConfiguration(key).perform(context) != value
                for key, value in mapping.items()):
@@ -94,13 +94,13 @@ def start_group(context):
             "axis_linear": parameter("axis_linear", int),
             "axis_angular": parameter("axis_angular", int),
             "enable_button": parameter("enable_button", int),
-            "axis_lateral": parameter("axis_lateral", int),
+            "axis_waist": parameter("axis_waist", int),
             "axis_torso": parameter("axis_torso", int),
             "right_enable_button": parameter("right_enable_button", int),
             "deadzone": parameter("deadzone", float),
             "v_linear": parameter("v_linear", float),
             "v_angular": parameter("v_angular", float),
-            "v_lateral": parameter("v_lateral", float),
+            "v_waist": parameter("v_waist", float),
             "v_torso": parameter("v_torso", float),
             "dry_run": dry_run,
         }],
@@ -124,9 +124,9 @@ def generate_launch_description():
     defaults = {
         "device_id": "0", "device_name": "", "device_path": "",
         "axis_linear": "1", "axis_angular": "0", "enable_button": "4",
-        "axis_lateral": "3", "axis_torso": "4", "right_enable_button": "5",
-        "deadzone": "0.12", "v_linear": "0.15", "v_angular": "0.30",
-        "v_lateral": "0.05", "v_torso": "0.01", "dry_run": "true",
+        "axis_waist": "3", "axis_torso": "4", "right_enable_button": "5",
+        "deadzone": "0.12", "v_linear": "0.35", "v_angular": "0.30",
+        "v_waist": "0.10", "v_torso": "0.01", "dry_run": "true",
     }
     return LaunchDescription([
         *(DeclareLaunchArgument(name, default_value=value) for name, value in defaults.items()),

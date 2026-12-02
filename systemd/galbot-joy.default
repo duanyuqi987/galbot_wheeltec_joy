@@ -6,8 +6,8 @@ GALBOT_SDK_DIR=/data/galbot/lib
 GALBOT_JOY_DEVICE_PATH=/dev/input/by-id/usb-Flydigi_Flydigi_Direwolf_4_Flydigi_Direwolf_4-event-joystick
 GALBOT_JOY_DEVICE_NAME="Microsoft X-Box360 pad"
 
-# 实机服务的保守默认值，底盘平面速度范数最高 0.15 m/s。
-GALBOT_JOY_V_LINEAR=0.10
+# 实机服务的保守默认值，底盘前后速度最高 0.35 m/s。
+GALBOT_JOY_V_LINEAR=0.35
 GALBOT_JOY_V_ANGULAR=0.20
-GALBOT_JOY_V_LATERAL=0.05
+GALBOT_JOY_V_WAIST=0.10
 GALBOT_JOY_V_TORSO=0.01
