@@ -453,10 +453,14 @@ private:
     }
   }
 
-  // 将三轴向量的范数限制在速度上限以内，同时保留各分量比例。
+  // 按范数等比缩放，在多轴硬限边界预留跨语言重算范数的舍入余量。
   static std::array<double, 3> bounded(double x, double y, double z, double limit)
   {
-    const auto factor = limit / std::max(1.0, std::sqrt(x * x + y * y + z * z));
+    constexpr auto multi_axis_limit = 1.0 - 4 * std::numeric_limits<double>::epsilon();
+    const auto active_axes = (x != 0.0) + (y != 0.0) + (z != 0.0);
+    const auto target_norm = active_axes > 1 ? multi_axis_limit : 1.0;
+    const auto norm = std::sqrt(x * x + y * y + z * z);
+    const auto factor = norm > target_norm ? limit * target_norm / norm : limit;
     return {{x * factor, y * factor, z * factor}};
   }
 

@@ -240,6 +240,46 @@ void test_translation_and_gripper()
   check(!pad.tick().precision, "A returns to ordinary");
 }
 
+// 用更高精度重算 ROS 分量范数，覆盖 C++ 和 Python 舍入路径不一致。
+void check_speed_ceiling(
+  const std::array<double, 3> & axes, double ceiling, const char * scenario)
+{
+  const long double x = axes[0];
+  const long double y = axes[1];
+  const long double z = axes[2];
+  const auto actual = std::sqrt(x * x + y * y + z * z);
+  check(actual <= ceiling && near(static_cast<double>(actual), ceiling), scenario);
+}
+
+// 斜向满行程不得因舍入超硬上限，单根轴满推仍达到硬上限。
+void test_vector_speed_limits()
+{
+  for (const bool fine : {false, true}) {
+    Pad pad;
+    pad.select();
+    if (fine) {
+      pad.tap(kA);
+      pad.tick();
+    }
+    const double linear_limit = fine ? 0.005 : 0.02;
+    const double angular_limit = (fine ? 1.0 : 5.0) * wheeltec_joy::kPi / 180.0;
+    pad.shoulder(kLb, true);
+    pad.axes = {0.96438682f, -0.91623932f, 1, 0, 0.92951554f, 1};
+    check_speed_ceiling(pad.tick().linear, linear_limit, "diagonal translation hard ceiling");
+    pad.axes = {0, 1, 1, 0, 0, 1};
+    check(pad.tick().linear[0] == linear_limit, "single-axis full translation really full");
+
+    pad.shoulder(kRb, true);
+    pad.axes = {0, 0, 1, 0, 0, 1};
+    pad.tick();
+    pad.tick();
+    pad.axes = {0.802093264f, -0.752735401f, 1, 0.898421895f, 0, 1};
+    check_speed_ceiling(pad.tick().angular, angular_limit, "diagonal rotation hard ceiling");
+    pad.axes = {0, 0, 1, 1, 0, 1};
+    check(pad.tick().angular[0] == angular_limit, "single-axis full rotation really full");
+  }
+}
+
 // 姿态层切换归零，既有摇杆必须实际经过回中边界。
 void test_rotation_layer()
 {
@@ -379,6 +419,7 @@ int main()
   test_base_independence();
   test_translation_and_gripper();
   test_rotation_layer();
+  test_vector_speed_limits();
   test_release_timeout_and_reconnect();
   test_bad_input_and_dry_run();
   std::cout << "Galbot body and arm input safety checks passed\n";
