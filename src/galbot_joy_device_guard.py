@@ -14,7 +14,8 @@ EVENT = struct.Struct("=IhBB")
 BUTTON, AXIS, INITIAL = 0x01, 0x02, 0x80
 BY_ID = Path("/dev/input/by-id")
 EVENT_SUFFIX = "-event-joystick"
-LB_BUTTON = 4
+LB_BUTTON, RB_BUTTON = 4, 5
+SHOULDERS = (LB_BUTTON, RB_BUTTON)
 
 
 def joystick_path(event_path):
@@ -51,29 +52,19 @@ def joydev_info(fd):
 class JoyState:
     """新连接收到完整初始化帧后才允许发布，沿用 SDL 坐标和比例。"""
 
-    def __init__(self, axes, buttons, deadzone=0.12):
-        """至少需要左摇杆的两条轴和 LB 的第五个按钮。"""
-        if axes < 2 or buttons <= LB_BUTTON or not 0.0 <= deadzone < 1.0:
-            raise ValueError("接收器缺少左摇杆或 LB 按钮，或死区无效")
+    def __init__(self, axes, buttons):
+        """至少需要两组摇杆与两个肩键的索引。"""
+        if axes < 5 or buttons <= RB_BUTTON:
+            raise ValueError("接收器缺少左/右摇杆或 LB/RB 肩键")
         self.axes = [0.0] * axes
         self.buttons = [0] * buttons
         self._initial = set()
-        self._deadzone = deadzone
-        self._released_lb = False
-        self.release_generation = 0
+        self.release_generation = {button: 0 for button in SHOULDERS}
 
     @property
     def complete(self):
         """只有每个轴、按钮的初始状态都已收到才对外发布。"""
         return len(self._initial) == len(self.axes) + len(self.buttons)
-
-    def requires_neutral(self):
-        """同批松键又按住时保留停车门禁，直到真实松键并归中。"""
-        if self._released_lb and not self.buttons[LB_BUTTON] and all(
-            abs(axis) <= self._deadzone for axis in self.axes[:2]
-        ):
-            self._released_lb = False
-        return self._released_lb
 
     def ingest(self, packet):
         """应用完整的 joydev 事件，丢包导致内核重发 INIT 时要求重启。"""
@@ -86,9 +77,8 @@ class JoyState:
             if kind == AXIS:
                 self.axes[index] = -max(-32767, value) / 32767.0
             elif kind == BUTTON and value in (0, 1):
-                if not initial and index == LB_BUTTON and value == 0:
-                    self._released_lb = True
-                    self.release_generation += 1
+                if not initial and index in self.release_generation and value == 0:
+                    self.release_generation[index] += 1
                 self.buttons[index] = value
             else:
                 raise ValueError("接收器事件格式异常")
@@ -99,7 +89,7 @@ class JoyState:
 class BoundReceiver:
     """保持唯一的设备身份和当前按键，拔出后交给 systemd 重新启动。"""
 
-    def __init__(self, event_path, expected_name, resources, deadzone):
+    def __init__(self, event_path, expected_name, resources):
         """只读打开两个 by-id 接口并验证设备名及相同的物理输入节点。"""
         self._paths = (event_path, joystick_path(event_path))
         self._fds = [self._open(path, resources) for path in self._paths]
@@ -111,7 +101,7 @@ class BoundReceiver:
         # SDL 显示名通常少一个空格，joydev 在内核中显示 X-Box 360。
         if name.replace(" ", "") != expected_name.replace(" ", ""):
             raise RuntimeError(f"收到非预期手柄 {name!r}")
-        self.state = JoyState(axes, buttons, deadzone)
+        self.state = JoyState(axes, buttons)
         self._initialization_deadline = time.monotonic() + 5.0
         self._poll = select.poll()
         for fd in self._fds:
@@ -143,11 +133,11 @@ class BoundReceiver:
         raise RuntimeError("飞智接收器事件持续积压")
 
 
-def open_first_connection(path, name, resources, deadzone):
+def open_first_connection(path, name, resources):
     """首次等待期间允许晚插入设备，失败的打开不会泄漏文件描述符。"""
     try:
         with ExitStack() as attempt:
-            receiver = BoundReceiver(path, name, attempt, deadzone)
+            receiver = BoundReceiver(path, name, attempt)
             resources.enter_context(attempt.pop_all())
             return receiver
     except (FileNotFoundError, PermissionError):
@@ -167,7 +157,6 @@ def run():
     try:
         path = Path(node.declare_parameter("device_path", "").value)
         name = node.declare_parameter("device_name", "Microsoft X-Box360 pad").value
-        deadzone = node.declare_parameter("deadzone", 0.12).value
         qos = QoSProfile(
             depth=1, reliability=QoSReliabilityPolicy.BEST_EFFORT,
             durability=QoSDurabilityPolicy.VOLATILE,
@@ -188,7 +177,7 @@ def run():
                     if now < next_attempt:
                         return
                     next_attempt = now + 0.25
-                    receiver = open_first_connection(path, name, resources, deadzone)
+                    receiver = open_first_connection(path, name, resources)
                     if receiver is None:
                         return
                     node.get_logger().info(f"已绑定飞智接收器 {path}")
@@ -200,12 +189,13 @@ def run():
                     raise
                 if state is not None:
                     msg = Joy()
-                    if not state.requires_neutral():
-                        # 若 DDS 合并了中间停车帧，后续帧的使能周期仍会变化。
-                        msg.header.frame_id = f"galbot_joy/{receiver_id}/{state.release_generation}"
-                        msg.header.stamp = node.get_clock().now().to_msg()
-                        msg.axes = state.axes
-                        msg.buttons = state.buttons
+                    # DDS 即使丢掉松键帧，后续快照仍保留各肩键的释放代次。
+                    lb = state.release_generation[LB_BUTTON]
+                    rb = state.release_generation[RB_BUTTON]
+                    msg.header.frame_id = f"galbot_joy/{receiver_id}/{lb}/{rb}"
+                    msg.header.stamp = node.get_clock().now().to_msg()
+                    msg.axes = state.axes
+                    msg.buttons = state.buttons
                     publisher.publish(msg)
 
             node.create_timer(0.05, publish, clock=Clock(clock_type=ClockType.STEADY_TIME))

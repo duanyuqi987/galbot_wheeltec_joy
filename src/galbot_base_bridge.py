@@ -2,6 +2,7 @@
 """将银河专用的速度话题转换为独立进程中的 G1 底盘 SDK 调用。"""
 
 from importlib import import_module
+import math
 import os
 from pathlib import Path
 import select
@@ -13,30 +14,34 @@ import sys
 import time
 
 MAX_LINEAR = 0.15
+MAX_LATERAL = 0.10
+MAX_TORSO = 0.02
 MAX_ANGULAR = 0.30
 COMMAND_TIMEOUT_NS = 300_000_000
 WATCHDOG_PERIOD = 0.02
 SDK_DEFAULT_DIR = "/data/galbot/lib"
-STOP = (0.0, 0.0)
-PACKET = struct.Struct("!Qdd")
+STOP = (0.0, 0.0, 0.0, 0.0)
+PACKET = struct.Struct("!Qdddd")
 SDK_READY = b"ready"
 SDK_STARTUP_TIMEOUT_NS = 30_000_000_000
 
 
-def checked_velocity(linear_x, angular_z):
-    """返回通过限速和有限值检查的两个底盘速度分量。"""
-    if not (abs(linear_x) <= MAX_LINEAR and abs(angular_z) <= MAX_ANGULAR):
-        raise ValueError("速度必须为有限数值且在 0.15 m/s、0.30 rad/s 以内")
-    return (linear_x, angular_z)
+def checked_velocity(linear_x, linear_y, torso_rate, angular_z):
+    """检查四个分量及底盘平面速度，拒绝非有限值和超限请求。"""
+    if not (math.hypot(linear_x, linear_y) <= MAX_LINEAR and
+            abs(linear_y) <= MAX_LATERAL and abs(torso_rate) <= MAX_TORSO and
+            abs(angular_z) <= MAX_ANGULAR):
+        raise ValueError("底盘或躯干速度超限，或包含非有限数值")
+    return (linear_x, linear_y, torso_rate, angular_z)
 
 
 def checked_twist(message):
-    """拒绝平移、抬升、滚转、俯仰或非有限值，防止异常指令发送到底盘。"""
-    if any(value != 0.0 for value in (
-        message.linear.y, message.linear.z, message.angular.x, message.angular.y
-    )):
-        raise ValueError("底盘指令仅允许 linear.x 和 angular.z")
-    return checked_velocity(message.linear.x, message.angular.z)
+    """私有 Twist 只允许底盘 X/Y、偏航和单独的躯干高度变化请求。"""
+    if message.angular.x != 0.0 or message.angular.y != 0.0:
+        raise ValueError("遥控指令不支持滚转或俯仰")
+    return checked_velocity(
+        message.linear.x, message.linear.y, message.linear.z, message.angular.z
+    )
 
 
 class CommandWatchdog:
@@ -85,6 +90,7 @@ class SdkSession:
         self._sdk = None
         self._robot = None
         self._stop_needed = False
+        self._torso_unavailable_logged = False
 
     def connect(self):
         """启动 SDK，初始化失败交给调用者统一清理并退出。"""
@@ -93,7 +99,7 @@ class SdkSession:
         if self._robot is None or not self._robot.init(set()) or not self._robot.is_running():
             raise RuntimeError("银河 G1 SDK 初始化失败")
 
-        self._log("银河 G1 SDK 已就绪。请松开 LB 并让左摇杆归中，再按住 LB 操作。")
+        self._log("银河 G1 SDK 已就绪。请松开 LB 和 RB 并将双摇杆归中，再使用对应肩键操作。")
 
     def drive(self, command, sent_ns):
         """发送一条仍在时限内的速度指令，连接断开时丢弃该指令。"""
@@ -101,9 +107,15 @@ class SdkSession:
             return False
         if not 0 <= self._clock() - sent_ns < COMMAND_TIMEOUT_NS:
             raise RuntimeError("银河 SDK 发送前指令已超时。请重启遥控入口。")
-        linear_x, angular_z = command
+        linear_x, linear_y, torso_rate, angular_z = command
+        if torso_rate and not self._torso_unavailable_logged:
+            self._log("躯干升降请求尚未接入实机执行")
+            self._torso_unavailable_logged = True
+        if not (linear_x or linear_y or angular_z):
+            self.stop()
+            return True
         self._stop_needed = True
-        status = self._robot.set_base_velocity([linear_x, 0, 0], [0, 0, angular_z], 0.0)
+        status = self._robot.set_base_velocity([linear_x, linear_y, 0], [0, 0, angular_z], 0.0)
         if status != self._sdk.ControlStatus.SUCCESS:
             raise RuntimeError(f"银河 SDK 速度发送失败 {status!r}")
         return True
@@ -147,28 +159,38 @@ def check_sdk_watchdog(watchdog, session, now_ns):
 
 
 def newest_command(connection, first_packet, ready_ns):
-    """有限批次内淘汰初始化前的数据，选择最后一条 STOP 或最新运动指令。"""
+    """取最新速度，保留同批各轴的零值，返回最后一条真实全零帧的时间。"""
     packet = first_packet
-    motion = stop = None
+    latest = None
+    stop_ns = None
+    stopped_axes = [False] * len(STOP)
     connection.setblocking(False)
     try:
         for _ in range(256):
             if not packet:
                 return None
-            sent_ns, linear_x, angular_z = PACKET.unpack(packet)
-            command = checked_velocity(linear_x, angular_z)
+            sent_ns, *values = PACKET.unpack(packet)
+            command = checked_velocity(*values)
             if sent_ns >= ready_ns:
+                if latest is not None and sent_ns < latest[0]:
+                    raise RuntimeError("银河 SDK 指令时间倒退")
+                latest = (sent_ns, command)
+                stopped_axes = [seen or value == 0.0 for seen, value in zip(stopped_axes, command)]
                 if command == STOP:
-                    stop = (sent_ns, command)
-                else:
-                    motion = (sent_ns, command)
+                    stop_ns = sent_ns
             try:
                 packet = connection.recv(PACKET.size + 1)
             except BlockingIOError:
-                return stop or motion
-        raise RuntimeError("银河 SDK 指令队列积压过多")
+                break
+        else:
+            raise RuntimeError("银河 SDK 指令队列积压过多")
     finally:
         connection.settimeout(WATCHDOG_PERIOD)
+    if latest is None:
+        return None
+    sent_ns, command = latest
+    bounded = tuple(0.0 if stopped else value for stopped, value in zip(stopped_axes, command))
+    return sent_ns, bounded, stop_ns
 
 
 def serve_sdk(connection, session, clock=time.monotonic_ns):
@@ -193,10 +215,14 @@ def serve_sdk(connection, session, clock=time.monotonic_ns):
             check_sdk_watchdog(watchdog, session, now_ns)
             if latest is None:
                 continue
-            sent_ns, command = latest
+            sent_ns, command, stop_ns = latest
             if not 0 <= now_ns - sent_ns < COMMAND_TIMEOUT_NS:
                 session.stop()
                 raise RuntimeError("银河 SDK 收到过期速度。请重启遥控入口。")
+            if not watchdog.ready and (
+                stop_ns is None or not 0 <= now_ns - stop_ns < COMMAND_TIMEOUT_NS
+            ):
+                continue
             if not watchdog.accept(command, sent_ns, now_ns) or command == STOP:
                 session.stop()
             elif not session.drive(command, sent_ns):
@@ -341,7 +367,8 @@ class BaseBridge:
         if self._worker is not None:
             self._worker.send(command, now)
         elif command != self._last_command:
-            self._log(f"干运行 linear.x={command[0]:.3f} angular.z={command[1]:.3f}")
+            x, y, torso, yaw = command
+            self._log(f"干运行 linear.x={x:.3f} linear.y={y:.3f} torso={torso:.3f} angular.z={yaw:.3f}")
         self._last_command = command
 
 

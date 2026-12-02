@@ -11,12 +11,13 @@ namespace
 {
 
 using namespace std::chrono_literals;
-using wheeltec_joy::BaseVelocity;
 using wheeltec_joy::GalbotJoySafety;
 using wheeltec_joy::JoyConfig;
+using wheeltec_joy::MotionCommand;
 using wheeltec_joy::SteadyClock;
+const auto kStart = SteadyClock::time_point{};
 
-// 在 Release 编译中也检查结果并保留失败场景。
+// Release 编译也检查测试中的运动约束。
 void check(bool passed, const char * scenario)
 {
   if (!passed) {
@@ -25,75 +26,123 @@ void check(bool passed, const char * scenario)
   }
 }
 
-// 校验转向和前后轴的符号、限值以及停车状态。
-void expected(BaseVelocity velocity, double linear, double angular, const char * scenario)
+// 校验四个运动分量，单位分别为 m/s、m/s、m/s、rad/s。
+void expected(
+  const MotionCommand & cmd, double x, double y, double torso, double yaw, const char * scenario)
 {
-  check(std::abs(velocity.linear_x - linear) < 1e-9 &&
-    std::abs(velocity.angular_z - angular) < 1e-9, scenario);
+  check(std::abs(cmd.linear_x - x) < 1e-9 && std::abs(cmd.linear_y - y) < 1e-9 &&
+    std::abs(cmd.torso_rate - torso) < 1e-9 && std::abs(cmd.angular_z - yaw) < 1e-9,
+    scenario);
 }
 
-// 模拟真实手柄：左右为第一轴，前后是第二轴，LB 是第 5 项。
-void sample(GalbotJoySafety & joy, SteadyClock::time_point time, int lb, float x, float z)
+// 模拟默认映射，两个静止扳机在数组中保留为 +1，不参与控制。
+void sample(
+  GalbotJoySafety & joy, int lb, int rb, float x, float y, float torso, float yaw,
+  SteadyClock::time_point time = kStart, const std::string & frame = {})
 {
-  joy.receive({z, x, 1.0f, 0.0f, 0.0f, 1.0f}, {0, 0, 0, 0, lb}, time);
+  joy.receive({yaw, x, 1.0f, y, torso, 1.0f}, {0, 0, 0, 0, lb, rb}, time, frame);
 }
 
-// 验证先松键归中、比例速度、四个方向及倒车时的转向约定。
-void test_motion()
+// 启动时持有任一肩键都不能使能；既有前后/转向逻辑保持。
+void test_startup_and_left()
 {
   GalbotJoySafety joy(JoyConfig{});
-  const auto now = SteadyClock::time_point{};
-  sample(joy, now, 1, 1.0f, 1.0f);
-  expected(joy.current(now), 0.0, 0.0, "startup requires released neutral");
-  sample(joy, now, 0, 1.0f, 0.0f);
-  sample(joy, now, 1, 1.0f, 0.0f);
-  expected(joy.current(now), 0.0, 0.0, "released non-neutral may not unlock");
-  sample(joy, now, 0, -0.1f, 0.1f);
-  sample(joy, now, 1, 1.0f, 0.0f);
-  expected(joy.current(now), 0.15, 0.0, "forward capped");
-  sample(joy, now, 1, 0.0f, -1.0f);
-  expected(joy.current(now), 0.0, -0.30, "right capped");
-  sample(joy, now, 1, -1.0f, 1.0f);
-  expected(joy.current(now), -0.15, 0.30, "reverse keeps left turn direction");
-  sample(joy, now, 1, 0.0f, 0.5f);
-  expected(joy.current(now), 0.0, 0.30 * (0.5 - 0.12) / 0.88, "proportional left");
-  sample(joy, now, 0, 0.5f, 1.0f);
-  expected(joy.current(now), 0.0, 0.0, "LB release stops immediately");
+  sample(joy, 1, 0, 1.0f, 0.0f, 0.0f, 0.0f);
+  sample(joy, 0, 1, 0.0f, 1.0f, 1.0f, 0.0f);
+  expected(joy.current(kStart), 0, 0, 0, 0, "startup needs both shoulders released");
+  sample(joy, 0, 0, 0.1f, 0.0f, 0.0f, 0.1f);
+  sample(joy, 1, 0, 1.0f, 0.0f, 0.0f, 0.0f);
+  expected(joy.current(kStart), 0.15, 0, 0, 0, "forward");
+  sample(joy, 1, 0, 0.0f, 0.0f, 0.0f, -1.0f);
+  expected(joy.current(kStart), 0, 0, 0, -0.30, "right turn");
+  sample(joy, 1, 0, -1.0f, 0.0f, 0.0f, 1.0f);
+  expected(joy.current(kStart), -0.15, 0, 0, 0.30, "reverse preserves left yaw");
 }
 
-// 验证 300 ms 边界和回调早于定时器两种顺序都不会续用旧速度。
+// RB 的左右和上下进入不同字段，单独松键均保持另一侧动作。
+void test_right_and_independent_release()
+{
+  JoyConfig config;
+  config.v_linear = 0.1;
+  GalbotJoySafety joy(config);
+  sample(joy, 0, 0, 0, 0, 0, 0);
+  sample(joy, 1, 1, 1, 1, 1, -1);
+  expected(joy.current(kStart), 0.1, 0.05, 0.01, -0.3, "both channels");
+  sample(joy, 1, 0, 1, 1, 1, -1);
+  expected(joy.current(kStart), 0.1, 0, 0, -0.3, "RB release only stops right");
+  sample(joy, 1, 1, 1, -1, -1, -1);
+  expected(joy.current(kStart), 0.1, 0, 0, -0.3, "right held before neutral stays locked");
+  sample(joy, 1, 0, 1, 0, 0, -1);
+  sample(joy, 0, 1, 1, -1, -1, -1);
+  expected(joy.current(kStart), 0, -0.05, -0.01, 0, "LB release only stops left");
+}
+
+// 同批松键又重新按住不会通过，旧的接收器代次也不会重新使能。
+void test_release_generation_and_reconnect()
+{
+  JoyConfig config;
+  config.v_linear = 0.1;
+  GalbotJoySafety joy(config);
+  sample(joy, 0, 0, 0, 0, 0, 0, kStart, "galbot_joy/5/0/0");
+  sample(joy, 1, 1, 1, 1, 1, -1, kStart, "galbot_joy/5/0/0");
+  sample(joy, 1, 1, 1, 1, 1, -1, kStart, "galbot_joy/5/0/1");
+  expected(joy.current(kStart), 0.1, 0, 0, -0.3, "skipped RB release clears only RB");
+  sample(joy, 1, 0, 1, 0, 0, -1, kStart, "galbot_joy/5/0/1");
+  sample(joy, 1, 1, 1, 1, 1, -1, kStart, "galbot_joy/5/1/1");
+  expected(joy.current(kStart), 0, 0.05, 0.01, 0, "skipped LB release clears only LB");
+  sample(joy, 1, 1, 1, 1, 1, -1, kStart, "galbot_joy/6/0/0");
+  expected(joy.current(kStart), 0, 0, 0, 0, "new receiver starts locked");
+  sample(joy, 0, 0, 0, 0, 0, 0, kStart, "galbot_joy/5/1/1");
+  sample(joy, 1, 1, 1, 1, 1, -1, kStart, "galbot_joy/6/0/0");
+  expected(joy.current(kStart), 0, 0, 0, 0, "old neutral cannot rearm");
+}
+
+// 合成前后和平移按一个比例限幅，保持 yaw 和躯干分量。
+void test_planar_limit()
+{
+  JoyConfig config;
+  config.v_lateral = 0.1;
+  GalbotJoySafety joy(config);
+  sample(joy, 0, 0, 0, 0, 0, 0);
+  sample(joy, 1, 1, 1, 1, 1, 1);
+  const auto cmd = joy.current(kStart);
+  check(std::hypot(cmd.linear_x, cmd.linear_y) <= 0.15, "planar speed cap");
+  check(std::abs(cmd.linear_x / cmd.linear_y - 1.5) < 1e-9, "keeps translation direction");
+  check(cmd.torso_rate == 0.01 && cmd.angular_z == 0.30, "independent torso and yaw");
+}
+
+// 300 ms 达到边界立即停车，重连须双肩松开和双杆归中。
 void test_timeout()
 {
   GalbotJoySafety joy(JoyConfig{});
-  const auto now = SteadyClock::time_point{};
-  sample(joy, now, 0, 0.0f, 0.0f);
-  sample(joy, now + 10ms, 1, 1.0f, 0.0f);
-  expected(joy.current(now + 309ms), 0.15, 0.0, "valid before timeout");
-  expected(joy.current(now + 310ms), 0.0, 0.0, "stop at timeout");
-  sample(joy, now + 311ms, 1, 1.0f, 0.0f);
-  expected(joy.current(now + 311ms), 0.0, 0.0, "held on reconnect cannot move");
-  sample(joy, now + 312ms, 0, 0.0f, 0.0f);
-  sample(joy, now + 313ms, 1, 1.0f, 0.0f);
-  expected(joy.current(now + 313ms), 0.15, 0.0, "released neutral re-arms after loss");
-  sample(joy, now + 613ms, 1, 1.0f, 0.0f);
-  expected(joy.current(now + 613ms), 0.0, 0.0, "receive checks elapsed without timer");
+  sample(joy, 0, 0, 0, 0, 0, 0);
+  sample(joy, 1, 1, 1, 0, 1, 0, kStart + 10ms);
+  expected(joy.current(kStart + 309ms), 0.15, 0, 0.01, 0, "fresh before limit");
+  expected(joy.current(kStart + 310ms), 0, 0, 0, 0, "timeout stops both");
+  sample(joy, 0, 1, 0, 0, 1, 0, kStart + 311ms);
+  sample(joy, 1, 1, 1, 0, 1, 0, kStart + 312ms);
+  expected(joy.current(kStart + 312ms), 0, 0, 0, 0, "one released is insufficient");
+  sample(joy, 0, 0, 0, 0, 0, 0, kStart + 313ms);
+  sample(joy, 1, 1, 1, 0, 1, 0, kStart + 314ms);
+  expected(joy.current(kStart + 314ms), 0.15, 0, 0.01, 0, "fresh neutral re-arms");
+  sample(joy, 1, 1, 1, 0, 1, 0, kStart + 614ms);
+  expected(joy.current(kStart + 614ms), 0, 0, 0, 0, "receive also checks timeout");
 }
 
-// 每种畸形输入都必须清除使能状态，合规的持键帧也不能恢复。
+// 任意畸形输入都关闭两组使能；后续持键不能直接恢复。
 void reject_bad_sample(
   const std::vector<float> & axes, const std::vector<std::int32_t> & buttons)
 {
   GalbotJoySafety joy(JoyConfig{});
-  const auto now = SteadyClock::time_point{};
-  sample(joy, now, 0, 0.0f, 0.0f);
-  sample(joy, now, 1, 1.0f, 0.0f);
-  joy.receive(axes, buttons, now);
-  expected(joy.current(now), 0.0, 0.0, "bad Joy stops motion");
-  sample(joy, now, 1, 1.0f, 0.0f);
-  expected(joy.current(now), 0.0, 0.0, "bad Joy requires new release and neutral");
+  sample(joy, 0, 0, 0, 0, 0, 0);
+  sample(joy, 1, 1, 1, 0, 1, 0);
+  joy.receive(axes, buttons, kStart);
+  expected(joy.current(kStart), 0, 0, 0, 0, "bad Joy stops both");
+  sample(joy, 1, 1, 1, 0, 1, 0);
+  expected(joy.current(kStart), 0, 0, 0, 0, "fault requires fresh common neutral");
 }
 
-// 错误参数必须在构造时拒绝。
+// 错误参数必须在构造时拒绝，不启动控制节点。
 void reject_bad_config(JoyConfig config)
 {
   try {
@@ -107,24 +156,33 @@ void reject_bad_config(JoyConfig config)
 
 }  // namespace
 
-// 独立于 ROS 运行底盘手柄保护测试。
+// 独立于 ROS 运行银河底盘及躯干速度意图的输入保护测试。
 int main()
 {
-  test_motion();
+  test_startup_and_left();
+  test_right_and_independent_release();
+  test_release_generation_and_reconnect();
+  test_planar_limit();
   test_timeout();
-  reject_bad_sample({}, {0, 0, 0, 0, 1});
-  reject_bad_sample({0, 1}, {1});
-  reject_bad_sample({0, 1, std::numeric_limits<float>::quiet_NaN()}, {0, 0, 0, 0, 1});
-  reject_bad_sample({0, 2}, {0, 0, 0, 0, 1});
-  reject_bad_sample({0, 1}, {0, 0, 0, 0, 2});
+  reject_bad_sample({}, {0, 0, 0, 0, 1, 1});
+  reject_bad_sample({0, 1, 1, 0, 1}, {0, 0, 0, 0, 1});
+  reject_bad_sample({0, 1, 1, 0, std::numeric_limits<float>::quiet_NaN()}, {0, 0, 0, 0, 1, 1});
+  reject_bad_sample({0, 1, 1, 0, 2}, {0, 0, 0, 0, 1, 1});
+  reject_bad_sample({0, 1, 1, 0, 1}, {0, 0, 0, 0, 1, 2});
   JoyConfig config;
   config.axis_linear = -1;
   reject_bad_config(config);
   config = JoyConfig{};
-  config.deadzone = std::numeric_limits<double>::infinity();
+  config.axis_torso = config.axis_lateral;
   reject_bad_config(config);
   config = JoyConfig{};
-  config.v_angular = 0.31;
+  config.v_lateral = 0.11;
   reject_bad_config(config);
-  std::cout << "Galbot Joy safety checks passed\n";
+  config = JoyConfig{};
+  config.v_torso = 0.021;
+  reject_bad_config(config);
+  config = JoyConfig{};
+  config.deadzone = std::numeric_limits<double>::infinity();
+  reject_bad_config(config);
+  std::cout << "Galbot dual-stick safety checks passed\n";
 }

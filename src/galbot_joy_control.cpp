@@ -4,7 +4,6 @@
 #include <exception>
 #include <iostream>
 #include <memory>
-#include <string>
 
 #include "geometry_msgs/msg/twist.hpp"
 #include "rcl_interfaces/msg/parameter_descriptor.hpp"
@@ -16,7 +15,7 @@
 namespace
 {
 
-using wheeltec_joy::BaseVelocity;
+using wheeltec_joy::MotionCommand;
 using wheeltec_joy::SteadyClock;
 using namespace std::chrono_literals;
 
@@ -72,9 +71,15 @@ private:
     config.axis_linear = declare_parameter("axis_linear", config.axis_linear, readonly);
     config.axis_angular = declare_parameter("axis_angular", config.axis_angular, readonly);
     config.enable_button = declare_parameter("enable_button", config.enable_button, readonly);
+    config.axis_lateral = declare_parameter("axis_lateral", config.axis_lateral, readonly);
+    config.axis_torso = declare_parameter("axis_torso", config.axis_torso, readonly);
+    config.right_enable_button = declare_parameter(
+      "right_enable_button", config.right_enable_button, readonly);
     config.deadzone = declare_parameter("deadzone", config.deadzone, readonly);
     config.v_linear = declare_parameter("v_linear", config.v_linear, readonly);
     config.v_angular = declare_parameter("v_angular", config.v_angular, readonly);
+    config.v_lateral = declare_parameter("v_lateral", config.v_lateral, readonly);
+    config.v_torso = declare_parameter("v_torso", config.v_torso, readonly);
     return config;
   }
 
@@ -106,7 +111,6 @@ private:
     }
     sdk_ready_ = ready;
     safety_.reset();
-    input_frame_.clear();
     if (ready) {
       subscribe_to_joy();
     } else {
@@ -121,34 +125,31 @@ private:
     if (!sdk_ready_) {
       return;
     }
-    if (input_frame_ != msg.header.frame_id) {
-      input_frame_ = msg.header.frame_id;
-      safety_.reset();
-      if (last_moving_) {
-        publish({});
-      }
-    }
     const auto now = SteadyClock::now();
     if (recent_joy(msg)) {
-      safety_.receive(msg.axes, msg.buttons, now);
+      safety_.receive(msg.axes, msg.buttons, now, msg.header.frame_id);
     } else {
       safety_.reset();
     }
-    if (last_moving_ && !safety_.current(now).moving()) {
-      publish({});
+    const auto command = safety_.current(now);
+    if (command.stops_part_of(last_command_)) {
+      publish(command);
     }
   }
 
-  // 使用零值初始化全部分量，只赋值允许的前进轴及转向轴。
-  void publish(BaseVelocity velocity)
+  // 私有 Twist 的 linear.z 表示躯干请求，底盘 SDK 另行分流处理。
+  void publish(MotionCommand command)
   {
-    geometry_msgs::msg::Twist cmd;
-    if (!stop_requested) {
-      cmd.linear.x = velocity.linear_x;
-      cmd.angular.z = velocity.angular_z;
+    if (stop_requested) {
+      command = {};
     }
-    commands_->publish(cmd);
-    last_moving_ = cmd.linear.x != 0.0 || cmd.angular.z != 0.0;
+    geometry_msgs::msg::Twist msg;
+    msg.linear.x = command.linear_x;
+    msg.linear.y = command.linear_y;
+    msg.linear.z = command.torso_rate;
+    msg.angular.z = command.angular_z;
+    commands_->publish(msg);
+    last_command_ = command;
   }
 
   rclcpp::Clock wall_clock_{RCL_SYSTEM_TIME};
@@ -157,9 +158,8 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::Joy>::SharedPtr joy_;
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr readiness_;
-  std::string input_frame_;
+  MotionCommand last_command_;
   bool sdk_ready_ = false;
-  bool last_moving_ = false;
 };
 
 }  // namespace

@@ -7,6 +7,8 @@ device_path="${GALBOT_JOY_DEVICE_PATH:-/dev/input/by-id/usb-Flydigi_Flydigi_Dire
 device_name="${GALBOT_JOY_DEVICE_NAME:-Microsoft X-Box360 pad}"
 v_linear="${GALBOT_JOY_V_LINEAR:-0.10}"
 v_angular="${GALBOT_JOY_V_ANGULAR:-0.20}"
+v_lateral="${GALBOT_JOY_V_LATERAL:-0.05}"
+v_torso="${GALBOT_JOY_V_TORSO:-0.01}"
 
 if [[ "$device_path" != /dev/input/by-id/*-event-joystick ]]; then
     printf '无效的接收器路径 %s\n' "$device_path" >&2
@@ -30,4 +32,5 @@ fi
 
 printf '开始预热银河 SDK，同时等待目标飞智接收器\n'
 exec /bin/bash "$launcher" "device_path:=$device_path" "device_name:=$device_name" \
-    dry_run:=false "v_linear:=$v_linear" "v_angular:=$v_angular"
+    dry_run:=false "v_linear:=$v_linear" "v_angular:=$v_angular" \
+    "v_lateral:=$v_lateral" "v_torso:=$v_torso"

@@ -30,19 +30,19 @@ def device_node(context, remappings, joy_topic):
     path = LaunchConfiguration("device_path").perform(context)
     name = LaunchConfiguration("device_name").perform(context)
     if path:
-        if (
-            LaunchConfiguration("axis_linear").perform(context) != "1" or
-            LaunchConfiguration("axis_angular").perform(context) != "0" or
-            LaunchConfiguration("enable_button").perform(context) != "4"
-        ):
-            raise ValueError("by-id 模式固定使用左摇杆和 LB")
+        mapping = {
+            "axis_linear": "1", "axis_angular": "0", "enable_button": "4",
+            "axis_lateral": "3", "axis_torso": "4", "right_enable_button": "5",
+        }
+        if any(LaunchConfiguration(key).perform(context) != value
+               for key, value in mapping.items()):
+            raise ValueError("by-id 模式固定使用飞智手柄的双摇杆和肩键映射")
         return Node(
             package="wheeltec_joy", executable="galbot_joy_device_guard.py", output="screen",
             remappings=remappings,
             parameters=[{
                 "device_path": path,
                 "device_name": name or "Microsoft X-Box360 pad",
-                "deadzone": parameter("deadzone", float),
             }],
         )
     device_id = int(LaunchConfiguration("device_id").perform(context))
@@ -94,9 +94,14 @@ def start_group(context):
             "axis_linear": parameter("axis_linear", int),
             "axis_angular": parameter("axis_angular", int),
             "enable_button": parameter("enable_button", int),
+            "axis_lateral": parameter("axis_lateral", int),
+            "axis_torso": parameter("axis_torso", int),
+            "right_enable_button": parameter("right_enable_button", int),
             "deadzone": parameter("deadzone", float),
             "v_linear": parameter("v_linear", float),
             "v_angular": parameter("v_angular", float),
+            "v_lateral": parameter("v_lateral", float),
+            "v_torso": parameter("v_torso", float),
             "dry_run": dry_run,
         }],
     )
@@ -119,7 +124,9 @@ def generate_launch_description():
     defaults = {
         "device_id": "0", "device_name": "", "device_path": "",
         "axis_linear": "1", "axis_angular": "0", "enable_button": "4",
-        "deadzone": "0.12", "v_linear": "0.15", "v_angular": "0.30", "dry_run": "true",
+        "axis_lateral": "3", "axis_torso": "4", "right_enable_button": "5",
+        "deadzone": "0.12", "v_linear": "0.15", "v_angular": "0.30",
+        "v_lateral": "0.05", "v_torso": "0.01", "dry_run": "true",
     }
     return LaunchDescription([
         *(DeclareLaunchArgument(name, default_value=value) for name, value in defaults.items()),
