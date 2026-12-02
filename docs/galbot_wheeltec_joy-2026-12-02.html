@@ -25,4 +25,17 @@
 <tr><td>2026-12-02 16:25:26（汇总）</td><td>部署一致性与主工作区复验</td><td>SHA-256、Python unittest、g++ -Werror、py_compile、bash -n、git diff --check</td><td>功能提交与主机逐文件比对；Windows 主工作区</td><td>通过</td><td>11 个修改文件哈希全部一致；Windows 9 通过/2 Linux 专项跳过；Linux 两项已通过</td><td>部署源码与提交一致；无空白错误</td><td>仅推送源码、配置、测试和文档</td></tr>
 </tbody></table>
 <p>运行与观察命令见 <a href="../readme_20261202.md">当天使用入口</a>。原始日志在主机 <code>/tmp/galbot-joy-dev-20261202/</code>。尚未下发非零真机底盘速度；无线断联、实物松键停车与制动距离待现场验收。SDK 或操作系统卡死/掉电时，程序看门狗不能保证实物停车。</p></section>
+<section><h2>2026-12-02 17:06:57 — 开机自启、USB 等待与实体手柄验证</h2>
+<p>新增 systemd 自启服务、普通用户 input 权限、固定 by-id 设备驱动、完整初始帧与松键周期门禁、SDK 提前预热及握手、真机独占锁、干运行话题隔离、本机域79。功能提交 <code>b0a3cbd523ad75f7e44e1e8b9019618a8ef061e8</code>。现场确认：拔出或未插 USB 时自启保持 enabled，后台没有 USB 总等待时限；插回后重新确认松 LB 和归中。</p>
+<table><thead><tr><th>测试时间</th><th>测试对象</th><th>命令或入口</th><th>配置与场景</th><th>是否通过</th><th>关键指标</th><th>结论</th><th>后续动作</th></tr></thead><tbody>
+<tr><td>2026-12-02 17:06:57（汇总）</td><td>最终构建和回归</td><td>colcon build / ctest -R '^galbot_'</td><td>实际 Foxy，SDK用替身回归</td><td>通过</td><td>构建27.7秒；C++安全测试通过；Linux Python 21/21无跳过；CTest 2/2、0.40秒</td><td>预热、旧输入、停机、批次松键和设备晚插入回归通过</td><td>纳入永久门槛</td></tr>
+<tr><td>2026-12-02 16:52</td><td>实体手柄操作</td><td>独立域89、dry_run=true、by-id驱动</td><td>用户实际按 LB，前后左右再回中松键</td><td>通过</td><td>四方向均检测到；4729条指令；退出0；向前/后为正/负线速度，左/右为正/负角速度</td><td>已确认实体轴和 LB 映射；未驱动实物</td><td>真实行驶与制动另验</td></tr>
+<tr><td>2026-12-02 16:52—16:55</td><td>服务安装</td><td>install_galbot_joy_service.sh / systemd-analyze verify</td><td>User=galbot，SupplementaryGroups=input，systemd245</td><td>通过</td><td>安装0、verify0；先enabled/inactive；显式start后active</td><td>仅新建本项目服务；没有修改厂家服务</td><td>没有为验证而重启整机</td></tr>
+<tr><td>2026-12-02 16:55</td><td>预热、锁与待机</td><td>正式 service / idle-check.log</td><td>本机域79，SDK进程剥离ROS发现变量</td><td>通过</td><td>SDK就绪；FD9绑定服务锁；重复实例exit1；161条待机指令全零，最大间隔0.063秒</td><td>高负载现状下本段待机通信正常；不代表长期压力验收</td><td>交付仍保留门禁与保守限速</td></tr>
+<tr><td>2026-12-02 16:58:48—16:59:26</td><td>实际无线关机/重连</td><td>journalctl内核与galbot-joy.service日志</td><td>用户关机约30秒，接收器USB节点消失</td><td>通过</td><td>16:58:48断开并清理；16:58:53自动重启；16:59:06无设备时SDK已就绪；16:59:26重新绑定</td><td>真实节点缺失时持续等待，设备回来自动接入；开机自启保持启用</td><td>未以非零行驶测试物理停车</td></tr>
+<tr><td>2026-12-02 17:01:37—17:01:54</td><td>手动停机与再次启动</td><td>systemctl stop / start</td><td>普通服务管理</td><td>通过</td><td>stop退出0；MainPID0、inactive、cgroup空；4秒后仍停机；start后SDK就绪、active</td><td>手动停止不会被Restart=always拉起；正常启动可恢复</td><td>交付保持enabled/active</td></tr>
+<tr><td>2026-12-02 17:06:57</td><td>主工作区与独立审查</td><td>Python unittest / g++ -Werror / git diff --check / 代码复审</td><td>主工作区Windows，Linux专属已由主机通过</td><td>通过</td><td>Windows19通过/2专项跳过；最终审查无阻断；无凭据及原始真机数据入库</td><td>仅代码、配置、测试与说明推送Git</td><td>经SSH推送main</td></tr>
+</tbody></table>
+<p>涉及文件：<code>src/galbot_joy_device_guard.py</code>、SDK桥、C++控制器、launch、<code>systemd/*</code>、安装与服务脚本、构建清单、测试及README。设备等待每次250毫秒重试，没有总体期限；30秒期限只用于SDK握手。工作区备份 <code>/home/galbot/galbot_joy_ws_before_autostart_20261202_1641</code>，原始诊断 <code>/tmp/galbot-joy-autostart-20261202/</code>。</p>
+<p>未完成：整机冷启动验证、真实行驶/实物制动距离、长时间运行验收，以及接收器仍在线时其他无线故障的行为。未修改主机系统时间验证NTP回拨；相关绝对时间截止已移除并经审查。当前承诺为自动待命和安全门禁，不将SDK发送成功当成实物停车证明。</p></section>
 </body></html>
