@@ -216,6 +216,9 @@ def sdk_environment(sdk_dir):
     env["PYTHONNOUSERSITE"] = "1"
     env.pop("LD_PRELOAD", None)
     env.pop("PYTHONHOME", None)
+    # ROS 图只在本机独立域，银河 SDK 不继承遥控服务的 DDS 发现约束。
+    env.pop("ROS_LOCALHOST_ONLY", None)
+    env.pop("ROS_DOMAIN_ID", None)
     return env
 
 

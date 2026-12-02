@@ -85,4 +85,11 @@ ros2 topic echo /galbot_joy_dry_run/joy
 ros2 topic echo /galbot_joy_dry_run/cmd_vel
 ```
 
-检查实机入口的话题时使用 `/galbot_joy/joy` 和 `/galbot_joy/cmd_vel`。旧 `wheeltec_joy` 和轮趣入口沿用原行为。旧夹爪和语音节点 `joy_remote` 默认关闭。需要构建时先安装并加载 `rclcpp_action`、`control_msgs` 和 `preset_voice`，再指定 `-DBUILD_LEGACY_REMOTE=ON`。
+实机 ROS 话题仅在机器人本机的域 79 内可见。在机器人上查看：
+
+```bash
+ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79 ros2 topic echo /galbot_joy/joy
+ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79 ros2 topic echo /galbot_joy/cmd_vel
+```
+
+旧 `wheeltec_joy` 和轮趣入口沿用原行为。旧夹爪和语音节点 `joy_remote` 默认关闭。需要构建时先安装并加载 `rclcpp_action`、`control_msgs` 和 `preset_voice`，再指定 `-DBUILD_LEGACY_REMOTE=ON`。

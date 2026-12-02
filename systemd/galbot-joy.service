@@ -10,6 +10,8 @@ User=galbot
 SupplementaryGroups=input
 EnvironmentFile=-/etc/default/galbot-joy
 Environment=ROS_LOG_DIR=/run/galbot-joy/ros-log
+Environment=ROS_LOCALHOST_ONLY=1
+Environment=ROS_DOMAIN_ID=79
 RuntimeDirectory=galbot-joy
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=restart

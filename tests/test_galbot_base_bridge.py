@@ -1,13 +1,16 @@
 """用替身 SDK 和真实本地套接字验证桥接器的失效保护。"""
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import socket
 import sys
+from tempfile import TemporaryDirectory
 from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import galbot_base_bridge as bridge  # noqa: E402
@@ -174,6 +177,21 @@ class BridgeTest(unittest.TestCase):
         node.receive(twist())
         node.receive(twist(-0.15))
         self.assertEqual(sent, [bridge.STOP, (-0.15, 0.0)])
+
+    def test_sdk_environment_does_not_inherit_ros_discovery_limits(self):
+        """只隔离 ROS 遥控话题，SDK 的进程环境不受父进程的发现限制。"""
+        with TemporaryDirectory() as directory:
+            library = Path(directory) / "libgalbot_sdk.so.1.10.0"
+            library.touch()
+            settings = {"ROS_LOCALHOST_ONLY": "1", "ROS_DOMAIN_ID": "79"}
+            with patch.dict(os.environ, settings):
+                env = bridge.sdk_environment(directory)
+                self.assertEqual(os.environ["ROS_DOMAIN_ID"], "79")
+                self.assertEqual(os.environ["ROS_LOCALHOST_ONLY"], "1")
+            self.assertNotIn("ROS_LOCALHOST_ONLY", env)
+            self.assertNotIn("ROS_DOMAIN_ID", env)
+            self.assertEqual(env["LD_LIBRARY_PATH"], str(library.parent.resolve()))
+            self.assertEqual(env["PYTHONPATH"], str(library.parent.resolve()))
 
     def test_worker_handshake_deadline(self):
         """无就绪通知时不阻塞 ROS，达到 30 秒即退出。"""

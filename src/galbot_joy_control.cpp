@@ -37,13 +37,12 @@ public:
     auto command_qos = rclcpp::QoS(1).reliable().durability_volatile();
     command_qos.lifespan(rclcpp::Duration(0, 100000000));
     commands_ = create_publisher<geometry_msgs::msg::Twist>("/galbot_joy/cmd_vel", command_qos);
-    auto joy_qos = rclcpp::QoS(1).best_effort().durability_volatile();
-    joy_ = create_subscription<sensor_msgs::msg::Joy>(
-      "/galbot_joy/joy", joy_qos, [this](sensor_msgs::msg::Joy::ConstSharedPtr msg) {receive(*msg);});
     rcl_interfaces::msg::ParameterDescriptor readonly;
     readonly.read_only = true;
     sdk_ready_ = declare_parameter("dry_run", true, readonly);
-    if (!sdk_ready_) {
+    if (sdk_ready_) {
+      subscribe_to_joy();
+    } else {
       auto ready_qos = rclcpp::QoS(1).reliable().transient_local();
       readiness_ = create_subscription<std_msgs::msg::Bool>(
         "/galbot_joy/sdk_ready", ready_qos,
@@ -86,22 +85,32 @@ private:
     if (stamp.sec < 0 || stamp.nanosec >= 1000000000u) {
       return false;
     }
-    const auto recorded = rclcpp::Time(stamp, RCL_SYSTEM_TIME);
-    const auto age = wall_clock_.now() - recorded;
-    return recorded.nanoseconds() >= min_joy_stamp_ns_ && age.nanoseconds() >= 0 &&
+    const auto age = wall_clock_.now() - rclcpp::Time(stamp, RCL_SYSTEM_TIME);
+    return age.nanoseconds() >= 0 &&
            age.nanoseconds() < std::chrono::nanoseconds(wheeltec_joy::kJoyTimeout).count();
   }
 
-  // SDK 就绪才开始接收手柄。此刻丢掉之前的输入和使能状态。
+  // 只收匹配后发布的样本，避免积压输入及校时回拨后的长期门禁。
+  void subscribe_to_joy()
+  {
+    auto joy_qos = rclcpp::QoS(1).best_effort().durability_volatile();
+    joy_ = create_subscription<sensor_msgs::msg::Joy>(
+      "/galbot_joy/joy", joy_qos, [this](sensor_msgs::msg::Joy::ConstSharedPtr msg) {receive(*msg);});
+  }
+
+  // SDK 状态切换时撤销旧使能；重复的就绪通知不重建订阅。
   void receive_readiness(bool ready)
   {
     if (sdk_ready_ == ready) {
       return;
     }
     sdk_ready_ = ready;
-    min_joy_stamp_ns_ = wall_clock_.now().nanoseconds();
     safety_.reset();
-    if (!ready) {
+    input_frame_.clear();
+    if (ready) {
+      subscribe_to_joy();
+    } else {
+      joy_.reset();
       publish({});
     }
   }
@@ -149,7 +158,6 @@ private:
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr readiness_;
   std::string input_frame_;
-  std::int64_t min_joy_stamp_ns_ = 0;
   bool sdk_ready_ = false;
   bool last_moving_ = false;
 };
