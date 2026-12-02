@@ -23,7 +23,7 @@ def event(kind, index, value):
 def initial_state(lb=0, x=0, y=0, rb=0, right_x=0, right_y=0):
     """生成两组摇杆与肩键的完整初始化帧。"""
     axes = b"".join(event(guard.AXIS | guard.INITIAL, i, v)
-                    for i, v in enumerate((x, y, -32767, right_x, right_y)))
+                    for i, v in enumerate((x, y, -32767, right_x, right_y, -32767)))
     buttons = b"".join(event(guard.BUTTON | guard.INITIAL, i, v)
                        for i, v in enumerate((0, 0, 0, 0, lb, rb)))
     return axes + buttons
@@ -70,7 +70,7 @@ class ReceiverTest(unittest.TestCase):
 
     def test_waits_for_initial_axes_and_buttons(self):
         """无初始帧及不完整的 late 帧均不就绪，保留真实启动时的 LB。"""
-        state = guard.JoyState(5, 6)
+        state = guard.JoyState(6, 6)
         self.assertFalse(state.complete)
         frames = initial_state(lb=1, x=-32768, y=32767, rb=1, right_x=16384, right_y=-32767)
         state.ingest(frames[:-guard.EVENT.size])
@@ -79,11 +79,11 @@ class ReceiverTest(unittest.TestCase):
         self.assertTrue(state.complete)
         self.assertEqual(state.buttons[guard.LB_BUTTON], 1)
         self.assertEqual(state.buttons[guard.RB_BUTTON], 1)
-        self.assertEqual(state.axes, [1.0, -1.0, 1.0, -16384 / 32767.0, 1.0])
+        self.assertEqual(state.axes, [1.0, -1.0, 1.0, -16384 / 32767.0, 1.0, 1.0])
 
     def test_shoulder_release_then_press_preserves_independent_generations(self):
         """同批松手后又按住仍留下代次，另一肩键和轴值保持真实状态。"""
-        state = guard.JoyState(5, 6)
+        state = guard.JoyState(6, 6)
         state.ingest(initial_state(lb=1, x=-10000, rb=1, right_x=12500))
         state.ingest(event(guard.BUTTON, 5, 0) + event(guard.BUTTON, 5, 1))
         self.assertEqual(state.buttons[4:6], [1, 1])
@@ -92,16 +92,57 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual(state.buttons[4:6], [1, 1])
         self.assertEqual(state.release_generation, {4: 1, 5: 1})
 
+    def test_short_face_press_retains_event_time_neutrality(self):
+        """短按与松开同批出现时保留按下瞬间的回中资格。"""
+        state = guard.JoyState(6, 6)
+        state.ingest(initial_state(lb=1))
+
+        def tap(button):
+            """生成短按和释放，快照最后只看见面键已松开。"""
+            return event(guard.BUTTON, button, 1) + event(guard.BUTTON, button, 0)
+
+        state.ingest(
+            tap(guard.Y_BUTTON) + event(guard.BUTTON, guard.LB_BUTTON, 0)
+            + tap(guard.X_BUTTON) + event(guard.AXIS, 5, 32767)
+            + tap(guard.B_BUTTON) + event(guard.AXIS, 5, -32767)
+            + event(guard.AXIS, 0, 32767) + tap(guard.A_BUTTON)
+            + event(guard.AXIS, 0, 0)
+        )
+        self.assertEqual(tuple(state.press_generation.values()), (1, 1, 1, 1))
+        self.assertEqual(state.eligible_mask, 1 << guard.X_BUTTON)
+        self.assertEqual(state.buttons, [0] * 6)
+        state.ingest(tap(guard.Y_BUTTON))
+        self.assertEqual(state.press_generation[guard.Y_BUTTON], 2)
+        self.assertEqual(state.eligible_mask, (1 << guard.X_BUTTON) | (1 << guard.Y_BUTTON))
+
+    def test_initial_and_duplicate_events_are_not_button_edges(self):
+        """初始持键与重复状态均不产生按下或释放沿。"""
+        state = guard.JoyState(6, 6)
+        y = event(guard.BUTTON | guard.INITIAL, guard.Y_BUTTON, 1)
+        frames = initial_state()
+        offset = (6 + guard.Y_BUTTON) * guard.EVENT.size
+        state.ingest(frames[:offset] + y + frames[offset + guard.EVENT.size:])
+        state.ingest(event(guard.BUTTON, guard.Y_BUTTON, 1))
+        state.ingest(event(guard.BUTTON, guard.LB_BUTTON, 0))
+        self.assertEqual(state.press_generation[guard.Y_BUTTON], 0)
+        self.assertEqual(state.release_generation[guard.LB_BUTTON], 0)
+        self.assertEqual(state.eligible_mask, 0)
+
+    def test_requires_both_trigger_axes(self):
+        """缺少任一扳机的设备不进入遥控输入。"""
+        with self.assertRaisesRegex(ValueError, "扳机"):
+            guard.JoyState(5, 6)
+
     def test_joydev_overflow_requires_new_connection(self):
         """已连接时再次收到内核 INIT，视为丢过事件，不发布原状态。"""
-        state = guard.JoyState(5, 6)
+        state = guard.JoyState(6, 6)
         state.ingest(initial_state(lb=1))
         with self.assertRaisesRegex(RuntimeError, "积压"):
             state.ingest(initial_state())
 
     def test_overflow_after_initial_state_within_same_packet(self):
         """同一块最后一条正常 INIT 后，另一轮 INIT 也必须触发故障。"""
-        state = guard.JoyState(5, 6)
+        state = guard.JoyState(6, 6)
         with self.assertRaisesRegex(RuntimeError, "积压"):
             state.ingest(initial_state() + event(guard.BUTTON | guard.INITIAL, 0, 0))
 
@@ -122,7 +163,7 @@ class ReceiverTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "重新枚举"):
             device.sample()
         device._reader.snapshot.assert_not_called()
-        self.assertFalse(guard.JoyState(5, 6).complete)
+        self.assertFalse(guard.JoyState(6, 6).complete)
 
     def test_missing_first_device_can_connect_later(self):
         """启动无设备时留在等待，设备随后可读时返回新连接。"""
@@ -158,7 +199,7 @@ class ReceiverTest(unittest.TestCase):
                 open=Mock(side_effect=[8, 9]), fstat=Mock(return_value=metadata), close=close,
             ):
                 with patch.object(guard, "input_parent", return_value=Path("receiver")):
-                    with patch.object(guard, "joydev_info", return_value=("Test Pad", 5, 6)):
+                    with patch.object(guard, "joydev_info", return_value=("Test Pad", 6, 6)):
                         with guard.ExitStack() as resources:
                             device = guard.BoundReceiver(by_id, "Test Pad", resources)
                             self.assertTrue(poll_entered.wait(1))
@@ -195,7 +236,7 @@ class JoyReaderTest(unittest.TestCase):
             snapshot_stamped.set()
             return 23
 
-        reader = guard.JoyReader(guard.JoyState(5, 6), input_device.wait_for_input,
+        reader = guard.JoyReader(guard.JoyState(6, 6), input_device.wait_for_input,
                                  input_device.read, wall_clock=stamp)
         reader.start()
         try:
@@ -213,7 +254,7 @@ class JoyReaderTest(unittest.TestCase):
         """读者解析内核重新同步状态时保留故障，快照端禁止读旧值。"""
         input_device = QueuedInput()
         input_device.feed(initial_state(lb=1) + initial_state())
-        reader = guard.JoyReader(guard.JoyState(5, 6), input_device.wait_for_input,
+        reader = guard.JoyReader(guard.JoyState(6, 6), input_device.wait_for_input,
                                  input_device.read)
         reader.start()
         try:
@@ -242,7 +283,7 @@ class JoyReaderTest(unittest.TestCase):
             writer = resources.enter_context(os.fdopen(write_fd, "wb", buffering=0))
             writer.write(initial_state(rb=1))
             reader = guard.JoyReader(
-                guard.JoyState(5, 6), lambda: guard.wait_for_input(poller),
+                guard.JoyState(6, 6), lambda: guard.wait_for_input(poller),
                 lambda: os.read(read_fd, guard.EVENT.size * 64), wall_clock=stamp,
             )
             resources.callback(reader.close)
@@ -258,10 +299,12 @@ class JoyReaderTest(unittest.TestCase):
     def test_idle_poll_refreshes_stamp_without_republishing_one_snapshot(self):
         """无事件的健康轮询保持静止快照新鲜，只有卡住时进入停机。"""
         steady, wall = [0], [11]
-        reader = guard.JoyReader(guard.JoyState(5, 6), lambda: False, lambda: None,
+        reader = guard.JoyReader(guard.JoyState(6, 6), lambda: False, lambda: None,
                                  clock=lambda: steady[0], wall_clock=lambda: wall[0])
         self.assertTrue(reader._apply([initial_state(lb=1)]))
-        self.assertEqual(reader.snapshot().stamp_ns, 11)
+        snapshot = reader.snapshot()
+        self.assertEqual(snapshot.stamp_ns, 11)
+        self.assertEqual(snapshot.frame_id(17), "galbot_joy_v2/17/0/0/0/0/0/0/0")
         self.assertIsNone(reader.snapshot())
         steady[0], wall[0] = 100_000_000, 22
         self.assertTrue(reader._apply(()))
@@ -278,7 +321,7 @@ class JoyReaderTest(unittest.TestCase):
     def test_processing_gap_does_not_renew_a_held_snapshot(self):
         """取到合法包后若解析期间错过心跳期限，仍把超时锁存为故障。"""
         steady = [0]
-        state = guard.JoyState(5, 6)
+        state = guard.JoyState(6, 6)
         reader = guard.JoyReader(state, lambda: False, lambda: None, clock=lambda: steady[0])
         self.assertTrue(reader._apply([initial_state(rb=1)]))
         steady[0] = guard.READER_TIMEOUT_NS - 1
@@ -297,7 +340,7 @@ class JoyReaderTest(unittest.TestCase):
     def test_late_initial_state_is_required_and_wait_is_finite(self):
         """初次 INIT 可分批到达，缺最后一项时仍保有有限启动期限。"""
         now = [0]
-        reader = guard.JoyReader(guard.JoyState(5, 6), lambda: False, lambda: None,
+        reader = guard.JoyReader(guard.JoyState(6, 6), lambda: False, lambda: None,
                                  clock=lambda: now[0])
         self.assertIsNone(reader.snapshot())
         initial = initial_state(rb=1)
@@ -306,7 +349,7 @@ class JoyReaderTest(unittest.TestCase):
         self.assertIsNone(reader.snapshot())
         self.assertTrue(reader._apply([initial[-guard.EVENT.size:]]))
         self.assertEqual(reader.snapshot().buttons[guard.RB_BUTTON], 1)
-        slow = guard.JoyReader(guard.JoyState(5, 6), lambda: False, lambda: None,
+        slow = guard.JoyReader(guard.JoyState(6, 6), lambda: False, lambda: None,
                                clock=lambda: now[0])
         now[0] += guard.INITIAL_TIMEOUT_NS
         with self.assertRaisesRegex(RuntimeError, "初始状态接收超时"):

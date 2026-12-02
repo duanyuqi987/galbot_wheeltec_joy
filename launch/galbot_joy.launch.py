@@ -1,4 +1,4 @@
-"""启动银河 G1 底盘手柄遥控，干运行使用独立话题。"""
+"""启动银河 G1 底盘和双臂手柄遥控，干运行使用独立话题。"""
 
 import os
 from pathlib import Path
@@ -43,6 +43,7 @@ def device_node(context, remappings, joy_topic):
             parameters=[{
                 "device_path": path,
                 "device_name": name or "Microsoft X-Box360 pad",
+                "deadzone": parameter("deadzone", float),
             }],
         )
     device_id = int(LaunchConfiguration("device_id").perform(context))
@@ -83,7 +84,8 @@ def start_group(context):
     joy_topic = namespace + "/joy"
     remappings = [
         ("/galbot_joy/joy", joy_topic),
-        ("/galbot_joy/cmd_vel", namespace + "/cmd_vel"),
+        ("/galbot_joy/control", namespace + "/control"),
+        ("/galbot_joy/status", namespace + "/status"),
         ("/galbot_joy/sdk_ready", namespace + "/sdk_ready"),
     ] if dry_run else []
     driver = device_node(context, remappings, joy_topic)
@@ -114,7 +116,7 @@ def start_group(context):
     return [
         stop_on_exit(driver, "手柄驱动已退出"),
         stop_on_exit(control, "手柄速度控制已退出"),
-        stop_on_exit(bridge, "银河底盘桥接已退出"),
+        stop_on_exit(bridge, "银河遥控桥接已退出"),
         driver, control, bridge,
     ]
 
