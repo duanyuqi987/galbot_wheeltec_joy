@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><title>银河 G1 底盘遥控适配记录</title>
+<style>body{font:16px/1.6 system-ui,sans-serif;max-width:1200px;margin:36px auto;padding:0 24px;color:#202934}table{border-collapse:collapse;width:100%;font-size:14px}td,th{border:1px solid #b8c4d0;padding:8px;text-align:left}th{background:#edf2f7}code{background:#f0f3f6}</style>
+<body><h1>银河 G1 底盘遥控适配</h1>
+<section><h2>2026-12-02 16:18:38 — 接口核实与第一轮验证</h2>
+<p>目标：飞智冰原狼 4 Xbox 模式仅控制底盘前后与左右转向。新增独立银河入口、使能与归中状态、限速、稳定时钟超时检测、隔离 SDK 进程，旧轮趣入口保持原行为。</p>
+<p>涉及文件：<code>src/galbot_joy_control.cpp</code>、<code>include/wheeltec_joy/galbot_joy_safety.hpp</code>、<code>src/galbot_base_bridge.py</code>、<code>launch/galbot_joy.launch.py</code>、<code>scripts/run_galbot_joy.sh</code>、构建清单、测试和说明文档。部署目录：<code>/home/galbot/galbot_joy_ws</code>。</p>
+<table><thead><tr><th>测试时间</th><th>测试对象</th><th>命令或入口</th><th>配置与场景</th><th>是否通过</th><th>关键指标</th><th>结论</th><th>后续动作</th></tr></thead><tbody>
+<tr><td>2026-12-02 16:05:49</td><td>USB 输入</td><td>USB、内核日志、joy_node</td><td>飞智 Direwolf 4 Xbox 模式</td><td>通过</td><td>045e:028e、/dev/input/js0；756 条中立消息</td><td>接收器与 ROS 输入链路可用</td><td>实际按键方向与无线断联待现场验收</td></tr>
+<tr><td>2026-12-02 16:13:15</td><td>第一轮 Foxy 构建</td><td>colcon build --packages-select wheeltec_joy --cmake-args -DBUILD_TESTING=OFF</td><td>Ubuntu 20.04 aarch64，旧语音与夹爪构建关闭</td><td>通过</td><td>1 个包，约 40.4 秒</td><td>真实目标环境构建成功</td><td>修复审查项后复编译</td></tr>
+<tr><td>2026-12-02 16:13:39</td><td>完整干运行启动</td><td>run_galbot_joy.sh dry_run:=true</td><td>真实手柄，无 SDK 控制</td><td>通过</td><td>运行 12 秒，Ctrl+C 后 3 节点干净退出，退出码 0</td><td>入口与停机流程可用</td><td>私有话题调整后复验</td></tr>
+<tr><td>2026-12-02 16:15:08</td><td>适配器 SDK 连接</td><td>SdkSession._connect() / close()</td><td>/data/galbot/lib SDK 1.10.0，只读初始化</td><td>通过</td><td>初始化、清理通过，退出码 0</td><td>配套 SDK 可以连接；未发送速度</td><td>实际运动与停车不计入通过项</td></tr>
+<tr><td>2026-12-02 16:18:38</td><td>第一轮自动测试与独立审查</td><td>Python unittest、C++ 安全测试、独立代码审查</td><td>模拟输入和模拟 SDK</td><td>部分通过</td><td>9 个 Python 测试与 C++ 安全测试通过；审查复现初始化积压竞态</td><td>发现原测试缺口，不能作为最终验收</td><td>补回归、修复队列与重连门禁，再做最终验收</td></tr>
+</tbody></table>
+<p>待办：完成审查修复与回归测试；复验私有话题干运行；提交并以 SSH 推送。全过程尚未下发非零真机底盘速度，不把 SDK 发送成功解释成实物运动或停车通过。</p></section>
+<section><h2>2026-12-02 16:25:26 — 审查修复与最终验收</h2>
+<p>已修复 SDK 初始化期间旧指令补发、速度链路超时后裸零重新开闸、公共手柄话题影响旧节点三类边界。发送前再次检查 300 ms 期限。独立代码复审已通过，无剩余合并阻断。功能提交为 <code>ab7d641a82b5a7de5937c4465426bab1a36bcec9</code>。</p>
+<table><thead><tr><th>测试时间</th><th>测试对象</th><th>命令或入口</th><th>配置与场景</th><th>是否通过</th><th>关键指标</th><th>结论</th><th>后续动作</th></tr></thead><tbody>
+<tr><td>2026-12-02 16:25:26（汇总）</td><td>中间版测试接口同步</td><td>python -m unittest discover -s tests -v</td><td>实现已更新，旧测试仍在更新中</td><td>中间失败</td><td>旧 9 项中的 7 项报错：假连接缺少 setblocking、过期退出接口预期改变</td><td>不能作为交付验收；已用最终版测试替换并全量重跑</td><td>最终 Linux 11 项通过</td></tr>
+<tr><td>2026-12-02 16:25:26（汇总）</td><td>修复版 Foxy 构建</td><td>colcon build --packages-select wheeltec_joy --cmake-args -DBUILD_TESTING=ON -DPython3_EXECUTABLE=/usr/bin/python3</td><td>实际 Ubuntu 20.04 aarch64</td><td>通过</td><td>1 个包，23.7 秒</td><td>最终源码与测试可编译安装</td><td>已部署</td></tr>
+<tr><td>2026-12-02 16:25:26（汇总）</td><td>Linux 自动回归</td><td>cd ~/galbot_joy_ws/build/wheeltec_joy &amp;&amp; ctest -R '^galbot_' --output-on-failure</td><td>纯逻辑、假 SDK 和真实本地套接字</td><td>通过</td><td>2/2 CTest 组；Python 11/11 无跳过；总计 0.35 秒</td><td>初始化旧包、停车优先、发送前过期等回归通过</td><td>纳入永久验收门槛</td></tr>
+<tr><td>2026-12-02 16:25:26（汇总）</td><td>实际 ROS 消息链路</td><td>ROS_DOMAIN_ID=87 ROS_LOCALHOST_ONLY=1 python3 /tmp/galbot-joy-dev-20261202/ros_smoke.py</td><td>隔离测试话题；桥接固定 dry_run=true</td><td>通过</td><td>14 项检查、75 条输出；两个节点退出码均 0</td><td>四方向、倒车转向、松 LB、回中使能、300 ms 超时、畸形数组、NaN 全通过；禁止分量均为零</td><td>实物方向另验</td></tr>
+<tr><td>2026-12-02 16:25:26（汇总）</td><td>最终完整入口与话题隔离</td><td>run_galbot_joy.sh dry_run:=true</td><td>真实飞智接收器，未加载 SDK</td><td>通过</td><td>私有 /galbot_joy/joy 发布者 1；公共 /joy 发布者 0；三个节点正常退出；launch 退出 0</td><td>不会向旧节点的手柄输入话题发布</td><td>当前进程已停止</td></tr>
+<tr><td>2026-12-02 16:25:26（汇总）</td><td>最终 SDK 接口</td><td>SdkSession.connect() / close()</td><td>/data/galbot/lib SDK 1.10.0，未发送速度</td><td>通过</td><td>初始化与清理通过</td><td>最终适配器可连接当前系统配套 SDK</td><td>非零实际运动未验收</td></tr>
+<tr><td>2026-12-02 16:25:26（汇总）</td><td>部署一致性与主工作区复验</td><td>SHA-256、Python unittest、g++ -Werror、py_compile、bash -n、git diff --check</td><td>功能提交与主机逐文件比对；Windows 主工作区</td><td>通过</td><td>11 个修改文件哈希全部一致；Windows 9 通过/2 Linux 专项跳过；Linux 两项已通过</td><td>部署源码与提交一致；无空白错误</td><td>仅推送源码、配置、测试和文档</td></tr>
+</tbody></table>
+<p>运行与观察命令见 <a href="../readme_20261202.md">当天使用入口</a>。原始日志在主机 <code>/tmp/galbot-joy-dev-20261202/</code>。尚未下发非零真机底盘速度；无线断联、实物松键停车与制动距离待现场验收。SDK 或操作系统卡死/掉电时，程序看门狗不能保证实物停车。</p></section>
+</body></html>
