@@ -1,6 +1,7 @@
 """用替身 SDK 和真实本地套接字验证桥接器的失效保护。"""
 
 from concurrent.futures import ThreadPoolExecutor
+import math
 import os
 from pathlib import Path
 import socket
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import galbot_base_bridge as bridge  # noqa: E402
+import galbot_torso_control as torso  # noqa: E402
 
 
 def twist(x=0.0, z=0.0, y=0.0, torso=0.0, roll=0.0):
@@ -37,6 +39,12 @@ class FakeRobot:
         self.calls = []
         self.init_ok = init_ok
         self.velocity_status = velocity_status
+        self.base_stop_status = 0
+        self.clear_status = 0
+        self.leg_stop_status = 0
+        self.leg_height_status = 0
+        self.pose = [0.1, 0.0, 1.41, 0.0, 0.0, 0.0, 1.0]
+        self.now = time.time_ns
 
     def sdk(self):
         """返回替身 SDK 模块，只公开接入使用的接口。"""
@@ -44,6 +52,11 @@ class FakeRobot:
             GalbotRobot=SimpleNamespace(get_instance=self.get_instance),
             MachineType=SimpleNamespace(G1="G1"),
             ControlStatus=SimpleNamespace(SUCCESS=0),
+            TargetConfig=SimpleNamespace,
+            TargetTaskTrajectory=SimpleNamespace,
+            TargetGroupTrajectory=SimpleNamespace,
+            SingoriXTarget=SimpleNamespace,
+            TARGET_TYPE_CLEAR=2,
         )
 
     def get_instance(self, model):
@@ -68,7 +81,30 @@ class FakeRobot:
     def stop_base(self):
         """记录停车并返回成功。"""
         self.calls.append(("stop",))
-        return 0
+        return self.base_stop_status
+
+    def get_transform(self, parent, child, query_stamp, timeout_ms):
+        """记录 TF 读取并返回可替换位姿。"""
+        self.calls.append(("tf", parent, child, query_stamp, timeout_ms))
+        return (self.pose, self.now())
+
+    def set_leg_height(self, height, duration, is_blocking):
+        """记录厂家三关节高度目标和执行窗口。"""
+        self.calls.append(("height", height, duration, is_blocking))
+        return self.leg_height_status
+
+    def publish_target(self, target):
+        """记录两个指定名称与清除标志，模拟厂家发布结果。"""
+        tasks = target.target_task_trajectory_map
+        groups = target.target_group_trajectory_map
+        self.calls.append(("clear", {key: val.target_config.target_type for key, val in tasks.items()},
+                           {key: val.target_config.target_type for key, val in groups.items()}))
+        return self.clear_status
+
+    def stop_controller(self, group):
+        """记录兜底停车作用域。"""
+        self.calls.append(("fallback", group))
+        return self.leg_stop_status
 
     def request_shutdown(self):
         """记录请求关闭。"""
@@ -278,10 +314,47 @@ class BridgeTest(unittest.TestCase):
         ]
         session = bridge.SdkSession(fake.sdk, lambda: 0)
         bridge.serve_sdk(FakeConnection(wire), session, lambda: 0)
-        self.assertEqual(fake.calls[2:4], [
-            ("velocity", [0.10, -0.05, 0], [0, 0, 0.20], 0.0), ("stop",),
+        self.assertEqual(fake.calls[2], ("velocity", [0.10, -0.05, 0], [0, 0, 0.20], 0.0))
+        self.assertEqual([call[0] for call in fake.calls], [
+            "instance", "init", "velocity", "tf", "height", "stop", "clear",
+            "shutdown", "wait", "destroy",
         ])
-        self.assertEqual(len(fake.calls), 7)
+
+    def test_release_rb_clears_height_before_continuing_lb(self):
+        """RB 归零先清任务，再发合法的 LB 速度，无底盘停车间隙。"""
+        fake = FakeRobot()
+        wire = [planar_packet(0), bridge.PACKET.pack(0, 0.10, 0.0, 0.01, 0.20),
+                planar_packet(0, 0.10, 0.20), b""]
+        bridge.serve_sdk(FakeConnection(wire), bridge.SdkSession(fake.sdk, lambda: 0), lambda: 0)
+        self.assertEqual(fake.calls[5:8], [
+            ("clear", {"leg_height": 2}, {"leg": 2}),
+            ("velocity", [0.10, 0.0, 0], [0, 0, 0.20], 0.0),
+            ("stop",),
+        ])
+
+    def test_failed_height_write_still_clears_targets(self):
+        """可能部分生效的高度指令即使返回故障也尝试清除。"""
+        fake = FakeRobot()
+        fake.leg_height_status = 1
+        wire = [planar_packet(0), bridge.PACKET.pack(0, 0.0, 0.0, 0.01, 0.0)]
+        with self.assertRaisesRegex(RuntimeError, "高度发送失败"):
+            bridge.serve_sdk(FakeConnection(wire), bridge.SdkSession(fake.sdk, lambda: 0), lambda: 0)
+        self.assertEqual(fake.calls[4:],
+                         [("clear", {"leg_height": 2}, {"leg": 2}),
+                          ("shutdown",), ("wait",), ("destroy",)])
+
+    def test_stop_attempts_base_and_torso_independently(self):
+        """底盘和躯干均故障也会依次清理，并且只对 leg 做兜底停车。"""
+        fake = FakeRobot()
+        fake.base_stop_status = fake.clear_status = 7
+        session = bridge.SdkSession(fake.sdk, lambda: 0)
+        session.connect()
+        session.drive((0.10, 0.05, 0.01, 0.20), 0)
+        with self.assertRaisesRegex(RuntimeError, "底盘停车|银河 SDK 停车发送失败"):
+            session.close()
+        self.assertEqual(fake.calls[5:],
+                         [("stop",), ("clear", {"leg_height": 2}, {"leg": 2}),
+                          ("fallback", "leg"), ("shutdown",), ("wait",), ("destroy",)])
 
     def test_partial_release_has_priority_without_stopping_other_channels(self):
         """队列中的两组松键分别掩掉分量，不借用旧非零分量。"""
@@ -359,6 +432,82 @@ class BridgeTest(unittest.TestCase):
                 sender.send(bridge.PACKET.pack(stamp, *command))
             packet = receiver.recv(bridge.PACKET.size + 1)
             self.assertEqual(bridge.newest_command(receiver, packet, 0), (3, bridge.STOP, 2))
+
+
+class TorsoTest(unittest.TestCase):
+    """验证局部高度目标和 TF 门禁。"""
+
+    def test_up_down_targets_are_local_and_rate_limited(self):
+        """前瞻最高 5 mm，第二条目标须新读当前高度并等 250 ms。"""
+        fake = FakeRobot()
+        steady, wall = [0], 1_000_000_000_000
+        fake.now = lambda: wall
+        driver = torso.TorsoController(fake, fake.sdk(), lambda: steady[0], lambda: wall)
+        driver.move(0.02, lambda: None)
+        self.assertEqual(fake.calls[0], ("tf", "base_link", "head_base_link", 0, 50))
+        self.assertEqual(fake.calls[1], ("height", 1.41 + 0.005, 0.5, False))
+        steady[0] = torso.UPDATE_NS - 1
+        driver.move(0.02, lambda: None)
+        self.assertEqual(len(fake.calls), 2)
+        steady[0] = torso.UPDATE_NS
+        fake.pose[2] = 1.40
+        driver.move(-0.01, lambda: None)
+        self.assertEqual(fake.calls[3], ("height", 1.40 - 0.005, 0.5, False))
+
+    def test_soft_limit_allows_retreat_not_outward_motion(self):
+        """达到软上下限时只接受朝有效范围的位移。"""
+        self.assertIsNone(torso.target_height(0.98, -0.01))
+        self.assertIsNone(torso.target_height(1.52, 0.01))
+        self.assertAlmostEqual(torso.target_height(1.519, 0.02), 1.52)
+        self.assertAlmostEqual(torso.target_height(0.981, -0.02), 0.98)
+        self.assertAlmostEqual(torso.target_height(1.535, -0.02), 1.530)
+        self.assertAlmostEqual(torso.target_height(0.965, 0.02), 0.970)
+
+    def test_invalid_tf_prevents_leg_write(self):
+        """过时、过早、数据不完整、缩放异常及倾斜的 TF 均拦截发令。"""
+        wall = 1_000_000_000_000
+        level = [0.0, 0.0, 1.41, 0.0, 0.0, 0.0, 1.0]
+        tilted = level[:3] + [math.sin(0.04), 0.0, 0.0, math.cos(0.04)]
+        both = math.sin(math.radians(2.5) / 2.0)
+        mixed_tilt = level[:3] + [both, both, 0.0, math.sqrt(1.0 - 2.0 * both * both)]
+        invalid = [
+            (level, wall - torso.TF_MAX_AGE_NS),
+            (level, wall + torso.TF_FUTURE_TOLERANCE_NS + 1),
+            (level[:-1], wall),
+            (level[:2] + [float("nan")] + level[3:], wall),
+            (level[:-1] + [1.2], wall),
+            (tilted, wall),
+            (mixed_tilt, wall),
+        ]
+        for pose, stamp in invalid:
+            with self.subTest(pose=pose, stamp=stamp):
+                fake = FakeRobot()
+                fake.pose = pose
+                fake.now = lambda: stamp
+                driver = torso.TorsoController(fake, fake.sdk(), wall_clock=lambda: wall)
+                with self.assertRaises(RuntimeError):
+                    driver.move(0.01, lambda: None)
+                driver.stop()
+                self.assertEqual([call[0] for call in fake.calls], ["tf"])
+
+    def test_pure_yaw_does_not_count_as_tilt(self):
+        """偏航改变时，躯干竖直方向仍允许升降。"""
+        wall = 1_000_000_000_000
+        pose = [0.0, 0.0, 1.41, 0.0, 0.0, math.sqrt(0.5), math.sqrt(0.5)]
+        self.assertEqual(torso.measured_height((pose, wall), wall), 1.41)
+
+    def test_checks_command_expiration_after_reading_tf(self):
+        """TF 等待后指令失效时不调用 set_leg_height。"""
+        fake = FakeRobot()
+        driver = torso.TorsoController(fake, fake.sdk())
+
+        def expired():
+            """模拟 TF 读取期间速度失效。"""
+            raise RuntimeError("超时")
+
+        with self.assertRaisesRegex(RuntimeError, "超时"):
+            driver.move(0.01, expired)
+        self.assertEqual([call[0] for call in fake.calls], ["tf"])
 
 
 if __name__ == "__main__":

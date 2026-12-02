@@ -13,6 +13,8 @@ import subprocess
 import sys
 import time
 
+from galbot_torso_control import TorsoController
+
 MAX_LINEAR = 0.15
 MAX_LATERAL = 0.10
 MAX_TORSO = 0.02
@@ -81,16 +83,18 @@ class CommandWatchdog:
 class SdkSession:
     """在独立进程内创建 G1 SDK 实例，初始化期间只连接服务。"""
 
-    def __init__(self, load_sdk, clock=time.monotonic_ns, connected=lambda: True, log=print):
+    def __init__(self, load_sdk, clock=time.monotonic_ns, connected=lambda: True,
+                 log=print, wall_clock=time.time_ns):
         """保存延迟加载器和单调时钟，不调用 SDK。"""
         self._load_sdk = load_sdk
         self._clock = clock
+        self._wall_clock = wall_clock
         self._connected = connected
         self._log = log
         self._sdk = None
         self._robot = None
         self._stop_needed = False
-        self._torso_unavailable_logged = False
+        self._torso = None
 
     def connect(self):
         """启动 SDK，初始化失败交给调用者统一清理并退出。"""
@@ -99,34 +103,57 @@ class SdkSession:
         if self._robot is None or not self._robot.init(set()) or not self._robot.is_running():
             raise RuntimeError("银河 G1 SDK 初始化失败")
 
+        self._torso = TorsoController(self._robot, self._sdk, self._clock, self._wall_clock)
         self._log("银河 G1 SDK 已就绪。请松开 LB 和 RB 并将双摇杆归中，再使用对应肩键操作。")
 
+    def _require_current(self, sent_ns):
+        """在每次 SDK 运动发送前重新验证指令时效和父进程连接。"""
+        if not self._connected() or not 0 <= self._clock() - sent_ns < COMMAND_TIMEOUT_NS:
+            raise RuntimeError("银河 SDK 发送前指令已超时或连接断开。请重启遥控入口。")
+
     def drive(self, command, sent_ns):
-        """发送一条仍在时限内的速度指令，连接断开时丢弃该指令。"""
+        """清除归零的躯干目标后独立控制底盘；故障由外层统一停止。"""
         if not self._connected():
             return False
-        if not 0 <= self._clock() - sent_ns < COMMAND_TIMEOUT_NS:
-            raise RuntimeError("银河 SDK 发送前指令已超时。请重启遥控入口。")
         linear_x, linear_y, torso_rate, angular_z = command
-        if torso_rate and not self._torso_unavailable_logged:
-            self._log("躯干升降请求尚未接入实机执行")
-            self._torso_unavailable_logged = True
-        if not (linear_x or linear_y or angular_z):
-            self.stop()
-            return True
+        if not torso_rate:
+            self._torso.stop()
+        if linear_x or linear_y or angular_z:
+            self._drive_base(linear_x, linear_y, angular_z, sent_ns)
+        else:
+            self._stop_base()
+        if torso_rate:
+            self._torso.move(torso_rate, lambda: self._require_current(sent_ns))
+        return True
+
+    def _drive_base(self, linear_x, linear_y, angular_z, sent_ns):
+        """底盘只能平移和转向，SDK 的线速度 z 永远为零。"""
+        self._require_current(sent_ns)
         self._stop_needed = True
         status = self._robot.set_base_velocity([linear_x, linear_y, 0], [0, 0, angular_z], 0.0)
         if status != self._sdk.ControlStatus.SUCCESS:
             raise RuntimeError(f"银河 SDK 速度发送失败 {status!r}")
-        return True
 
-    def stop(self):
-        """主动停止本进程启动的运动，避免在空闲时抢占其他控制器。"""
+    def _stop_base(self):
+        """仅在此前发送过底盘指令时停车。"""
         if self._stop_needed:
             status = self._robot.stop_base()
             if status != self._sdk.ControlStatus.SUCCESS:
                 raise RuntimeError(f"银河 SDK 停车发送失败 {status!r}")
             self._stop_needed = False
+
+    def stop(self):
+        """底盘停车与厂家升降目标清除分别尝试，一项失败不跳过另一项。"""
+        if self._torso is None:
+            return
+        errors = []
+        for operation in (self._stop_base, self._torso.stop):
+            try:
+                operation()
+            except Exception as error:
+                errors.append(str(error))
+        if errors:
+            raise RuntimeError("。 ".join(errors))
 
     def close(self):
         """优先停车，随后逐项释放 SDK。清理中的一次失败不会跳过后续步骤。"""

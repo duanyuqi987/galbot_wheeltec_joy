@@ -36,6 +36,7 @@ install(
   PROGRAMS src/galbot_base_bridge.py src/galbot_joy_device_guard.py
   DESTINATION lib/${PROJECT_NAME}
 )
+install(FILES src/galbot_torso_control.py DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/run_galbot_joy.sh DESTINATION share/${PROJECT_NAME}/scripts)
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 
