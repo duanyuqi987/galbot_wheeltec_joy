@@ -482,6 +482,58 @@ class BridgeTest(unittest.TestCase):
                          [("stop",), ("clear", {"leg_height": 2}, {}),
                           ("shutdown",), ("wait",), ("destroy",)])
 
+    def test_motion_planner_finishes_before_sdk_ready_and_cold_samples_are_ignored(self):
+        """在真实会话入口验证规划器预热、握手顺序，以及初始化失败不发就绪。"""
+        for planner_succeeds in (True, False):
+            with self.subTest(planner_succeeds=planner_succeeds):
+                robot = FakeRobot()
+                sdk = robot.sdk()
+                now = [1_000]
+                events = []
+
+                def prepare_motion():
+                    """模拟超过正常指令时限的原生只读预热。"""
+                    self.assertEqual(robot.calls, [("instance", "G1"), ("init", set())])
+                    events.append("motion_init_begin")
+                    now[0] += 910_000_000
+                    events.append("motion_init_end")
+                    return planner_succeeds
+
+                planner = SimpleNamespace(init=prepare_motion)
+                sdk.GalbotMotion = SimpleNamespace(get_instance=lambda machine: planner)
+
+                class OrderedConnection(FakeConnection):
+                    """记录握手尝试发生时原生规划器的状态。"""
+
+                    def send(self, packet):
+                        """只允许在真正结束规划预热后发送就绪消息。"""
+                        self.assert_init_ready()
+                        events.append("ready")
+                        return super().send(packet)
+
+                    @staticmethod
+                    def assert_init_ready():
+                        """确保握手发生在返回成功的只读初始化之后。"""
+                        if events[-1:] != ["motion_init_end"] or not planner_succeeds:
+                            raise AssertionError("SDK_READY preceded the planner")
+
+                session = bridge.SdkSession(lambda: sdk, clock=lambda: now[0], log=lambda _: None)
+                connection = OrderedConnection([planar_packet(now[0], 0.05), b""])
+                env = {"GALBOT_JOY_ARM_BACKEND": "ik_pvt", "GALBOT_JOY_GRIPPER_EFFORT": "5"}
+                with patch.dict(os.environ, env):
+                    if planner_succeeds:
+                        bridge.serve_sdk(connection, session, lambda: now[0])
+                        self.assertEqual(connection.sent, [bridge.SDK_READY])
+                        self.assertEqual(events, ["motion_init_begin", "motion_init_end", "ready"])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "运动规划 SDK 初始化失败"):
+                            bridge.serve_sdk(connection, session, lambda: now[0])
+                        self.assertEqual(connection.sent, [])
+                        self.assertEqual(events, ["motion_init_begin", "motion_init_end"])
+                self.assertEqual(robot.calls, [
+                    ("instance", "G1"), ("init", set()), ("shutdown",), ("wait",), ("destroy",)
+                ])
+
     def test_arm_epoch_requires_fresh_zero_and_stops_base_before_arm(self):
         """跨模式时先停车，跳过未经新代次零授权的 ARM 命令。"""
         fake = FakeRobot()
