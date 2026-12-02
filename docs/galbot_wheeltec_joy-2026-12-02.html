@@ -51,4 +51,12 @@
 </tbody></table>
 <p>隔离工作区 <code>/home/galbot/galbot_joy_releases/rb-20261202</code>。源码复用依据：本机SDK Python绑定与 <code>/userdata/update/manual_update/share/galbot/singorix_example/docs/singorix_leg_height_controller_guide.md</code>、对应 <code>scripts/wbcs_test.py</code>。厂家路径使用leg1/2/3固定比例1:3:2及同步S曲线，4/5不接受本模块新角度。</p>
 <p>保护：高度软区[0.98,1.52]米，单目标前瞻≤5mm，更新≤4Hz，duration≥0.5秒；最新TF时效及合成倾角≤3°。松键清高度task与leg组目标，清除失败仅对leg兜底；两执行器清理分别尝试。仍未验收实际行驶/横移、身体直立与前后漂移、松键机械制动、leg4/5保持及长时间稳定性。真实发布将同步升级helper并保留旧配置回退，不会只改工作区而忽略新限速。</p></section>
+<section><h2>2026-12-02 18:38:13 — 修复测试后未恢复正式服务</h2>
+<p>用户反馈遥控器不能控制。实际原因已确认：开机自启始终为 enabled，主机重启后曾成功启动；代理在17:57:23为上一轮测试手动停止服务后，遗漏恢复，导致正式服务inactive。18:30接收器已重新枚举，不能把不可操作归因于USB缺失或自启失效。此次修复是恢复运行与正式版本切换，没有修改运动算法。</p>
+<p>18:34:54正式服务启动，工作区改为 <code>/home/galbot/galbot_joy_releases/rb-20261202</code>，功能提交 <code>4af1838f9cbfe977eefa0ad144713d333fade3f3</code>；新版root-owned helper同步安装。默认前后0.10m/s、转向0.20rad/s、横移0.05m/s、躯干高度请求0.01m/s。启动或重连后双肩松开、双杆归中，然后使用对应肩键。旧工作区保留，配置备份 <code>/etc/default/galbot-joy.before-rb-20261202-1834</code>，旧helper为同路径的 <code>run-service.previous</code>。</p>
+<table><thead><tr><th>测试时间</th><th>测试对象</th><th>命令或入口</th><th>配置与场景</th><th>是否通过</th><th>关键指标</th><th>结论</th><th>后续动作</th></tr></thead><tbody>
+<tr><td>2026-12-02 18:34:54—18:38:14</td><td>正式服务恢复</td><td>systemctl / journalctl / helper比较</td><td>RB实机版本，dry_run=false，本机域79</td><td>通过</td><td>enabled、active/running；MainPID242282，NRestarts=0；18:34:58绑定，18:35:05 SDK就绪；helper与新版源码一致</td><td>正式遥控重新待命，开机自启保留</td><td>交付保持运行，不再因可选测试遗留停机</td></tr>
+<tr><td>2026-12-02 18:37:09—18:37:19</td><td>真实输入与正式指令</td><td>只读rclpy订阅Joy、cmd_vel、sdk_ready</td><td>实际LB按住、左杆前推；观察程序不发布</td><td>通过</td><td>8秒Joy161条、速度163条、ready=true；最大间隔0.056/0.057秒；前进输出0.10m/s</td><td>真实输入及正式软件链路恢复，无服务错误或重启</td><td>实际机械运动、升降与停车另行确认</td></tr>
+</tbody></table>
+<p>涉及文件：<code>readme_20261202.md</code>、当天HTML、月度问题记录和 <code>docs/acceptance-checks.md</code>。新增收尾门槛：临时停止前记录原运行状态，结束/失败/中断均恢复；检查enabled、active、SDK就绪和输入，无USB时确认运行等待。保留systemctl手动停止语义，不用另加守护程序掩盖操作遗漏。原始恢复日志在主机 <code>/tmp/galbot-joy-rb-20261202/service-recovery.log</code>。仍未将指令发送成功解释为真实行驶、身体直立、松键机械制动或长期稳定性通过。</p></section>
 </body></html>
