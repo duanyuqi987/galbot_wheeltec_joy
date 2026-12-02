@@ -38,4 +38,17 @@
 </tbody></table>
 <p>涉及文件：<code>src/galbot_joy_device_guard.py</code>、SDK桥、C++控制器、launch、<code>systemd/*</code>、安装与服务脚本、构建清单、测试及README。设备等待每次250毫秒重试，没有总体期限；30秒期限只用于SDK握手。工作区备份 <code>/home/galbot/galbot_joy_ws_before_autostart_20261202_1641</code>，原始诊断 <code>/tmp/galbot-joy-autostart-20261202/</code>。</p>
 <p>未完成：整机冷启动验证、真实行驶/实物制动距离、长时间运行验收，以及接收器仍在线时其他无线故障的行为。未修改主机系统时间验证NTP回拨；相关绝对时间截止已移除并经审查。当前承诺为自动待命和安全门禁，不将SDK发送成功当成实物停车证明。</p></section>
+<section><h2>2026-12-02 18:13:07 — RB 双通道、横移与三关节升降</h2>
+<p>用户确认采用厂家三关节联动保持上身直立，允许少量前后位移，不要求严格固定水平位置。LB保留前后和转向，RB右杆左右横移、上下发送躯干高度请求。分肩代次与分量停车避免独立松键误停另一组。升降使用SDK set_leg_height，底盘SDK的Z永远为零。功能提交 <code>4af1838f9cbfe977eefa0ad144713d333fade3f3</code>。</p>
+<table><thead><tr><th>测试时间</th><th>测试对象</th><th>命令或入口</th><th>配置与场景</th><th>是否通过</th><th>关键指标</th><th>结论</th><th>后续动作</th></tr></thead><tbody>
+<tr><td>2026-12-02 18:13:07（汇总）</td><td>目标主机构建与回归</td><td>colcon build --cmake-clean-first / ctest -R '^galbot_'</td><td>隔离工作区 rb-20261202，Foxy实际主机</td><td>通过</td><td>完整重编译75秒；CTest2/2；Python31/31无跳过；C++双通道通过</td><td>不是旧二进制增量缓存结果</td><td>保持独立stage待切换</td></tr>
+<tr><td>2026-12-02 18:13:07（汇总）</td><td>真实ROS封装</td><td>隔离域91 rb_ros_smoke.py</td><td>生成输入、实际C++输出、桥接固定干运行</td><td>通过</td><td>16项，99条输出，两个节点退出0</td><td>RB四向、双肩并用、独立松键、重使能、300ms超时和NaN均通过</td><td>实体按键验证另做</td></tr>
+<tr><td>2026-12-02 18:13:07（汇总）</td><td>原生SDK只读预检</td><td>get_transform(base_link,head_base_link,0,50) + measured_height()</td><td>新模块加载真实SDK1.10.0，不调用运动API</td><td>通过</td><td>高度约1.41281m；七值TF/时间戳/合倾角检查通过；height与publish_target接口存在</td><td>真实位姿符合本模块发令包络</td><td>并非实际升降或清任务验收</td></tr>
+<tr><td>2026-12-02 18:13:07（汇总）</td><td>SDK目标结构</td><td>TargetTaskTrajectory/TargetGroupTrajectory构造与回读</td><td>leg_height task与leg组均CLEAR</td><td>通过</td><td>原生镜像目标类型均为2；未发送</td><td>构造与接口可用；发布成功不代表实物停住</td><td>现场验证停止和leg4/5保持</td></tr>
+<tr><td>2026-12-02 18:13:07（汇总）</td><td>主工作区与审查</td><td>Windows unittest / g++ -Werror / 独立审查</td><td>源码与主工作区集成</td><td>通过</td><td>Windows29通过、2项Linux专属跳过；主机已全过；最终审查无阻断</td><td>输入、清理、边界和限速通过</td><td>SSH推送源码与说明</td></tr>
+<tr><td>2026-12-02 17:43—17:44</td><td>观察到外部重启后的旧版自启</td><td>uptime / journalctl -b</td><td>代理没有执行重启</td><td>通过</td><td>17:43:57服务开机启动，17:44:08SDK就绪；缺设备时等待</td><td>旧正式版本自启恢复得到实际观察</td><td>与RB新版发布验证分开记录</td></tr>
+<tr><td>2026-12-02 18:13:07</td><td>RB实体干运行与真实发布</td><td>域90、固定接收器、dry_run=true</td><td>当前未枚举飞智接收器，待用户插入/试按</td><td>待验</td><td>只有零指令；未取得RB实体四向输入</td><td>不能宣称真实横移、升降或停止已验</td><td>正式服务手动暂停；自启enabled和旧正式配置保留，待实体测试后切换</td></tr>
+</tbody></table>
+<p>隔离工作区 <code>/home/galbot/galbot_joy_releases/rb-20261202</code>。源码复用依据：本机SDK Python绑定与 <code>/userdata/update/manual_update/share/galbot/singorix_example/docs/singorix_leg_height_controller_guide.md</code>、对应 <code>scripts/wbcs_test.py</code>。厂家路径使用leg1/2/3固定比例1:3:2及同步S曲线，4/5不接受本模块新角度。</p>
+<p>保护：高度软区[0.98,1.52]米，单目标前瞻≤5mm，更新≤4Hz，duration≥0.5秒；最新TF时效及合成倾角≤3°。松键清高度task与leg组目标，清除失败仅对leg兜底；两执行器清理分别尝试。仍未验收实际行驶/横移、身体直立与前后漂移、松键机械制动、leg4/5保持及长时间稳定性。真实发布将同步升级helper并保留旧配置回退，不会只改工作区而忽略新限速。</p></section>
 </body></html>
