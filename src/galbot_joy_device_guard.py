@@ -8,7 +8,9 @@ import select
 import stat
 import struct
 import sys
+import threading
 import time
+from typing import NamedTuple
 
 EVENT = struct.Struct("=IhBB")
 BUTTON, AXIS, INITIAL = 0x01, 0x02, 0x80
@@ -16,6 +18,9 @@ BY_ID = Path("/dev/input/by-id")
 EVENT_SUFFIX = "-event-joystick"
 LB_BUTTON, RB_BUTTON = 4, 5
 SHOULDERS = (LB_BUTTON, RB_BUTTON)
+POLL_TIMEOUT_MS = 25
+READER_TIMEOUT_NS = 150_000_000
+INITIAL_TIMEOUT_NS = 5_000_000_000
 
 
 def joystick_path(event_path):
@@ -68,10 +73,9 @@ class JoyState:
 
     def ingest(self, packet):
         """应用完整的 joydev 事件，丢包导致内核重发 INIT 时要求重启。"""
-        established = self.complete
         for _, value, kind, index in EVENT.iter_unpack(packet):
             initial = bool(kind & INITIAL)
-            if established and initial:
+            if initial and self.complete:
                 raise RuntimeError("手柄事件积压，等待重建连接")
             kind &= ~INITIAL
             if kind == AXIS:
@@ -84,6 +88,130 @@ class JoyState:
                 raise ValueError("接收器事件格式异常")
             if initial:
                 self._initial.add((kind, index))
+
+
+class JoySnapshot(NamedTuple):
+    """读取线程确认的一份不可变输入，时间戳随快照一起保留。"""
+
+    axes: tuple
+    buttons: tuple
+    lb_generation: int
+    rb_generation: int
+    stamp_ns: int
+
+
+class JoyReader:
+    """独占读取手柄设备，ROS 定时器只复制最近一次完整排空后的状态。"""
+
+    def __init__(self, state, wait_for_input, read_packet, clock=time.monotonic_ns,
+                 wall_clock=time.time_ns):
+        """初始化单读者；等待和读取函数分别须是有限轮询和非阻塞读取。"""
+        self._state = state
+        self._wait_for_input = wait_for_input
+        self._read_packet = read_packet
+        self._clock = clock
+        self._wall_clock = wall_clock
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="galbot-joy-reader")
+        self._last_progress_ns = None
+        self._initial_deadline_ns = clock() + INITIAL_TIMEOUT_NS
+        self._stamp_ns = 0
+        self._published_progress_ns = None
+        self._fault = None
+
+    def start(self):
+        """启动唯一的设备读者，启动本身不等待首批事件。"""
+        self._thread.start()
+
+    def close(self):
+        """通知读者退出并等待完成，调用方随后才可关闭设备句柄。"""
+        self._stop.set()
+        if self._thread.ident is not None:
+            self._thread.join()
+
+    def _read_ready(self):
+        """按原顺序读取到 EAGAIN，持续繁忙或 EOF 视为接收器故障。"""
+        packets = []
+        for _ in range(4):
+            try:
+                packet = self._read_packet()
+            except BlockingIOError:
+                return packets
+            if not packet:
+                raise RuntimeError("飞智接收器已断开")
+            packets.append(packet)
+        raise RuntimeError("飞智接收器事件持续积压")
+
+    def _apply(self, packets):
+        """发布一个原子状态更新，空轮询也更新健康期，任何失联都保持失效。"""
+        with self._lock:
+            try:
+                for packet in packets:
+                    self._state.ingest(packet)
+                stamp_ns = self._wall_clock()
+                now = self._clock()
+                if self._reader_overdue(now):
+                    raise RuntimeError("飞智接收器读取线程超时")
+                if now >= self._initial_deadline_ns and not self._state.complete:
+                    raise RuntimeError("飞智接收器初始状态接收超时")
+                self._stamp_ns = stamp_ns
+                self._last_progress_ns = now
+            except Exception as error:
+                self._fault = error
+                return False
+            return True
+
+    def _run(self):
+        """收到可读事件就排空，不调用 ROS；读错只留给发布侧处理。"""
+        try:
+            while not self._stop.is_set():
+                ready = self._wait_for_input()
+                if self._stop.is_set():
+                    return
+                packets = self._read_ready() if ready else ()
+                if not self._apply(packets):
+                    return
+        except Exception as error:
+            with self._lock:
+                self._fault = error
+
+    def _reader_overdue(self, now):
+        """仅在线程建立心跳后计算停顿，首次读取得益于独立的初始化期限。"""
+        return (self._last_progress_ns is not None and
+                now - self._last_progress_ns >= READER_TIMEOUT_NS)
+
+    def snapshot(self):
+        """复制新鲜完整快照，同一读取心跳只发布一次。"""
+        with self._lock:
+            now = self._clock()
+            if self._fault is not None:
+                raise RuntimeError(f"飞智接收器读取失败。 {self._fault}") from self._fault
+            if self._reader_overdue(now):
+                raise RuntimeError("飞智接收器读取线程超时")
+            if not self._state.complete:
+                if now >= self._initial_deadline_ns:
+                    raise RuntimeError("飞智接收器初始状态接收超时")
+                return None
+            if self._last_progress_ns == self._published_progress_ns:
+                return None
+            self._published_progress_ns = self._last_progress_ns
+            return JoySnapshot(
+                tuple(self._state.axes),
+                tuple(self._state.buttons),
+                self._state.release_generation[LB_BUTTON],
+                self._state.release_generation[RB_BUTTON],
+                self._stamp_ns,
+            )
+
+
+def wait_for_input(poller):
+    """在限定时间内等待输入，设备错误优先于同一轮已就绪的可读位。"""
+    events = poller.poll(POLL_TIMEOUT_MS)
+    fault = select.POLLERR | select.POLLHUP | select.POLLNVAL
+    if any(flags & fault for _, flags in events):
+        raise RuntimeError("飞智接收器已断开")
+    return any(flags & select.POLLIN for _, flags in events)
 
 
 class BoundReceiver:
@@ -101,11 +229,18 @@ class BoundReceiver:
         # SDL 显示名通常少一个空格，joydev 在内核中显示 X-Box 360。
         if name.replace(" ", "") != expected_name.replace(" ", ""):
             raise RuntimeError(f"收到非预期手柄 {name!r}")
-        self.state = JoyState(axes, buttons)
-        self._initialization_deadline = time.monotonic() + 5.0
-        self._poll = select.poll()
-        for fd in self._fds:
-            self._poll.register(fd, select.POLLERR | select.POLLHUP)
+        event_fd, joystick_fd = self._fds
+        poller = select.poll()
+        poller.register(event_fd, 0)
+        poller.register(joystick_fd, select.POLLIN)
+        self._reader = JoyReader(
+            JoyState(axes, buttons),
+            lambda: wait_for_input(poller),
+            lambda: os.read(joystick_fd, EVENT.size * 64),
+        )
+        # ExitStack 后入先出，确保读者退出后才关闭两个设备。
+        resources.callback(self._reader.close)
+        self._reader.start()
 
     @staticmethod
     def _open(path, resources):
@@ -116,21 +251,9 @@ class BoundReceiver:
 
     def sample(self):
         """若设备改变、掉线或积压异常，退出当前连接，禁止旧输入续用。"""
-        if self._poll.poll(0) or [
-            device_identity(path.stat()) for path in self._paths
-        ] != self._identities:
+        if [device_identity(path.stat()) for path in self._paths] != self._identities:
             raise RuntimeError("飞智接收器已断开或重新枚举")
-        for _ in range(4):
-            try:
-                packet = os.read(self._fds[1], EVENT.size * 64)
-            except BlockingIOError:
-                if not self.state.complete and time.monotonic() >= self._initialization_deadline:
-                    raise RuntimeError("飞智接收器初始状态接收超时")
-                return self.state if self.state.complete else None
-            if not packet:
-                raise RuntimeError("飞智接收器已断开")
-            self.state.ingest(packet)
-        raise RuntimeError("飞智接收器事件持续积压")
+        return self._reader.snapshot()
 
 
 def open_first_connection(path, name, resources):
@@ -190,10 +313,12 @@ def run():
                 if state is not None:
                     msg = Joy()
                     # DDS 即使丢掉松键帧，后续快照仍保留各肩键的释放代次。
-                    lb = state.release_generation[LB_BUTTON]
-                    rb = state.release_generation[RB_BUTTON]
-                    msg.header.frame_id = f"galbot_joy/{receiver_id}/{lb}/{rb}"
-                    msg.header.stamp = node.get_clock().now().to_msg()
+                    msg.header.frame_id = (
+                        f"galbot_joy/{receiver_id}/{state.lb_generation}/{state.rb_generation}"
+                    )
+                    msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(
+                        state.stamp_ns, 1_000_000_000
+                    )
                     msg.axes = state.axes
                     msg.buttons = state.buttons
                     publisher.publish(msg)
