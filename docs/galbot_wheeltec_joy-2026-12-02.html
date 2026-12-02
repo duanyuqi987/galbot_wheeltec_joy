@@ -59,4 +59,10 @@
 <tr><td>2026-12-02 18:37:09—18:37:19</td><td>真实输入与正式指令</td><td>只读rclpy订阅Joy、cmd_vel、sdk_ready</td><td>实际LB按住、左杆前推；观察程序不发布</td><td>通过</td><td>8秒Joy161条、速度163条、ready=true；最大间隔0.056/0.057秒；前进输出0.10m/s</td><td>真实输入及正式软件链路恢复，无服务错误或重启</td><td>实际机械运动、升降与停车另行确认</td></tr>
 </tbody></table>
 <p>涉及文件：<code>readme_20261202.md</code>、当天HTML、月度问题记录和 <code>docs/acceptance-checks.md</code>。新增收尾门槛：临时停止前记录原运行状态，结束/失败/中断均恢复；检查enabled、active、SDK就绪和输入，无USB时确认运行等待。保留systemctl手动停止语义，不用另加守护程序掩盖操作遗漏。原始恢复日志在主机 <code>/tmp/galbot-joy-rb-20261202/service-recovery.log</code>。仍未将指令发送成功解释为真实行驶、身体直立、松键机械制动或长期稳定性通过。</p></section>
+<section><h2>2026-12-02 18:57:34 — 腰部旋转与0.35米每秒调速设计</h2>
+<p>用户新要求取代上一版右杆左右横移：RB右杆左右改为腰部旋转，上下仍为三关节联动升降；LB前后按推杆幅度输出0至0.35m/s，保留0.12中心死区及原底盘转向。开机自启、USB无限等待、松肩回中和独立停车继续保留。</p>
+<p>推荐复用厂家leg_height_ctrl的高度task与4/5独立group轨迹。主机实时TF证实leg_joint4正轴与底盘+Z基本同向，物理限位±1.5906rad；腰部软限±1.55rad，默认请求0.10rad/s，最多0.05rad前瞻，0.5秒S曲线、最多4Hz。joint5在一次腰部操作激活时锁存实测保持值。选择此路径可沿用厂家三关节直立升降；通用set_joint_positions可能切换控制器，不用于本入口。</p>
+<p>共享接口：私有Twist的linear.x为前后、linear.z为高度请求、angular.y为腰部偏航请求、angular.z为底盘偏航，linear.y和angular.x必须为零；SDK底盘只接收[x,0,0]和[0,0,yaw]。进程间四分量为前后/腰部/高度/底盘偏航，升级握手标识拒绝旧版横移协议混用。该Twist是本程序私有请求容器，不是六自由度底盘速度。</p>
+<ol><li>修改C++映射、硬限与比例测试，同步launch/helper/default服务参数，明确升级已有配置的V_LINEAR=0.35及V_WAIST=0.10并移除旧横移参数。</li><li>扩展TorsoController管理高度与腰部两条目标，验证关节名称、时间、限位和TF；各轴回中分别清理对应task/group，失败分别尝试清理与腿组兜底。</li><li>首次腰部控制器管理前先停止已活动底盘，返回后重新验证指令时效，避免阻塞期间保留旧底盘速度；原生镜像结构只构造验证，不为测试自主下发非零运动。</li><li>通过Windows回归、目标Foxy构建/Linux完整回归、隔离ROS消息与完整无运动入口、原生SDK只读预检和独立审查后切换；检验服务active且SDKready，并保留旧配置回退。</li></ol>
+<p>新增发布门槛：shell和可执行Python脚本Git对象必须LF；单独import/ctest不能证明shebang可执行，需要完整入口干运行。输入线程修复已在目标主机39项Python及CTest2/2通过；正式切换和新映射物理运动仍按后续记录，不提前计为通过。</p></section>
 </body></html>
