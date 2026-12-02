@@ -198,14 +198,15 @@ private:
     return "未知";
   }
 
-  // 发布冻结的私有消息，其中时间戳始终为原手柄样本的采样时间。
+  // 有效样本沿用原采样时间，后台合成的撤销指令使用空消息头。
   void publish(TeleopCommand command)
   {
     if (stop_requested) {
       command.clear_motion();
+      command.source_valid = false;
     }
     WireCommand msg;
-    msg.header = header_;
+    msg.header = command.source_header(header_);
     msg.epoch = command.epoch;
     msg.mode = static_cast<std::uint8_t>(command.mode);
     msg.arm = static_cast<std::uint8_t>(command.arm);

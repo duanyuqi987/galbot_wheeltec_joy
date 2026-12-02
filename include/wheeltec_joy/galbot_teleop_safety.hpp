@@ -24,10 +24,18 @@ struct TeleopCommand
   bool enabled = false;
   bool rotation_mode = false;
   bool precision = false;
+  bool source_valid = false;
   MotionCommand body;
   std::array<double, 3> linear{{0.0, 0.0, 0.0}};
   std::array<double, 3> angular{{0.0, 0.0, 0.0}};
   double gripper_rate = 0.0;
+
+  // 真实输入保留 Joy Header。合成全零使用空 Header，只撤销旧动作。
+  template<typename Header>
+  Header source_header(const Header & sample) const
+  {
+    return source_valid ? sample : Header();
+  }
 
   // 速度归零时保留上下文，桥接器据此停止当前控制目标。
   void clear_motion()
@@ -252,7 +260,7 @@ public:
       command_.precision = false;
     }
     deadline_ = now + std::min(remaining, SteadyClock::duration(kJoyTimeout));
-    fresh_ = true;
+    command_.source_valid = true;
     route(axes, buttons, input, edges, now);
     return true;
   }
@@ -260,7 +268,7 @@ public:
   // 到达单调时钟截止点时立即撤销两组使能，切断活动目标。
   TeleopCommand current(SteadyClock::time_point now)
   {
-    if (fresh_ && now >= deadline_) {
+    if (command_.source_valid && now >= deadline_) {
       reset(InputState::Expired);
     }
     return command_;
@@ -269,11 +277,11 @@ public:
   // 全局故障保留挡位上下文和接收器计数，禁止持键帧在恢复时重新授权动作。
   void reset(InputState state = InputState::Waiting)
   {
-    if (fresh_ || input_state_ != state) {
+    if (command_.source_valid || input_state_ != state) {
       ++command_.epoch;
     }
     input_state_ = state;
-    fresh_ = false;
+    command_.source_valid = false;
     needs_neutral_ = true;
     arm_lb_ready_ = false;
     layer_pending_ = false;
@@ -486,7 +494,6 @@ private:
   GalbotJoySource source_;
   TeleopCommand command_;
   InputState input_state_ = InputState::Waiting;
-  bool fresh_ = false;
   bool needs_neutral_ = true;
   bool arm_lb_ready_ = false;
   bool layer_pending_ = false;

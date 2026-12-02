@@ -372,6 +372,50 @@ void test_release_timeout_and_reconnect()
   check(pad.safety.current(pad.now).epoch > reconnected_epoch, "old receiver revokes authority");
 }
 
+// 故障输出为合成撤销帧，不能借最近有效快照的 Header 获得新代次的授权。
+void test_only_valid_source_has_header()
+{
+  struct Header
+  {
+    std::uint64_t stamp;
+    std::string frame_id;
+  };
+
+  Pad pad;
+  const Header previous{123456, pad.frame()};
+  const auto idle_header = pad.safety.current(pad.now).source_header(Header());
+  check(idle_header.stamp == 0 && idle_header.frame_id.empty(), "idle uses empty header");
+
+  const auto neutral = pad.tick();
+  const auto neutral_header = neutral.source_header(previous);
+  check(no_motion(neutral) && neutral_header.stamp == previous.stamp &&
+    neutral_header.frame_id == previous.frame_id, "real neutral keeps the original Joy header");
+  pad.tap(kY);
+  const Header mode_sample{123506, pad.frame()};
+  const auto switched = pad.tick();
+  const auto mode_header = switched.source_header(mode_sample);
+  check(no_motion(switched) && switched.epoch > neutral.epoch &&
+    mode_header.stamp == mode_sample.stamp && mode_header.frame_id == mode_sample.frame_id,
+    "real mode boundary keeps Joy header");
+
+  check(!pad.safety.receive(pad.axes, pad.buttons, pad.now, "malformed", 299ms),
+    "bad source rejected within preceding sample's lifetime");
+  const auto invalid = pad.safety.current(pad.now);
+  const auto invalid_header = invalid.source_header(mode_sample);
+  check(invalid.epoch > switched.epoch && !invalid.enabled && no_motion(invalid) &&
+    invalid_header.stamp == 0 && invalid_header.frame_id.empty(),
+    "synthetic zero at new epoch cannot borrow a fresh old header");
+
+  const Header next{234567, pad.frame()};
+  const auto recovered = pad.tick(20ms).source_header(next);
+  check(recovered.stamp == next.stamp && recovered.frame_id == next.frame_id,
+    "fresh physical sample restores its own header after invalid input");
+  const auto expired = pad.safety.current(pad.now + 20ms);
+  const auto expired_header = expired.source_header(next);
+  check(no_motion(expired) && expired_header.stamp == 0 && expired_header.frame_id.empty(),
+    "expired sample cancels authority without a header");
+}
+
 // 畸形事件防止解锁，跳号到高基准后的旧帧不能重放。
 void test_bad_input_and_dry_run()
 {
@@ -422,6 +466,7 @@ int main()
   test_vector_speed_limits();
   test_release_timeout_and_reconnect();
   test_bad_input_and_dry_run();
+  test_only_valid_source_has_header();
   std::cout << "Galbot body and arm input safety checks passed\n";
   return 0;
 }
