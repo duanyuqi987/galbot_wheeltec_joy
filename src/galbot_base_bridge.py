@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from galbot_arm_control import ArmController
+from galbot_arm_control import ArmController, ArmPlanRejected
 from galbot_teleop_protocol import (
     COMMAND_TIMEOUT_NS, MODE_ARM, PACKET, SDK_READY, Command, CommandGate, PacketBatch, from_ros,
     pack, source_stamp_ns, unpack, verify_order,
@@ -79,12 +79,15 @@ class SdkSession:
 
         self._torso = TorsoController(self._robot, self._sdk, self._clock, self._wall_clock)
         self._arms = self._arm_factory(self._robot, self._sdk, self._clock, self._wall_clock)
+        self._arms.prepare()
         self._log("银河 G1 SDK 已就绪。请松开 LB 和 RB 并将双摇杆归中，再使用对应肩键操作。")
 
     def _require_current(self, sent_ns):
-        """在每次 SDK 运动发送前重新验证指令时效和父进程连接。"""
-        if not self._connected() or not 0 <= self._clock() - sent_ns < COMMAND_TIMEOUT_NS:
+        """复验原始指令及父进程连接，并提供剩余的原始时限（秒）。"""
+        age = self._clock() - sent_ns
+        if not self._connected() or not 0 <= age < COMMAND_TIMEOUT_NS:
             raise RuntimeError("银河 SDK 发送前指令已超时或连接断开。请重启遥控入口。")
+        return (COMMAND_TIMEOUT_NS - age) / 1_000_000_000
 
     def apply(self, command, sent_ns):
         """Route ARM only after stopping body controls; BASE never sends an arm target."""
@@ -206,6 +209,7 @@ def serve_sdk(connection, session, clock=time.monotonic_ns):
     gate = CommandGate()
     last_received_ns = None
     last_motion_ns = None
+    rejected_arm_epoch = None
     connection.settimeout(WATCHDOG_PERIOD)
     try:
         session.connect()
@@ -241,12 +245,23 @@ def serve_sdk(connection, session, clock=time.monotonic_ns):
                 if command.moving:
                     raise RuntimeError("银河 SDK 收到过期速度。请重启遥控入口。")
                 continue
+            if command.mode == MODE_ARM and command.epoch == rejected_arm_epoch:
+                if command.enabled or command.moving:
+                    continue
+                rejected_arm_epoch = None
             if not gate.allow(zero_ns is not None and 0 <= now_ns - zero_ns < COMMAND_TIMEOUT_NS):
                 continue
             last_motion_ns = sample_ns if command.moving else None
             if command.moving:
-                if not session.apply(command, sample_ns):
-                    return
+                try:
+                    if not session.apply(command, sample_ns):
+                        return
+                except ArmPlanRejected as error:
+                    session.stop()
+                    last_motion_ns = None
+                    gate.armed = False
+                    rejected_arm_epoch = command.epoch
+                    print(f"机械臂目标已停止：{error}。请松开 LB 并将摇杆归中。", flush=True)
             else:
                 session.stop()
     finally:

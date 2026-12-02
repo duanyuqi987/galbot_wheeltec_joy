@@ -470,7 +470,7 @@ class BridgeTest(unittest.TestCase):
             attempts.append("arm")
             raise RuntimeError("arm hold failed")
 
-        armed = SimpleNamespace(stop=failed_hold)
+        armed = SimpleNamespace(stop=failed_hold, prepare=lambda: None)
         session = bridge.SdkSession(fake.sdk, clock=lambda: 0, arm_factory=lambda *_: armed)
         session.connect()
         session.drive((0.10, 0.0, 0.01, 0.0), 0)
@@ -489,6 +489,9 @@ class BridgeTest(unittest.TestCase):
 
         class Arms:
             """在同一记录中验证手臂目标与底盘停车的先后。"""
+
+            def prepare(self):
+                """模拟只读初始化。"""
 
             def stop(self):
                 """记录手臂清理调用。"""
@@ -518,6 +521,55 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([item for item in routed if item[0] == "arm"],
                          [("arm", protocol.ARM_LEFT)])
         self.assertIn(("stop",), fake.calls)
+
+    def test_rejected_arm_stays_locked_until_fresh_release_and_body_stays_available(self):
+        """启用零帧与取消心跳都不能解除手臂闭锁，之后仍可操作底盘。"""
+        fake = FakeRobot()
+        routed = []
+
+        class Arms:
+            """先拒绝一个正常不可达目标，再接受经过松键的姿态指令。"""
+
+            def prepare(self):
+                """记录握手前的只读准备。"""
+                routed.append("prepare")
+
+            def stop(self):
+                """记录释放旧手臂目标的调用。"""
+                routed.append("hold")
+
+            def drive(self, command, verify_current):
+                """只拒绝首个实际被路由的手臂目标。"""
+                verify_current()
+                routed.append(command.arm)
+                if routed.count(command.arm) == 1:
+                    raise bridge.ArmPlanRejected("simulated IK failure")
+
+        sample = 1_000
+        left = protocol.Command(2, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                                linear=(0.01, 0, 0))
+        enabled_zero = protocol.Command(2, protocol.MODE_ARM, protocol.ARM_LEFT, True)
+        body_move = protocol.Command(3, enabled=True, body=(0.05, 0, 0, 0))
+        packets = [
+            protocol.pack(sample, left.stopped()),
+            protocol.pack(sample, left),
+            protocol.pack(sample, enabled_zero),
+            protocol.pack(sample, left),
+            protocol.pack(0, left.stopped(), False),
+            protocol.pack(sample, left),
+            protocol.pack(sample, left.stopped()),
+            protocol.pack(sample, left),
+            protocol.pack(sample, body_move.stopped()),
+            protocol.pack(sample, body_move),
+            b"",
+        ]
+        session = bridge.SdkSession(fake.sdk, clock=lambda: sample, arm_factory=lambda *_: Arms())
+        connection = FakeConnection(packets)
+        bridge.serve_sdk(connection, session, lambda: sample)
+        self.assertEqual(connection.sent, [bridge.SDK_READY])
+        self.assertEqual(routed[0], "prepare")
+        self.assertEqual(routed.count(protocol.ARM_LEFT), 2)
+        self.assertIn(("velocity", [0.05, 0, 0], [0, 0, 0], 0.0), fake.calls)
 
     def test_idle_no_usb_cancels_without_rearming_or_restarting_transport(self):
         """取消心跳多次跨过 300 ms 仍待命，只有新鲜真零授权后才运动。"""

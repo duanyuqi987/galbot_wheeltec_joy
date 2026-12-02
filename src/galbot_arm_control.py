@@ -3,6 +3,7 @@
 import math
 import os
 import time
+from typing import NamedTuple
 
 from galbot_teleop_protocol import ARM_LEFT, ARM_NONE, ARM_RIGHT
 from galbot_torso_control import fresh_feedback
@@ -17,7 +18,7 @@ GRIPPER_STEP_SECONDS = 0.25
 GRIPPER_UPDATE_NS = 250_000_000
 FEEDBACK_TIMEOUT_MS = 30
 SIDE_NAMES = {ARM_LEFT: "left_arm", ARM_RIGHT: "right_arm"}
-# G1 v2.2 limit_plb/limit_pub of the installed per-arm PvtPose controllers.
+# G1 v2.2 limit_plb/limit_pub of the installed per-arm PVT controllers.
 ARM_LIMITS = {
     ARM_LEFT: ((-3.00432619, 3.00432619), (-1.608062789, 1.608062789),
                (-2.916972222, 2.916972222), (-2.567993878, 1.869862177),
@@ -32,6 +33,30 @@ ARM_LIMITS = {
 MAX_TORSO_RADIUS_M = 1.0
 GRIPPER_LIMITS = (0.0, 0.10)
 GRIPPER_EFFORT = 5.0
+MOTION_TIMEOUT_S = 0.2
+# Fixed SDK G1 RobotStates order, independent of the order of joint feedback.
+WHOLE_BODY_NAMES = tuple(f"{chain}_joint{i}"
+                         for chain, count in (("leg", 5), ("head", 2),
+                                              ("left_arm", 7), ("right_arm", 7))
+                         for i in range(1, count + 1))
+ARM_SLICES = {ARM_LEFT: slice(7, 14), ARM_RIGHT: slice(14, 21)}
+BASE_IDENTITY = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+MAX_JOINT_STEP_RAD = 0.02
+MAX_OTHER_JOINT_DRIFT_RAD = 0.002
+FK_POSITION_ERROR_M = 0.0008
+FK_ROTATION_ERROR_RAD = math.radians(0.3)
+
+
+class ArmPlanRejected(RuntimeError):
+    """Reject an unsafe or unsolved arm target without invalidating the body transport."""
+
+
+class ArmFeedback(NamedTuple):
+    """Validated whole-body joints, selected TCP, and physical torso reference."""
+
+    whole_body: tuple
+    pose: tuple
+    torso_xyz: tuple
 
 
 def measured_pose(transform, wall_ns):
@@ -84,7 +109,7 @@ def checked_joint_feedback(states, limits, wall_ns):
         if not fresh_feedback(state.timestamp_ns, wall_ns):
             raise RuntimeError(f"手臂关节 {name} 反馈时间戳异常或过期")
         lower, upper = limits[name]
-        if not lower <= state.position <= upper:
+        if not math.isfinite(state.position) or not lower <= state.position <= upper:
             raise RuntimeError(f"手臂关节 {name} 实测角度超出许可范围")
         positions[name] = state.position
     if set(positions) != set(limits):
@@ -100,139 +125,289 @@ def gripper_target(width, rate, lower, upper):
     return target if target != width else None
 
 
-def pvt_pose_target(sdk, side, pose):
-    """Encode a short override for one arm's native base-frame FrameTriad task."""
-    mount = f"{side}_end_effector_mount_link"
-    header = sdk.Header()
-    header.frame_id = "base_link"
-    point = sdk.Point()
-    point.x, point.y, point.z = pose[:3]
-    quat = sdk.Quaternion()
-    quat.x, quat.y, quat.z, quat.w = pose[3:]
-    native_pose = sdk.Pose()
-    native_pose.position = point
-    native_pose.orientation = quat
-    triad = sdk.FrameTriad()
-    triad.header = header
-    triad.pose = native_pose
-    triad.body_frame_id = mount
-    triad.reference_frame_id = "base_link"
-    command = sdk.TaskCommand()
-    command.time_from_start_s = POSE_DURATION
-    command.subtask_commands = [triad]
+def pvt_joint_target(sdk, side, positions):
+    """Encode a small S-curve joint-position override for exactly one native arm group."""
     config = sdk.TargetConfig()
     config.target_type = sdk.TARGET_TYPE_PROVERRIDE
-    config.target_data = sdk.TARGET_DATA_FRAME_POSE
+    config.target_data = sdk.TARGET_DATA_JOINT_POSITION
     config.target_sampling = sdk.TargetSampling.TARGET_SAMPLING_S_CURVE_PROFILE
-    task = sdk.TargetTaskTrajectory()
-    task.target_config = config
-    task.group_names = [side]
-    task.subtask_names = [mount]
-    task.task_commands = [command]
+    command = sdk.GroupCommand()
+    command.time_from_start_s = POSE_DURATION
+    joints = []
+    for position in positions:
+        joint = sdk.JointCommand()
+        joint.position = position
+        joint.velocity = 0.0
+        joints.append(joint)
+    command.joint_commands = joints
+    group = sdk.TargetGroupTrajectory()
+    group.target_config = config
+    group.joint_names = [f"{side}_joint{i}" for i in range(1, 8)]
+    group.group_commands = [command]
     target = sdk.SingoriXTarget()
-    target.target_task_trajectory_map = {side: task}
+    target.target_group_trajectory_map = {side: group}
     return target
 
 
 def pvt_clear_target(sdk, side):
-    """Remove only the owned arm task; the grippers and other groups stay outside its scope."""
+    """Clear the native target for one arm group, without modifying other SDK groups."""
     config = sdk.TargetConfig()
     config.target_type = sdk.TARGET_TYPE_CLEAR
-    task = sdk.TargetTaskTrajectory()
-    task.target_config = config
-    task.group_names = [side]
+    group = sdk.TargetGroupTrajectory()
+    group.target_config = config
     target = sdk.SingoriXTarget()
-    target.target_task_trajectory_map = {side: task}
+    target.target_group_trajectory_map = {side: group}
     return target
 
 
-class PvtPoseBackend:
-    """Send bounded native targets to one G1 v2.2 PvtPose controller."""
+def check_candidate_joints(solution, arm, current):
+    """Require exactly the selected chain, finite configured angles and a small joint step."""
+    side = SIDE_NAMES[arm]
+    if not isinstance(solution, dict) or set(solution) != {side}:
+        raise RuntimeError("手臂逆解返回了错误的控制组")
+    candidate = solution[side]
+    if not isinstance(candidate, (list, tuple)) or len(candidate) != 7:
+        raise RuntimeError("手臂逆解必须包含七个关节角度")
+    for proposed, previous, limits in zip(candidate, current, ARM_LIMITS[arm]):
+        if not limits[0] <= proposed <= limits[1] or abs(proposed - previous) > MAX_JOINT_STEP_RAD:
+            raise ArmPlanRejected("手臂逆解超过关节限位或单步范围")
+    return tuple(candidate)
+
+
+def verify_candidate_pose(pose, desired):
+    """Reject a candidate whose forward position or shortest orientation error is too large."""
+    if len(pose) != 7 or not all(math.isfinite(value) for value in pose):
+        raise RuntimeError("手臂候选正解位姿不完整")
+    norm = math.hypot(*pose[3:])
+    if not 0.99 <= norm <= 1.01:
+        raise RuntimeError("手臂候选正解姿态未归一化")
+    position_error = math.hypot(*(value - target for value, target in zip(pose[:3], desired[:3])))
+    quat_dot = sum(value * target for value, target in zip(pose[3:], desired[3:])) / norm
+    alignment = math.cos(FK_ROTATION_ERROR_RAD / 2)
+    if position_error > FK_POSITION_ERROR_M or abs(quat_dot) < alignment:
+        raise ArmPlanRejected("手臂逆解的正解校验超过位姿误差限制")
+
+
+class IkPvtBackend:
+    """Plan with collision checks from explicit feedback, then publish one arm's joint target."""
 
     def __init__(self, robot, sdk, wall_clock, grip_effort=GRIPPER_EFFORT):
-        """Store bindings and track ownership without contacting physical controllers."""
+        """Store bindings and track scopes without contacting physical controllers."""
         if not 0 < grip_effort <= GRIPPER_EFFORT:
             raise ValueError("夹爪力矩配置超出遥控许可范围")
         self._grip_effort = grip_effort
         self._robot = robot
         self._sdk = sdk
         self._wall_clock = wall_clock
+        self._motion = None
         self._active = ARM_NONE
         self._needs_hold = ARM_NONE
         self._held = set()
-        self._torso_xyz = None
         self._opening = {}
 
     def _check(self, status, operation):
-        """Require SDK success for each individual write, including both hold steps."""
+        """Require SDK acceptance of an individual controller or target write."""
         if status != self._sdk.ControlStatus.SUCCESS:
             raise RuntimeError(f"{operation}失败 {status!r}")
 
-    def _transform(self, frame):
-        """Read a recent transform in base coordinates within a short native timeout."""
+    def _checked_query(self, verify_current, query, operation, params, rejected_statuses=()):
+        """Bound planner calls by remaining source time and distinguish target rejection."""
+        remaining = verify_current()
+        if remaining is not None:
+            params.set_timeout(min(MOTION_TIMEOUT_S, remaining))
+        status, value = query()
+        verify_current()
+        if status in rejected_statuses:
+            raise ArmPlanRejected(f"{operation}拒绝本次目标 {status!r}")
+        if status != self._sdk.MotionStatus.SUCCESS:
+            raise RuntimeError(f"{operation}失败 {status!r}")
+        return value
+
+    def prepare(self):
+        """Connect the planner read-only before the SDK announces command readiness."""
+        self._ensure_motion(lambda: None)
+
+    def _ensure_motion(self, verify_current):
+        """Set up the planning client without altering a physical control mode."""
+        if self._motion is not None:
+            return
+        verify_current()
+        motion = self._sdk.GalbotMotion.get_instance(self._sdk.MachineType.G1)
+        verify_current()
+        if motion is None or not motion.init():
+            raise RuntimeError("银河运动规划 SDK 初始化失败")
+        verify_current()
+        self._motion = motion
+
+    def _transform(self, frame, verify_current):
+        """Read recent base-relative TF and check its age against the physical clock."""
+        verify_current()
         transform = self._robot.get_transform("base_link", frame, 0, FEEDBACK_TIMEOUT_MS)
+        verify_current()
         return measured_pose(transform, self._wall_clock())
 
-    def _check_workspace(self, pose):
-        """Reject implausible positions relative to the torso before an override."""
-        offset = (value - torso for value, torso in zip(pose[:3], self._torso_xyz))
-        if math.hypot(*offset) > MAX_TORSO_RADIUS_M:
-            raise RuntimeError("手臂末端超出相对躯干的工作范围")
+    def _whole_body(self, arm, verify_current):
+        """Read all 21 timestamped positions and validate the selected arm's limits."""
+        limits = dict.fromkeys(WHOLE_BODY_NAMES, (-math.inf, math.inf))
+        limits.update(zip(WHOLE_BODY_NAMES[ARM_SLICES[arm]], ARM_LIMITS[arm]))
+        verify_current()
+        states = self._robot.get_joint_states(joint_names=list(WHOLE_BODY_NAMES))
+        verify_current()
+        positions = checked_joint_feedback(states, limits, self._wall_clock())
+        return tuple(positions[name] for name in WHOLE_BODY_NAMES)
 
     def read_pose(self, arm, verify_current):
-        """Validate selected arm joints and both transforms without switching control modes."""
-        verify_current()
+        """Collect a validated whole-body state before switching a physical controller."""
+        self._ensure_motion(verify_current)
+        whole_body = self._whole_body(arm, verify_current)
+        torso_xyz = self._transform("torso_base_link", verify_current)[:3]
+        pose = self._transform(f"{SIDE_NAMES[arm]}_end_effector_mount_link", verify_current)
+        return ArmFeedback(whole_body, pose, torso_xyz)
+
+    def _robot_state(self, whole_body):
+        """Encode explicit SDK feedback at an identity base in the local planning frame."""
+        state = self._sdk.RobotStates()
+        state.whole_body_joint = list(whole_body)
+        state.base_state = list(BASE_IDENTITY)
+        return state
+
+    def _plan(self, arm, feedback, desired, verify_current):
+        """Validate one-arm IK, candidate FK and sampled path collision without executing motion."""
         side = SIDE_NAMES[arm]
-        joint_limits = {f"{side}_joint{i}": bounds
-                        for i, bounds in enumerate(ARM_LIMITS[arm], 1)}
-        states = self._robot.get_joint_states(joint_names=list(joint_limits))
-        checked_joint_feedback(states, joint_limits, self._wall_clock())
-        self._torso_xyz = self._transform("torso_base_link")[:3]
-        pose = self._transform(f"{side}_end_effector_mount_link")
-        self._check_workspace(pose)
-        return pose
+        arm_slice = ARM_SLICES[arm]
+        whole_body = feedback.whole_body
+        current_joints = whole_body[arm_slice]
+        initial = self._robot_state(whole_body)
+        params = self._sdk.Parameter()
+        params.set_direct_execute(False)
+        params.set_blocking(False)
+        params.set_timeout(MOTION_TIMEOUT_S)
+        params.set_check_collision(True)
+        target_joints = self._solve(side, arm, desired, initial, current_joints, params,
+                                    verify_current)
+        mid_body = list(whole_body)
+        mid_body[arm_slice] = [(a + b) * 0.5 for a, b in zip(current_joints, target_joints)]
+        target_body = list(whole_body)
+        target_body[arm_slice] = target_joints
+        middle, final = self._robot_state(mid_body), self._robot_state(target_body)
+        pose = self._checked_query(
+            verify_current,
+            lambda: self._motion.forward_kinematics_by_state(
+                f"{side}_end_effector_mount_link", final, "base_link", params),
+            "手臂候选正解", params,
+        )
+        verify_candidate_pose(pose, desired)
+        collisions = self._checked_query(
+            verify_current,
+            lambda: self._motion.check_collision([initial, middle, final], True, params),
+            "手臂路径碰撞检查", params,
+        )
+        if (not isinstance(collisions, (list, tuple)) or len(collisions) != 3 or
+                any(type(collision) is not bool for collision in collisions)):
+            raise RuntimeError("手臂路径碰撞检查返回的数据无效")
+        if any(collisions):
+            raise ArmPlanRejected("手臂当前点、中点或目标点存在模型碰撞")
+        return target_joints
+
+    def _solve(self, side, arm, desired, initial, current, params, verify_current):
+        """Retry at most once for no solution or an excessive step under the same deadline."""
+        for attempt in range(2):
+            try:
+                solution = self._checked_query(
+                    verify_current,
+                    lambda: self._motion.inverse_kinematics_by_state(
+                        list(desired), [side], target_frame="EndEffector", reference_frame="base_link",
+                        reference_robot_states=initial, enable_collision_check=True, params=params),
+                    "手臂逆解", params,
+                    rejected_statuses=(self._sdk.MotionStatus.FAULT,),
+                )
+                return check_candidate_joints(solution, arm, current)
+            except ArmPlanRejected:
+                if attempt == 1:
+                    raise
 
     def _activate(self, arm, verify_current):
-        """Select the arm controller or restart a held arm after its old task was cleared."""
+        """Acquire scoped hold responsibility only after successful controller management."""
         side = SIDE_NAMES[arm]
         verify_current()
-        self._needs_hold = arm
         if arm in self._held:
             self._held.remove(arm)
-            self._check(self._robot.start_controller(side), f"{side} 控制器恢复")
         else:
-            self._check(self._robot.switch_controller(f"{side}_pvt_pose_ctrl"),
+            self._check(self._robot.switch_controller(f"{side}_pvt_ctrl"),
                         f"{side} 控制器切换")
         self._active = arm
+        self._needs_hold = arm
         verify_current()
 
     def send_pose(self, arm, current, linear, angular, verify_current):
-        """Refresh feedback after management calls; publish at most one fresh small goal."""
+        """Plan and validate an arm-only target before controller ownership and native output."""
         if self._needs_hold not in (ARM_NONE, arm):
             raise RuntimeError("切换手臂前必须停止旧控制器并撤销旧目标")
+        target_pose = pose_target(current.pose, linear, angular)
+        for pose in (current.pose, target_pose):
+            xyz = (value - torso for value, torso in zip(pose[:3], current.torso_xyz))
+            if math.hypot(*xyz) > MAX_TORSO_RADIUS_M:
+                raise ArmPlanRejected("手臂末端超出相对躯干的工作范围")
+        joints = self._plan(arm, current, target_pose, verify_current)
         if self._active != arm:
             self._activate(arm, verify_current)
-            current = self.read_pose(arm, verify_current)
-        target_pose = pose_target(current, linear, angular)
-        self._check_workspace(target_pose)
-        target = pvt_pose_target(self._sdk, SIDE_NAMES[arm], target_pose)
+        latest = self._whole_body(arm, verify_current)
+        arm_slice = ARM_SLICES[arm]
+        for i, (old, new) in enumerate(zip(current.whole_body, latest)):
+            if not arm_slice.start <= i < arm_slice.stop and abs(old - new) > MAX_OTHER_JOINT_DRIFT_RAD:
+                raise RuntimeError("碰撞检查后非选中关节发生移动")
+        if any(abs(goal - actual) > MAX_JOINT_STEP_RAD
+               for goal, actual in zip(joints, latest[arm_slice])):
+            raise ArmPlanRejected("手臂目标与最新实测关节的偏差超过单步范围")
+        target = pvt_joint_target(self._sdk, SIDE_NAMES[arm], joints)
         verify_current()
-        self._needs_hold = arm
-        self._check(self._robot.publish_target(target), "手臂末端目标发送")
+        self._check(self._robot.publish_target(target), "手臂关节目标发送")
+        verify_current()
+
+    def _stop_and_clear(self, side):
+        """Attempt controller queue stop and group CLEAR separately; report actual outcomes."""
+        errors = []
+        try:
+            self._check(self._robot.stop_controller(side), f"{side} 控制器停止")
+        except Exception as error:
+            errors.append(str(error))
+        try:
+            status = self._robot.publish_target(pvt_clear_target(self._sdk, side))
+            self._check(status, f"{side} 关节组目标清除")
+        except Exception as error:
+            errors.append(str(error))
+            return False, errors
+        return True, errors
+
+    def _selected_joints(self, arm):
+        """Read freshly measured positions for the exact arm allowed to receive a hold."""
+        names = WHOLE_BODY_NAMES[ARM_SLICES[arm]]
+        limits = dict(zip(names, ARM_LIMITS[arm]))
+        states = self._robot.get_joint_states(joint_names=list(names))
+        positions = checked_joint_feedback(states, limits, self._wall_clock())
+        return tuple(positions[name] for name in names)
+
+    def _hold_current_joints(self, arm, side):
+        """Restart the cleared owned PVT scope and publish its measured zero-velocity hold."""
+        self._selected_joints(arm)
+        self._check(self._robot.start_controller(side), f"{side} 保持控制器启动")
+        positions = self._selected_joints(arm)
+        target = pvt_joint_target(self._sdk, side, positions)
+        self._check(self._robot.publish_target(target), f"{side} 实测关节保持发送")
 
     def hold_pose(self, arm):
-        """Request the selected MCU hold and task CLEAR independently; retain failures for retry."""
+        """Stop owned pose motion and retain a measured joint hold, alongside cleanup errors."""
         if self._needs_hold != arm:
             return
         side = SIDE_NAMES[arm]
-        errors = []
-        for action, operation in (
-                ("控制器持姿", lambda: self._robot.stop_controller(side)),
-                ("末端目标清除", lambda: self._robot.publish_target(pvt_clear_target(self._sdk, side)))):
+        cleared, errors = self._stop_and_clear(side)
+        if cleared:
             try:
-                self._check(operation(), f"{side} {action}")
+                self._hold_current_joints(arm, side)
             except Exception as error:
                 errors.append(str(error))
+                _, retry_errors = self._stop_and_clear(side)
+                errors.extend(retry_errors)
         if errors:
             raise RuntimeError("。 ".join(errors))
         self._held.add(arm)
@@ -259,6 +434,7 @@ class PvtPoseBackend:
             self.hold_tool(arm)
             return
         tool, state = self._gripper_feedback(arm)
+        verify_current()
         target = gripper_target(state.width, rate, *GRIPPER_LIMITS)
         if state.is_moving or target is None:
             return
@@ -266,6 +442,7 @@ class PvtPoseBackend:
         if rate > 0:
             self._opening[arm] = (target, rate)
         self._send_gripper(tool, target, abs(rate))
+        verify_current()
 
     def hold_tool(self, arm):
         """Freeze a locally commanded opening at live width; preserve existing closing goals."""
@@ -280,14 +457,14 @@ class PvtPoseBackend:
 
 
 def _configured_backend(robot, sdk, wall_clock):
-    """Enable direct single-arm native commands only by explicit deployment selection."""
+    """Enable collision-checked arm control only by explicit deployment selection."""
     name = os.environ.get("GALBOT_JOY_ARM_BACKEND", "disabled")
     if name == "disabled":
         return None
-    if name != "pvt_pose":
+    if name != "ik_pvt":
         raise ValueError(f"未识别的手臂控制后端 {name!r}")
     effort = float(os.environ.get("GALBOT_JOY_GRIPPER_EFFORT", str(GRIPPER_EFFORT)))
-    return PvtPoseBackend(robot, sdk, wall_clock, effort)
+    return IkPvtBackend(robot, sdk, wall_clock, effort)
 
 
 class ArmController:
@@ -302,6 +479,11 @@ class ArmController:
         self._tool_arm = ARM_NONE
         self._next_pose_ns = 0
         self._next_tool_ns = 0
+
+    def prepare(self):
+        """Finish read-only planner startup before any motion command is accepted."""
+        if self._backend is not None:
+            self._backend.prepare()
 
     def drive(self, command, verify_current):
         """Stop each released arm axis and preserve the gripper's last grasp."""

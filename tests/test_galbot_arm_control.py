@@ -166,6 +166,8 @@ class NativeArmRobot:
         self.torso = (0.1, 0, 0.9, 0, 0, 0, 1)
         self.position = 0.0
         self.transform_age = 0
+        self.joint_age = 0
+        self.joint_hook = lambda name: self.position
         self.gripper = SimpleNamespace(timestamp_ns=self.ns, width=0.05, is_moving=False)
         self.fail = set()
         self.switch_hook = lambda: None
@@ -188,16 +190,17 @@ class NativeArmRobot:
 
     def publish_target(self, native):
         """Record the raw task map, with a per-action failure status."""
-        task = next(iter(native.target_task_trajectory_map.values()))
-        action = "clear" if task.target_config.target_type == 2 else "pose"
+        group = next(iter(native.target_group_trajectory_map.values()))
+        action = "clear" if group.target_config.target_type == 2 else "pose"
         self.writes.append((action, native))
         return "fault" if action in self.fail else "ok"
 
     def get_joint_states(self, joint_names):
         """Return each requested joint and a fresh timestamp."""
         self.joint_names.append(joint_names)
-        return [SimpleNamespace(joint_name=name, position=self.position, timestamp_ns=self.ns)
-                for name in joint_names]
+        return [SimpleNamespace(joint_name=name, position=self.joint_hook(name),
+                                timestamp_ns=self.ns - self.joint_age)
+                for name in reversed(joint_names)]
 
     def get_transform(self, source, frame, when, timeout):
         """Return torso or TCP feedback in the expected physical base reference."""
@@ -218,25 +221,93 @@ class NativeArmRobot:
         return "fault" if "grip" in self.fail else "ok"
 
 
-def fake_sdk():
-    """Construct a minimal mirror of the native SDK classes used by the arm backend."""
-    names = ("Header", "Point", "Quaternion", "Pose", "FrameTriad", "TaskCommand",
-             "TargetConfig", "TargetTaskTrajectory", "SingoriXTarget")
+class FakeParameter:
+    """Capture the required planning-only safety flags on the native SDK parameter."""
+
+    def set_direct_execute(self, enabled):
+        """Record whether a query can command the robot directly."""
+        self.execute = enabled
+
+    def set_blocking(self, enabled):
+        """Capture the behavior requested from the motion planner."""
+        self.blocking = enabled
+
+    def set_timeout(self, seconds):
+        """Stash the requested planning budget."""
+        self.timeout = seconds
+
+    def set_check_collision(self, enabled):
+        """Record the collision policy alongside the explicit query switch."""
+        self.collision = enabled
+
+
+class NativePlanner:
+    """Fake the read-only planner with inspectable explicit state, commands, and failures."""
+
+    def __init__(self):
+        """Start with successful checks and expose one override for each planning step."""
+        self.calls = []
+        self.fail = set()
+        self.result_override = None
+        self.collision_result = [False, False, False]
+        self.fk_offset = (0, 0, 0, 0, 0, 0, 0)
+        self.collision_hook = lambda: None
+        self.desired = None
+
+    def init(self):
+        """Expose deferred planner startup without commanding any motion."""
+        self.calls.append(("init",))
+        return "init" not in self.fail
+
+    def inverse_kinematics_by_state(self, pose, chains, *, target_frame, reference_frame,
+                                    reference_robot_states, enable_collision_check, params):
+        """Check the exact flags and return bounded selected-arm joint positions."""
+        state = reference_robot_states
+        self.calls.append(("ik", chains, target_frame, reference_frame, state,
+                           enable_collision_check, params))
+        self.desired = pose
+        current = state.whole_body_joint[7:14] if chains == ["left_arm"] else state.whole_body_joint[14:]
+        result = {chains[0]: [position + 0.005 for position in current]}
+        if self.result_override is not None:
+            result = self.result_override
+        return "fault" if "ik" in self.fail else "ok", result
+
+    def forward_kinematics_by_state(self, frame, state, reference_frame, params):
+        """Record exactly which candidate state is used to check Cartesian error."""
+        self.calls.append(("fk", frame, state, reference_frame, params))
+        pose = [position + offset for position, offset in zip(self.desired, self.fk_offset)]
+        return "fault" if "fk" in self.fail else "ok", pose
+
+    def check_collision(self, path, enable_collision_check, params):
+        """Report all simulated collision states and optionally advance the test clock."""
+        self.calls.append(("collision", path, enable_collision_check, params))
+        self.collision_hook()
+        return "fault" if "collision" in self.fail else "ok", self.collision_result
+
+
+def fake_sdk(planner):
+    """Construct the SDK mirrors needed for planning and scoped PVT output."""
+    names = ("GroupCommand", "JointCommand", "TargetConfig", "TargetGroupTrajectory",
+             "RobotStates", "SingoriXTarget")
     types = {name: SimpleNamespace for name in names}
     return SimpleNamespace(**types, ControlStatus=SimpleNamespace(SUCCESS="ok"),
+                           MotionStatus=SimpleNamespace(SUCCESS="ok", FAULT="fault"),
+                           GalbotMotion=SimpleNamespace(get_instance=lambda _: planner),
+                           MachineType=SimpleNamespace(G1=0), Parameter=FakeParameter,
                            TARGET_TYPE_CLEAR=2, TARGET_TYPE_PROVERRIDE=14,
-                           TARGET_DATA_FRAME_POSE=16,
+                           TARGET_DATA_JOINT_POSITION=1,
                            TargetSampling=SimpleNamespace(TARGET_SAMPLING_S_CURVE_PROFILE=5))
 
 
-class PvtPoseBackendTest(unittest.TestCase):
-    """Exercise the real native adapter using the SDK mirror and measured feedback."""
+class IkPvtBackendTest(unittest.TestCase):
+    """Exercise collision checks and exact SDK scope with conservative simulated feedback."""
 
     def setUp(self):
         """Build a motion-less adapter; no SDK calls occur until deliberate input."""
         self.robot = NativeArmRobot()
-        self.sdk = fake_sdk()
-        self.backend = arms.PvtPoseBackend(self.robot, self.sdk, lambda: self.robot.ns)
+        self.planner = NativePlanner()
+        self.sdk = fake_sdk(self.planner)
+        self.backend = arms.IkPvtBackend(self.robot, self.sdk, lambda: self.robot.ns)
         self.now = 0
         self.driver = arms.ArmController(
             self.robot, self.sdk, lambda: self.now, backend_factory=lambda *_: self.backend
@@ -248,38 +319,62 @@ class PvtPoseBackendTest(unittest.TestCase):
             1, protocol.MODE_ARM, arm, True, linear=(0.02, 0, 0), gripper=gripper
         ), lambda: None)
 
-    def test_target_contains_only_selected_native_pose_task(self):
-        """One arm's mount pose is the only scope in the exact SDK trajectory mirror."""
+    def test_target_contains_only_selected_native_joint_group(self):
+        """Explicit whole-body checks culminate in one exact, bounded seven-joint group."""
         self.assertEqual(self.robot.writes, [])
+        self.assertEqual(self.planner.calls, [])
+        samples = {name: index * 0.001 for index, name in enumerate(arms.WHOLE_BODY_NAMES)}
+        self.robot.joint_hook = samples.__getitem__
         for arm, side in arms.SIDE_NAMES.items():
             with self.subTest(side=side):
                 self.robot.writes.clear()
                 self.move(arm)
-                self.assertEqual(self.robot.writes[0], ("switch", f"{side}_pvt_pose_ctrl"))
+                self.assertEqual(self.robot.writes[0], ("switch", f"{side}_pvt_ctrl"))
                 _, native = self.robot.writes[1]
-                task = native.target_task_trajectory_map[side]
-                self.assertEqual(list(native.target_task_trajectory_map), [side])
-                self.assertFalse(hasattr(native, "target_group_trajectory_map"))
-                self.assertEqual(task.group_names, [side])
-                self.assertEqual(task.subtask_names, [f"{side}_end_effector_mount_link"])
-                self.assertEqual(task.target_config.target_type, 14)
-                self.assertEqual(task.target_config.target_data, 16)
-                self.assertEqual(task.target_config.target_sampling, 5)
-                cmd, = task.task_commands
+                group = native.target_group_trajectory_map[side]
+                self.assertEqual(list(native.target_group_trajectory_map), [side])
+                self.assertFalse(hasattr(native, "target_task_trajectory_map"))
+                self.assertEqual(group.joint_names, [f"{side}_joint{i}" for i in range(1, 8)])
+                self.assertEqual(group.target_config.target_type, 14)
+                self.assertEqual(group.target_config.target_data, 1)
+                self.assertEqual(group.target_config.target_sampling, 5)
+                cmd, = group.group_commands
                 self.assertEqual(cmd.time_from_start_s, arms.POSE_DURATION)
-                triad, = cmd.subtask_commands
-                self.assertEqual((triad.header.frame_id, triad.reference_frame_id),
-                                 ("base_link", "base_link"))
-                self.assertEqual(triad.body_frame_id, f"{side}_end_effector_mount_link")
-                self.assertAlmostEqual(triad.pose.position.x, 0.402)
-                self.assertEqual(triad.pose.orientation.w, 1)
-                self.assertEqual(self.robot.joint_names[-1],
-                                 [f"{side}_joint{i}" for i in range(1, 8)])
+                q = [joint.position for joint in cmd.joint_commands]
+                self.assertEqual(q, [samples[name] + 0.005 for name in group.joint_names])
+                self.assertEqual(self.robot.joint_names[-1], list(arms.WHOLE_BODY_NAMES))
+                _, chains, tool_frame, ref, initial, enabled, params = self.planner.calls[-3]
+                self.assertEqual((chains, tool_frame, ref), ([side], "EndEffector", "base_link"))
+                self.assertEqual(initial.base_state, list(arms.BASE_IDENTITY))
+                self.assertEqual(initial.whole_body_joint, list(samples.values()))
+                self.assertTrue(enabled)
+                self.assertTrue(params.collision)
+                self.assertFalse(params.execute or params.blocking)
+                self.assertEqual(params.timeout, 0.2)
+                _, path, checked, _ = self.planner.calls[-1]
+                self.assertTrue(checked)
+                self.assertEqual(len(path), 3)
+                for state in path:
+                    self.assertEqual(state.base_state, list(arms.BASE_IDENTITY))
+                    for index, name in enumerate(arms.WHOLE_BODY_NAMES):
+                        if name not in group.joint_names:
+                            self.assertEqual(state.whole_body_joint[index], samples[name])
+                part = arms.ARM_SLICES[arm]
+                self.assertEqual(path[2].whole_body_joint[part], q)
+                self.assertEqual(path[1].whole_body_joint[part],
+                                 [(samples[name] + goal) * 0.5
+                                  for name, goal in zip(group.joint_names, q)])
                 self.driver.stop()
-                self.assertEqual(self.robot.writes[-2], ("stop", side))
-                clear = self.robot.writes[-1][1].target_task_trajectory_map
+                self.assertEqual(self.robot.writes[-4], ("stop", side))
+                clear = self.robot.writes[-3][1].target_group_trajectory_map
                 self.assertEqual(list(clear), [side])
                 self.assertEqual(clear[side].target_config.target_type, 2)
+                self.assertEqual(self.robot.writes[-2], ("start", side))
+                hold = self.robot.writes[-1][1].target_group_trajectory_map[side]
+                held_joints = hold.group_commands[0].joint_commands
+                self.assertEqual([joint.position for joint in held_joints],
+                                 [samples[name] for name in group.joint_names])
+                self.assertEqual([joint.velocity for joint in held_joints], [0] * 7)
 
     def test_resume_clears_prior_task_then_starts_same_group(self):
         """A released arm restarts only after its previous target received scoped cleanup."""
@@ -287,8 +382,8 @@ class PvtPoseBackendTest(unittest.TestCase):
         self.driver.stop()
         self.move(protocol.ARM_LEFT)
         self.assertEqual([event[0] for event in self.robot.writes],
-                         ["switch", "pose", "stop", "clear", "start", "pose"])
-        self.assertEqual(self.robot.writes[-2], ("start", "left_arm"))
+                         ["switch", "pose", "stop", "clear", "start", "pose", "pose"])
+        self.assertEqual(self.robot.writes[-3], ("start", "left_arm"))
 
     def test_management_deadline_expires_before_target_publish(self):
         """A switch that consumes the source-time budget can only lead to hold and CLEAR."""
@@ -304,13 +399,15 @@ class PvtPoseBackendTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "expired"):
             self.driver.drive(cmd, verify_current)
         self.driver.stop()
-        self.assertEqual([event[0] for event in self.robot.writes], ["switch", "stop", "clear"])
+        self.assertEqual([event[0] for event in self.robot.writes],
+                         ["switch", "stop", "clear", "start", "pose"])
 
     def test_bad_feedback_stops_before_switch_and_rejected_target_is_never_sent(self):
         """Old, out-of-bound, or implausible feedback is rejected without commands."""
         invalid = (
             ("position", 4.0),
             ("transform_age", protocol.COMMAND_TIMEOUT_NS),
+            ("joint_age", protocol.COMMAND_TIMEOUT_NS),
             ("pose", (1.2, 0, 0.9, 0, 0, 0, 1)),
         )
         for field, value in invalid:
@@ -323,19 +420,112 @@ class PvtPoseBackendTest(unittest.TestCase):
                 setattr(self.robot, field, previous)
         self.assertEqual(self.robot.writes, [])
 
+    def test_failed_switch_never_holds_or_clears_unacquired_group(self):
+        """A rejected management call gives no permission to stop pre-existing arm work."""
+        self.robot.fail = {"switch"}
+        with self.assertRaisesRegex(RuntimeError, "控制器切换"):
+            self.move(protocol.ARM_LEFT)
+        self.driver.stop()
+        self.assertEqual(self.robot.writes, [("switch", "left_arm_pvt_ctrl")])
+
+    def test_invalid_ik_and_fk_are_rejected_before_controller_ownership(self):
+        """Reject other groups, missing joints, nonfinite or large steps and wrong FK."""
+        for result in ({"right_arm": [0] * 7}, {"left_arm": [0] * 6},
+                       {"left_arm": [0] * 6 + [float("nan")]},
+                       {"left_arm": [0] * 6 + [0.021]}):
+            with self.subTest(result=result):
+                self.planner.result_override = result
+                with self.assertRaises(RuntimeError):
+                    self.move(protocol.ARM_LEFT)
+                self.driver.stop()
+        self.planner.result_override = None
+        self.planner.fk_offset = (0.001, 0, 0, 0, 0, 0, 0)
+        with self.assertRaisesRegex(RuntimeError, "正解"):
+            self.move(protocol.ARM_LEFT)
+        self.driver.stop()
+        self.assertEqual(self.robot.writes, [])
+
+    def test_unavailable_or_positive_collision_is_not_allowed(self):
+        """Fail closed for missing, malformed, or colliding sampled points."""
+        cases = (({"collision"}, [False] * 3), (set(), [False, True, False]),
+                 (set(), [False, False]))
+        for failed, collision in cases:
+            with self.subTest(collision=collision, failed=failed):
+                self.planner.fail = failed
+                self.planner.collision_result = collision
+                with self.assertRaisesRegex(RuntimeError, "碰撞"):
+                    self.move(protocol.ARM_LEFT)
+                self.driver.stop()
+        self.assertEqual(self.robot.writes, [])
+
+    def test_stale_command_during_collision_check_cannot_switch_or_send(self):
+        """Native read-only call latency cannot renew the command or claim an unowned arm."""
+        self.planner.collision_hook = lambda: setattr(self, "now", protocol.COMMAND_TIMEOUT_NS)
+
+        def verify_current():
+            """Simulate the same source deadline used before native output."""
+            if self.now >= protocol.COMMAND_TIMEOUT_NS:
+                raise RuntimeError("expired")
+
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True, linear=(0.02, 0, 0))
+        with self.assertRaisesRegex(RuntimeError, "expired"):
+            self.driver.drive(cmd, verify_current)
+        self.driver.stop()
+        self.assertEqual(self.robot.writes, [])
+
+    def test_actual_motion_during_planning_cannot_expand_joint_step(self):
+        """Stop if the candidate no longer matches latest selected or nonselected feedback."""
+        self.robot.switch_hook = lambda: setattr(self.robot, "position", -0.03)
+        with self.assertRaisesRegex(RuntimeError, "非选中关节"):
+            self.move(protocol.ARM_LEFT)
+        self.driver.stop()
+        self.assertEqual([entry[0] for entry in self.robot.writes],
+                         ["switch", "stop", "clear", "start", "pose"])
+
     def test_stop_and_clear_are_attempted_even_when_other_operation_fails(self):
-        """Cleanup reports failures but attempts both operations and preserves retry state."""
+        """Attempt both cleanups, and never restart a controller after a failed group CLEAR."""
         self.move(protocol.ARM_RIGHT)
-        for action in ("stop", "clear"):
+        for action, expected in (("stop", ["stop", "clear", "start", "pose"]),
+                                 ("clear", ["stop", "clear"])):
             with self.subTest(action=action):
+                self.robot.writes.clear()
                 self.robot.fail = {action}
                 with self.assertRaises(RuntimeError):
                     self.driver.stop()
-                self.assertEqual([event[0] for event in self.robot.writes[-2:]],
-                                 ["stop", "clear"])
+                self.assertEqual([event[0] for event in self.robot.writes], expected)
         self.robot.fail.clear()
+        self.robot.writes.clear()
         self.driver.stop()
-        self.assertEqual([event[0] for event in self.robot.writes[-2:]], ["stop", "clear"])
+        self.assertEqual([event[0] for event in self.robot.writes],
+                         ["stop", "clear", "start", "pose"])
+
+    def test_failed_hold_write_retries_stop_and_clear(self):
+        """A failed setpoint acceptance cannot leave a restarted arm without cleanup."""
+        self.move(protocol.ARM_RIGHT)
+        self.robot.writes.clear()
+        self.robot.fail = {"pose"}
+        with self.assertRaisesRegex(RuntimeError, "实测关节保持"):
+            self.driver.stop()
+        self.assertEqual([event[0] for event in self.robot.writes],
+                         ["stop", "clear", "start", "pose", "stop", "clear"])
+
+    def test_read_only_prepare_never_touches_a_controller_or_tool(self):
+        """Motion client startup finishes before command readiness and issues zero writes."""
+        self.driver.prepare()
+        self.driver.prepare()
+        self.assertEqual(self.planner.calls, [("init",)])
+        self.assertEqual(self.robot.writes, [])
+
+    def test_ik_rechecks_one_jump_and_obeys_one_absolute_time_budget(self):
+        """A second read-only solve is allowed, with the same source deadline."""
+        self.planner.result_override = {"left_arm": [0.021] * 7}
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True, linear=(0.02, 0, 0))
+        with self.assertRaises(arms.ArmPlanRejected):
+            self.driver.drive(cmd, lambda: 0.08)
+        calls = [call for call in self.planner.calls if call[0] == "ik"]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[-1][-1].timeout, 0.08)
+        self.assertEqual(self.robot.writes, [])
 
     def test_gripper_open_freezes_measured_width_but_closing_and_idle_preserve_grasp(self):
         """Release freezes only our opening and does not reset existing effort or close goals."""
@@ -368,8 +558,8 @@ class PvtPoseBackendTest(unittest.TestCase):
         self.robot.fail = {"stop"}
         with self.assertRaises(RuntimeError):
             self.driver.stop()
-        self.assertEqual([event[0] for event in self.robot.writes[-3:]],
-                         ["stop", "clear", "grip"])
+        self.assertEqual([event[0] for event in self.robot.writes[-5:]],
+                         ["stop", "clear", "start", "pose", "grip"])
         self.assertEqual(self.robot.writes[-1][1:3], ("left_gripper", 0.05))
 
 
