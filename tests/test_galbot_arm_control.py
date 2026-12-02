@@ -54,14 +54,22 @@ class ArmTest(unittest.TestCase):
         root_half = math.sqrt(0.5)
         pose = (0.4, 0.2, 0.8, 0, 0, root_half, root_half)
         moved = arms.pose_target(pose, (0.02, 0, 0), protocol.ZERO3)
-        self.assertAlmostEqual(moved[0], 0.402)
+        self.assertAlmostEqual(moved[0], 0.4018)
         self.assertEqual(moved[1:], pose[1:])
         rotated = arms.pose_target(pose, protocol.ZERO3, (math.radians(5), 0, 0))
         self.assertEqual(rotated[:3], pose[:3])
-        half = math.radians(0.5) / 2
+        half = math.radians(0.45) / 2
         self.assertAlmostEqual(rotated[3], root_half * math.sin(half))
         self.assertAlmostEqual(rotated[4], root_half * math.sin(half))
         self.assertAlmostEqual(math.hypot(*rotated[3:]), 1.0)
+
+    def test_actual_step_accepts_exact_limit_and_quaternion_sign_flip(self):
+        """The hard Cartesian limit tolerates roundoff and equivalent quaternion signs."""
+        before = (0.4, 0.1, 1.0, 0, 0, 0, 1)
+        half = arms.MAX_ROTATION_DELTA / 2
+        at_limit = (before[0] + arms.MAX_POSE_DELTA, *before[1:3],
+                    0, 0, -math.sin(half), -math.cos(half))
+        arms.verify_actual_pose_step(at_limit, before)
 
     def test_feedback_rejects_stale_bad_pose_and_bad_joint_state(self):
         """All TCP components and every expected joint must be verified."""
@@ -481,6 +489,45 @@ class IkPvtBackendTest(unittest.TestCase):
         self.driver.stop()
         self.assertEqual([entry[0] for entry in self.robot.writes],
                          ["switch", "stop", "clear", "start", "pose"])
+
+    def test_path_origin_cannot_cross_the_checked_endpoint_before_publish(self):
+        """A fresh joint within 0.02 rad of the goal can still lie outside the checked path."""
+        self.planner.result_override = {"left_arm": [0.018] * 7}
+
+        def cross_target():
+            """Simulate the selected arm moving from zero past the validated joint target."""
+            self.robot.joint_hook = lambda name: 0.037 if name.startswith("left_arm") else 0.0
+
+        self.robot.switch_hook = cross_target
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "路径起点"):
+            self.move(protocol.ARM_LEFT)
+        self.assertEqual(self.robot.writes, [("switch", "left_arm_pvt_ctrl")])
+
+    def test_fk_agreement_with_intent_cannot_exceed_actual_cartesian_range(self):
+        """A small FK residual never extends the actual position or rotation ceiling."""
+        self.planner.fk_offset = (0.0004, 0, 0, 0, 0, 0, 0)
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "末端相对实测位姿"):
+            self.move(protocol.ARM_LEFT)
+        self.driver.stop()
+        extra = math.sin(math.radians(0.10) / 2)
+        self.planner.fk_offset = (0, 0, 0, extra, 0, 0, 0)
+        rotate = protocol.Command(
+            1, protocol.MODE_ARM, protocol.ARM_LEFT, True, True,
+            angular=(math.radians(5.0), 0, 0)
+        )
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "末端相对实测位姿"):
+            self.driver.drive(rotate, lambda: None)
+        self.assertEqual(self.robot.writes, [])
+
+    def test_latest_tcp_after_switch_still_bounds_the_actual_step(self):
+        """Feedback drift at controller handover cannot push a previously valid FK over its cap."""
+        original = self.robot.pose
+        self.robot.switch_hook = lambda: setattr(
+            self.robot, "pose", (original[0] - 0.0004, *original[1:])
+        )
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "末端相对实测位姿"):
+            self.move(protocol.ARM_LEFT)
+        self.assertEqual(self.robot.writes, [("switch", "left_arm_pvt_ctrl")])
 
     def test_stop_and_clear_are_attempted_even_when_other_operation_fails(self):
         """Attempt both cleanups, and never restart a controller after a failed group CLEAR."""

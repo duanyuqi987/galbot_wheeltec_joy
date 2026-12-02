@@ -10,6 +10,8 @@ from galbot_torso_control import fresh_feedback
 
 
 POSE_STEP_SECONDS = 0.10
+# Leave room for the IK solution's tracking error below the actual step ceiling.
+POSE_REQUEST_FRACTION = 0.90
 MAX_POSE_DELTA = 0.002
 MAX_ROTATION_DELTA = math.radians(0.5)
 POSE_DURATION = 0.15
@@ -43,6 +45,7 @@ ARM_SLICES = {ARM_LEFT: slice(7, 14), ARM_RIGHT: slice(14, 21)}
 BASE_IDENTITY = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
 MAX_JOINT_STEP_RAD = 0.02
 MAX_OTHER_JOINT_DRIFT_RAD = 0.002
+MAX_SELECTED_JOINT_DRIFT_RAD = 0.003
 FK_POSITION_ERROR_M = 0.0008
 FK_ROTATION_ERROR_RAD = math.radians(0.3)
 
@@ -78,7 +81,7 @@ def _local_rotation(quaternion, rates):
     norm = math.hypot(*rates)
     if not norm:
         return quaternion
-    angle = min(MAX_ROTATION_DELTA, norm * POSE_STEP_SECONDS)
+    angle = POSE_REQUEST_FRACTION * min(MAX_ROTATION_DELTA, norm * POSE_STEP_SECONDS)
     factor = math.sin(angle * 0.5) / norm
     dx, dy, dz = (value * factor for value in rates)
     dw = math.cos(angle * 0.5)
@@ -94,7 +97,7 @@ def _local_rotation(quaternion, rates):
 def pose_target(pose, linear, angular):
     """Generate a small base-frame translation or local rotation from actual feedback."""
     norm = math.hypot(*linear)
-    horizon = min(POSE_STEP_SECONDS, MAX_POSE_DELTA / norm) if norm else 0.0
+    horizon = POSE_REQUEST_FRACTION * min(POSE_STEP_SECONDS, MAX_POSE_DELTA / norm) if norm else 0.0
     xyz = tuple(position + rate * horizon for position, rate in zip(pose[:3], linear))
     return (*xyz, *_local_rotation(pose[3:], angular))
 
@@ -174,18 +177,31 @@ def check_candidate_joints(solution, arm, current):
     return tuple(candidate)
 
 
+def verify_pose_delta(first, second, max_translation, max_rotation, error):
+    """Bound Euclidean position and shortest-angle errors between unit-quaternion poses."""
+    distance = math.hypot(*(a - b for a, b in zip(first[:3], second[:3])))
+    alignment = abs(sum(a * b for a, b in zip(first[3:], second[3:])))
+    if distance > max_translation + 1e-9 or alignment < math.cos((max_rotation + 1e-8) / 2):
+        raise ArmPlanRejected(error)
+
+
 def verify_candidate_pose(pose, desired):
-    """Reject a candidate whose forward position or shortest orientation error is too large."""
+    """Validate a candidate FK, normalize its quaternion and require agreement with the intent."""
     if len(pose) != 7 or not all(math.isfinite(value) for value in pose):
         raise RuntimeError("手臂候选正解位姿不完整")
     norm = math.hypot(*pose[3:])
     if not 0.99 <= norm <= 1.01:
         raise RuntimeError("手臂候选正解姿态未归一化")
-    position_error = math.hypot(*(value - target for value, target in zip(pose[:3], desired[:3])))
-    quat_dot = sum(value * target for value, target in zip(pose[3:], desired[3:])) / norm
-    alignment = math.cos(FK_ROTATION_ERROR_RAD / 2)
-    if position_error > FK_POSITION_ERROR_M or abs(quat_dot) < alignment:
-        raise ArmPlanRejected("手臂逆解的正解校验超过位姿误差限制")
+    normalized = (*pose[:3], *(value / norm for value in pose[3:]))
+    verify_pose_delta(normalized, desired, FK_POSITION_ERROR_M, FK_ROTATION_ERROR_RAD,
+                      "手臂逆解的正解校验超过位姿误差限制")
+    return normalized
+
+
+def verify_actual_pose_step(candidate, current):
+    """Enforce the hard Cartesian step against a real TCP measurement."""
+    verify_pose_delta(candidate, current, MAX_POSE_DELTA, MAX_ROTATION_DELTA,
+                      "手臂候选末端相对实测位姿超过单步范围")
 
 
 class IkPvtBackend:
@@ -296,7 +312,8 @@ class IkPvtBackend:
                 f"{side}_end_effector_mount_link", final, "base_link", params),
             "手臂候选正解", params,
         )
-        verify_candidate_pose(pose, desired)
+        candidate_pose = verify_candidate_pose(pose, desired)
+        verify_actual_pose_step(candidate_pose, feedback.pose)
         collisions = self._checked_query(
             verify_current,
             lambda: self._motion.check_collision([initial, middle, final], True, params),
@@ -307,7 +324,7 @@ class IkPvtBackend:
             raise RuntimeError("手臂路径碰撞检查返回的数据无效")
         if any(collisions):
             raise ArmPlanRejected("手臂当前点、中点或目标点存在模型碰撞")
-        return target_joints
+        return target_joints, candidate_pose
 
     def _solve(self, side, arm, desired, initial, current, params, verify_current):
         """Retry at most once for no solution or an excessive step under the same deadline."""
@@ -348,18 +365,24 @@ class IkPvtBackend:
             xyz = (value - torso for value, torso in zip(pose[:3], current.torso_xyz))
             if math.hypot(*xyz) > MAX_TORSO_RADIUS_M:
                 raise ArmPlanRejected("手臂末端超出相对躯干的工作范围")
-        joints = self._plan(arm, current, target_pose, verify_current)
+        joints, candidate_pose = self._plan(arm, current, target_pose, verify_current)
         if self._active != arm:
             self._activate(arm, verify_current)
+        side = SIDE_NAMES[arm]
+        latest_pose = self._transform(f"{side}_end_effector_mount_link", verify_current)
+        verify_actual_pose_step(candidate_pose, latest_pose)
         latest = self._whole_body(arm, verify_current)
         arm_slice = ARM_SLICES[arm]
         for i, (old, new) in enumerate(zip(current.whole_body, latest)):
-            if not arm_slice.start <= i < arm_slice.stop and abs(old - new) > MAX_OTHER_JOINT_DRIFT_RAD:
+            if arm_slice.start <= i < arm_slice.stop:
+                if abs(old - new) > MAX_SELECTED_JOINT_DRIFT_RAD:
+                    raise ArmPlanRejected("手臂实测起点已偏离通过碰撞检查的路径起点")
+            elif abs(old - new) > MAX_OTHER_JOINT_DRIFT_RAD:
                 raise RuntimeError("碰撞检查后非选中关节发生移动")
         if any(abs(goal - actual) > MAX_JOINT_STEP_RAD
                for goal, actual in zip(joints, latest[arm_slice])):
             raise ArmPlanRejected("手臂目标与最新实测关节的偏差超过单步范围")
-        target = pvt_joint_target(self._sdk, SIDE_NAMES[arm], joints)
+        target = pvt_joint_target(self._sdk, side, joints)
         verify_current()
         self._check(self._robot.publish_target(target), "手臂关节目标发送")
         verify_current()
