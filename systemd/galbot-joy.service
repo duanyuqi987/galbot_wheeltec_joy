@@ -1,0 +1,26 @@
+[Unit]
+Description=Galbot G1 Flydigi base teleoperation
+Wants=network-online.target galbot_daemon.service galbot_svc_hpu_comm.service
+After=network-online.target galbot_daemon.service galbot_svc_hpu_comm.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=galbot
+SupplementaryGroups=input
+EnvironmentFile=-/etc/default/galbot-joy
+Environment=ROS_LOG_DIR=/run/galbot-joy/ros-log
+RuntimeDirectory=galbot-joy
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
+ExecStart=/usr/local/libexec/galbot-joy/run-service
+KillMode=control-group
+KillSignal=SIGINT
+TimeoutStopSec=15
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

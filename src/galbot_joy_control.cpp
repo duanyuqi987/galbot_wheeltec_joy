@@ -4,11 +4,13 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <string>
 
 #include "geometry_msgs/msg/twist.hpp"
 #include "rcl_interfaces/msg/parameter_descriptor.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/joy.hpp"
+#include "std_msgs/msg/bool.hpp"
 #include "wheeltec_joy/galbot_joy_safety.hpp"
 
 namespace
@@ -38,7 +40,20 @@ public:
     auto joy_qos = rclcpp::QoS(1).best_effort().durability_volatile();
     joy_ = create_subscription<sensor_msgs::msg::Joy>(
       "/galbot_joy/joy", joy_qos, [this](sensor_msgs::msg::Joy::ConstSharedPtr msg) {receive(*msg);});
-    timer_ = create_wall_timer(50ms, [this]() {publish(safety_.current(SteadyClock::now()));});
+    rcl_interfaces::msg::ParameterDescriptor readonly;
+    readonly.read_only = true;
+    sdk_ready_ = declare_parameter("dry_run", true, readonly);
+    if (!sdk_ready_) {
+      auto ready_qos = rclcpp::QoS(1).reliable().transient_local();
+      readiness_ = create_subscription<std_msgs::msg::Bool>(
+        "/galbot_joy/sdk_ready", ready_qos,
+        [this](std_msgs::msg::Bool::ConstSharedPtr state) {receive_readiness(state->data);});
+    }
+    timer_ = create_wall_timer(50ms, [this]() {
+      if (sdk_ready_) {
+        publish(safety_.current(SteadyClock::now()));
+      }
+    });
   }
 
   // 正常停机时清除旧输入并尝试立即发布全零指令。
@@ -71,14 +86,39 @@ private:
     if (stamp.sec < 0 || stamp.nanosec >= 1000000000u) {
       return false;
     }
-    const auto age = wall_clock_.now() - rclcpp::Time(stamp, RCL_SYSTEM_TIME);
-    return age.nanoseconds() >= 0 &&
+    const auto recorded = rclcpp::Time(stamp, RCL_SYSTEM_TIME);
+    const auto age = wall_clock_.now() - recorded;
+    return recorded.nanoseconds() >= min_joy_stamp_ns_ && age.nanoseconds() >= 0 &&
            age.nanoseconds() < std::chrono::nanoseconds(wheeltec_joy::kJoyTimeout).count();
+  }
+
+  // SDK 就绪才开始接收手柄。此刻丢掉之前的输入和使能状态。
+  void receive_readiness(bool ready)
+  {
+    if (sdk_ready_ == ready) {
+      return;
+    }
+    sdk_ready_ = ready;
+    min_joy_stamp_ns_ = wall_clock_.now().nanoseconds();
+    safety_.reset();
+    if (!ready) {
+      publish({});
+    }
   }
 
   // 手柄松键或失效时即时发布零，非零速度由 20 Hz 定时器发布。
   void receive(const sensor_msgs::msg::Joy & msg)
   {
+    if (!sdk_ready_) {
+      return;
+    }
+    if (input_frame_ != msg.header.frame_id) {
+      input_frame_ = msg.header.frame_id;
+      safety_.reset();
+      if (last_moving_) {
+        publish({});
+      }
+    }
     const auto now = SteadyClock::now();
     if (recent_joy(msg)) {
       safety_.receive(msg.axes, msg.buttons, now);
@@ -107,6 +147,10 @@ private:
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr commands_;
   rclcpp::Subscription<sensor_msgs::msg::Joy>::SharedPtr joy_;
   rclcpp::TimerBase::SharedPtr timer_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr readiness_;
+  std::string input_frame_;
+  std::int64_t min_joy_stamp_ns_ = 0;
+  bool sdk_ready_ = false;
   bool last_moving_ = false;
 };
 

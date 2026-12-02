@@ -81,6 +81,12 @@ class FakeConnection:
     def __init__(self, packets):
         """按时间顺序提供消息。"""
         self._packets = iter(packets)
+        self.sent = []
+
+    def send(self, packet):
+        """记录 SDK 就绪握手。"""
+        self.sent.append(packet)
+        return len(packet)
 
     def settimeout(self, _period):
         """开启正常阻塞读取，下次读取返回一个包。"""
@@ -130,8 +136,10 @@ class BridgeTest(unittest.TestCase):
     def test_ros_timeout_sends_stop_and_aborts(self):
         """新消息先于定时器也无法绕过 300 ms 限制。"""
         now, sent = [0], []
-        worker = SimpleNamespace(send=lambda cmd, stamp: sent.append((cmd, stamp)))
+        worker = SimpleNamespace(check=lambda: True,
+                                 send=lambda cmd, stamp: sent.append((cmd, stamp)))
         node = bridge.BaseBridge(False, lambda: worker, lambda: now[0])
+        node.tick()
         node.receive(twist())
         node.receive(twist(0.15))
         now[0] = bridge.COMMAND_TIMEOUT_NS
@@ -140,15 +148,52 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(sent, [(bridge.STOP, 0), ((0.15, 0.0), 0),
                                 (bridge.STOP, now[0])])
 
-    def test_idle_zero_never_imports_sdk(self):
-        """仅收到零时不会加载 SDK 或操作已有控制器。"""
-        session = bridge.SdkSession(lambda: self.fail("SDK imported for idle input"))
-        bridge.serve_sdk(FakeConnection([bridge.PACKET.pack(0, 0, 0), b""]), session, lambda: 0)
-
-    def test_first_command_initializes_then_requires_fresh_zero(self):
-        """首条速度仅初始化，旧零不使能。新零后才发送新非零并在 EOF 停止。"""
+    def test_sdk_idle_warms_up_but_sends_no_motion_or_stop(self):
+        """预热连接 SDK，空闲时不会发送运动或停车。"""
         fake = FakeRobot()
-        clock = iter([1, 10, 11, 12, 13, 14, 15, 15])
+        conn = FakeConnection([bridge.PACKET.pack(0, 0, 0), b""])
+        bridge.serve_sdk(conn, bridge.SdkSession(fake.sdk), lambda: 0)
+        self.assertEqual(conn.sent, [bridge.SDK_READY])
+        self.assertEqual([call[0] for call in fake.calls],
+                         ["instance", "init", "shutdown", "wait", "destroy"])
+
+    def test_ros_drops_all_packets_until_worker_ready(self):
+        """ROS 处理继续运行，预热期间的零无法让 SDK 就绪后的非零通过。"""
+        ready, sent, announcements = [False], [], []
+        worker = SimpleNamespace(check=lambda: ready[0],
+                                 send=lambda cmd, stamp: sent.append(cmd))
+        node = bridge.BaseBridge(False, lambda: worker, lambda: 0,
+                                 on_ready=lambda: announcements.append(True))
+        node.receive(twist())
+        node.tick()
+        ready[0] = True
+        node.tick()
+        node.receive(twist(0.15))
+        self.assertEqual(sent, [])
+        self.assertEqual(announcements, [True])
+        node.receive(twist())
+        node.receive(twist(-0.15))
+        self.assertEqual(sent, [bridge.STOP, (-0.15, 0.0)])
+
+    def test_worker_handshake_deadline(self):
+        """无就绪通知时不阻塞 ROS，达到 30 秒即退出。"""
+        worker = bridge.SdkWorker.__new__(bridge.SdkWorker)
+        worker._ready = False
+        now = [0]
+        worker._clock = lambda: now[0]
+        worker._startup_deadline_ns = bridge.SDK_STARTUP_TIMEOUT_NS
+        worker._process = SimpleNamespace(poll=lambda: None)
+        worker._connection = FakeConnection([])
+        worker._connection.setblocking(False)
+        self.assertFalse(worker.check())
+        now[0] = bridge.SDK_STARTUP_TIMEOUT_NS
+        with self.assertRaisesRegex(RuntimeError, "30 秒"):
+            worker.check()
+
+    def test_prewarm_requires_fresh_zero(self):
+        """预热期运动和旧零不使能。新零后才发送新非零并在 EOF 停止。"""
+        fake = FakeRobot()
+        clock = iter([10, 11, 11, 12, 13, 14, 15, 15])
         stamps = [(1, 0.15, 0), (2, 0, 0), (3, -0.15, 0), (13, 0.15, 0),
                   (14, 0, 0), (15, -0.15, 0.30)]
         packets = [bridge.PACKET.pack(*item) for item in stamps] + [b""]
@@ -163,11 +208,11 @@ class BridgeTest(unittest.TestCase):
         """SDK 独立层超时退出，后续运动包不会发送。"""
         fake = FakeRobot()
         expired = bridge.COMMAND_TIMEOUT_NS
-        times = iter([0, expired])
-        connection = FakeConnection([bridge.PACKET.pack(0, 0.15, 0), socket.timeout(),
+        times = iter([0, 0, 0, expired])
+        connection = FakeConnection([bridge.PACKET.pack(0, 0, 0),
+                                     bridge.PACKET.pack(0, 0.15, 0), socket.timeout(),
                                      bridge.PACKET.pack(expired, 0.15, 0)])
         session = bridge.SdkSession(fake.sdk, lambda: 0)
-        session.connect()
         with self.assertRaisesRegex(RuntimeError, "输入超时"):
             bridge.serve_sdk(connection, session, lambda: next(times))
         self.assertEqual([call[0] for call in fake.calls],
@@ -178,10 +223,11 @@ class BridgeTest(unittest.TestCase):
         fake = FakeRobot()
         expired = bridge.COMMAND_TIMEOUT_NS
         session = bridge.SdkSession(fake.sdk, lambda: expired)
-        session.connect()
-        connection = FakeConnection([bridge.PACKET.pack(0, 0.15, 0)])
+        connection = FakeConnection([bridge.PACKET.pack(0, 0, 0),
+                                     bridge.PACKET.pack(0, 0.15, 0)])
+        timestamps = iter([0, 0, expired - 1])
         with self.assertRaisesRegex(RuntimeError, "已超时"):
-            bridge.serve_sdk(connection, session, lambda: expired - 1)
+            bridge.serve_sdk(connection, session, lambda: next(timestamps))
         self.assertEqual([call[0] for call in fake.calls],
                          ["instance", "init", "shutdown", "wait", "destroy"])
 
@@ -189,8 +235,8 @@ class BridgeTest(unittest.TestCase):
         """速度发送失败后尝试停车，不重试运动命令。"""
         fake = FakeRobot(velocity_status=2)
         session = bridge.SdkSession(fake.sdk, lambda: 0)
-        session.connect()
-        connection = FakeConnection([bridge.PACKET.pack(0, 0.15, 0)])
+        connection = FakeConnection([bridge.PACKET.pack(0, 0, 0),
+                                     bridge.PACKET.pack(0, 0.15, 0)])
         with self.assertRaisesRegex(RuntimeError, "速度发送失败"):
             bridge.serve_sdk(connection, session, lambda: 0)
         self.assertEqual([call[0] for call in fake.calls],
@@ -221,10 +267,10 @@ class BridgeTest(unittest.TestCase):
             return original_init(components)
 
         def clock():
-            """第二次读时钟建立就绪边界，第三次在积压批次已读取后。"""
+            """第一次读时钟建立就绪边界，第二次在积压批次已读取后。"""
             stamp = time.monotonic_ns()
             now_calls.append(stamp)
-            if len(now_calls) == 3:
+            if len(now_calls) == 2:
                 processed_backlog.set()
             return stamp
 
@@ -233,11 +279,15 @@ class BridgeTest(unittest.TestCase):
             sender.send(bridge.PACKET.pack(time.monotonic_ns(), 0.15, 0))
             future = executor.submit(bridge.serve_sdk, receiver, bridge.SdkSession(fake.sdk), clock)
             try:
-                self.assertTrue(processed_backlog.wait(1.0))
+                sender.settimeout(3.0)
+                self.assertEqual(sender.recv(len(bridge.SDK_READY)), bridge.SDK_READY)
+                self.assertTrue(processed_backlog.wait(3.0))
                 self.assertEqual([call[0] for call in fake.calls], ["instance", "init"])
             finally:
                 sender.close()
-                future.result(timeout=1.0)
+                future.result(timeout=3.0)
+            self.assertEqual([call[0] for call in fake.calls],
+                             ["instance", "init", "shutdown", "wait", "destroy"])
 
     @unittest.skipUnless(sys.platform == "linux", "需要 Linux SOCK_SEQPACKET")
     def test_real_socket_gives_queued_stop_priority(self):

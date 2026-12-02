@@ -20,16 +20,22 @@ find_package(rclcpp REQUIRED)
 find_package(rcl_interfaces REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 
 add_executable(wheeltec_joy src/wheeltec_joy_control.cpp)
 ament_target_dependencies(wheeltec_joy rclcpp geometry_msgs sensor_msgs)
 
 add_executable(galbot_joy_control src/galbot_joy_control.cpp)
 target_include_directories(galbot_joy_control PRIVATE include)
-ament_target_dependencies(galbot_joy_control rclcpp rcl_interfaces geometry_msgs sensor_msgs)
+ament_target_dependencies(
+  galbot_joy_control rclcpp rcl_interfaces geometry_msgs sensor_msgs std_msgs
+)
 
 install(TARGETS wheeltec_joy galbot_joy_control DESTINATION lib/${PROJECT_NAME})
-install(PROGRAMS src/galbot_base_bridge.py DESTINATION lib/${PROJECT_NAME})
+install(
+  PROGRAMS src/galbot_base_bridge.py src/galbot_joy_device_guard.py
+  DESTINATION lib/${PROJECT_NAME}
+)
 install(PROGRAMS scripts/run_galbot_joy.sh DESTINATION share/${PROJECT_NAME}/scripts)
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 

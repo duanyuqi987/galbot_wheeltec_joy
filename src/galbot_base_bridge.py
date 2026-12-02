@@ -19,6 +19,8 @@ WATCHDOG_PERIOD = 0.02
 SDK_DEFAULT_DIR = "/data/galbot/lib"
 STOP = (0.0, 0.0)
 PACKET = struct.Struct("!Qdd")
+SDK_READY = b"ready"
+SDK_STARTUP_TIMEOUT_NS = 30_000_000_000
 
 
 def checked_velocity(linear_x, angular_z):
@@ -72,7 +74,7 @@ class CommandWatchdog:
 
 
 class SdkSession:
-    """仅在首条有效运动指令到来时创建 G1 SDK 实例并初始化。"""
+    """在独立进程内创建 G1 SDK 实例，初始化期间只连接服务。"""
 
     def __init__(self, load_sdk, clock=time.monotonic_ns, connected=lambda: True, log=print):
         """保存延迟加载器和单调时钟，不调用 SDK。"""
@@ -83,11 +85,6 @@ class SdkSession:
         self._sdk = None
         self._robot = None
         self._stop_needed = False
-
-    @property
-    def connected(self):
-        """仅在 SDK 实例已成功建立后供转发循环进入正常处理。"""
-        return self._robot is not None
 
     def connect(self):
         """启动 SDK，初始化失败交给调用者统一清理并退出。"""
@@ -175,11 +172,14 @@ def newest_command(connection, first_packet, ready_ns):
 
 
 def serve_sdk(connection, session, clock=time.monotonic_ns):
-    """SDK 侧独立计时，首条运动只用于初始化，收到断开或异常后停车。"""
-    watchdog = CommandWatchdog(ready=True)
-    ready_ns = 0
+    """先预热 SDK，随后丢弃就绪之前的消息，异常或断开时停车。"""
+    watchdog = CommandWatchdog()
     connection.settimeout(WATCHDOG_PERIOD)
     try:
+        session.connect()
+        ready_ns = clock()
+        if connection.send(SDK_READY) != len(SDK_READY):
+            raise RuntimeError("银河 SDK 就绪通知未完整发送")
         while True:
             try:
                 packet = connection.recv(PACKET.size + 1)
@@ -199,10 +199,6 @@ def serve_sdk(connection, session, clock=time.monotonic_ns):
                 raise RuntimeError("银河 SDK 收到过期速度。请重启遥控入口。")
             if not watchdog.accept(command, sent_ns, now_ns) or command == STOP:
                 session.stop()
-            elif not session.connected:
-                session.connect()
-                ready_ns = clock()
-                watchdog.reject()
             elif not session.drive(command, sent_ns):
                 return
     finally:
@@ -226,11 +222,15 @@ def sdk_environment(sdk_dir):
 class SdkWorker:
     """在 ROS 外创建 SDK 进程。只有当前桥接器可以通过本地套接字发送速度。"""
 
-    def __init__(self):
-        """先校验 SDK 路径，直到有合法运动指令才启动子进程。"""
+    def __init__(self, clock=time.monotonic_ns):
+        """启动 SDK 子进程后立即返回，后续由 ROS 定时器检查握手。"""
         self._env = sdk_environment(os.environ.get("GALBOT_SDK_DIR", SDK_DEFAULT_DIR))
         self._process = None
         self._connection = None
+        self._clock = clock
+        self._startup_deadline_ns = clock() + SDK_STARTUP_TIMEOUT_NS
+        self._ready = False
+        self._start()
 
     def _start(self):
         """在隔离解释器中通行同一份源码的 SDK 模式，避免导入 rclpy。"""
@@ -249,17 +249,26 @@ class SdkWorker:
         self._connection = parent
 
     def check(self):
-        """SDK 子进程退出后令 ROS 桥退出，避免自动重连续发旧指令。"""
-        if self._process is not None and self._process.poll() is not None:
+        """非阻塞处理就绪通知，在 30 秒内等到握手，子进程失效则结束桥接。"""
+        if self._process.poll() is not None:
             raise RuntimeError(f"银河 SDK 进程已退出，状态码 {self._process.returncode}")
+        if self._ready:
+            return True
+        if self._clock() >= self._startup_deadline_ns:
+            raise RuntimeError("银河 SDK 预热超过 30 秒，请检查 SDK 与厂家服务")
+        try:
+            packet = self._connection.recv(len(SDK_READY) + 1)
+        except BlockingIOError:
+            return False
+        if packet != SDK_READY:
+            raise RuntimeError("银河 SDK 就绪通知无效或连接已断开")
+        self._ready = True
+        return True
 
     def send(self, command, sent_ns):
         """通过单个完整数据包传递已校验速度和接收时间，不阻塞 ROS。"""
-        self.check()
-        if self._process is None:
-            if command == STOP:
-                return
-            self._start()
+        if not self.check():
+            raise RuntimeError("银河 SDK 尚未就绪")
         packet = PACKET.pack(sent_ns, *command)
         if self._connection.send(packet) != len(packet):
             raise RuntimeError("银河 SDK 指令未完整发送")
@@ -283,16 +292,21 @@ class SdkWorker:
 class BaseBridge:
     """在 ROS 侧验证速度、管理超时，并允许完全无 SDK 的干运行。"""
 
-    def __init__(self, dry_run, worker_factory=SdkWorker, clock=time.monotonic_ns, log=print):
+    def __init__(self, dry_run, worker_factory=SdkWorker, clock=time.monotonic_ns,
+                 log=print, on_ready=lambda: None):
         """干运行时不创建 SDK 子进程，不加载 SDK 或检查 SDK 路径。"""
         self._worker = None if dry_run else worker_factory()
         self._watchdog = CommandWatchdog()
         self._clock = clock
         self._log = log
         self._last_command = STOP
+        self._ready = dry_run
+        self._on_ready = on_ready
 
     def receive(self, message):
         """只将收到的合法新指令传给 SDK，报告异常给 ROS 退出流程。"""
+        if not self._ready:
+            return
         command = checked_twist(message)
         now = self._clock()
         self._check_timeout(now)
@@ -301,8 +315,9 @@ class BaseBridge:
 
     def tick(self):
         """由 ROS wall timer 调用，即使没有 Twist 回调也检查超时及子进程。"""
-        if self._worker is not None:
-            self._worker.check()
+        if self._worker is not None and self._worker.check() and not self._ready:
+            self._ready = True
+            self._on_ready()
         self._check_timeout(self._clock())
 
     def close(self):
@@ -327,19 +342,26 @@ class BaseBridge:
         self._last_command = command
 
 
-def make_ros_node(Node, ParameterDescriptor, Twist, qos, Clock, ClockType):
+def make_ros_node(Node, ParameterDescriptor, Twist, Bool, qos, ready_qos, Clock, ClockType):
     """创建 Foxy 桥接节点，SDK 子进程不会进入此分支。"""
     node = Node("galbot_base_bridge")
+    bridge = None
     try:
         readonly = ParameterDescriptor(read_only=True)
         dry_run = node.declare_parameter("dry_run", True, readonly).value
         if type(dry_run) is not bool:
             raise ValueError("dry_run 必须为布尔值")
-        bridge = BaseBridge(dry_run, log=node.get_logger().info)
+        ready = node.create_publisher(Bool, "/galbot_joy/sdk_ready", ready_qos)
+        bridge = BaseBridge(dry_run, log=node.get_logger().info,
+                            on_ready=lambda: ready.publish(Bool(data=True)))
         node.create_subscription(Twist, "/galbot_joy/cmd_vel", bridge.receive, qos)
         node.create_timer(WATCHDOG_PERIOD, bridge.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
     except BaseException:
-        node.destroy_node()
+        try:
+            if bridge is not None:
+                bridge.close()
+        finally:
+            node.destroy_node()
         raise
     return node, bridge
 
@@ -352,16 +374,23 @@ def run_ros_bridge():
     from rclpy.clock import Clock, ClockType
     from rclpy.node import Node
     from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
+    from std_msgs.msg import Bool
 
     qos = QoSProfile(
         depth=1, reliability=QoSReliabilityPolicy.RELIABLE,
         durability=QoSDurabilityPolicy.VOLATILE,
     )
+    ready_qos = QoSProfile(
+        depth=1, reliability=QoSReliabilityPolicy.RELIABLE,
+        durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
+    )
     rclpy.init()
     signal.signal(signal.SIGTERM, stop_on_signal)
     node = None
     try:
-        node, bridge = make_ros_node(Node, ParameterDescriptor, Twist, qos, Clock, ClockType)
+        node, bridge = make_ros_node(
+            Node, ParameterDescriptor, Twist, Bool, qos, ready_qos, Clock, ClockType
+        )
         try:
             rclpy.spin(node)
         finally:
@@ -381,6 +410,8 @@ def main():
     """在 ROS 桥和独立 SDK 进程间分流，并返回失败状态供 launch 关闭整组节点。"""
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "--sdk-worker":
+            # systemd 给整组发 SIGINT，SDK 依赖父进程断开 IPC 后完成停车和清理。
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
             signal.signal(signal.SIGTERM, stop_on_signal)
             with socket.socket(fileno=int(sys.argv[2])) as connection:
                 monitor = select.poll()

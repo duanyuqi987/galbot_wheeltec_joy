@@ -1,0 +1,11 @@
+# ROS 2 Foxy 的 colcon 工作区和当前主机配套的银河 SDK 1.10.0
+GALBOT_JOY_WS=/home/galbot/galbot_joy_ws
+GALBOT_SDK_DIR=/data/galbot/lib
+
+# 插拔前后均按固定的接收器路径查找，不按枚举编号查找。
+GALBOT_JOY_DEVICE_PATH=/dev/input/by-id/usb-Flydigi_Flydigi_Direwolf_4_Flydigi_Direwolf_4-event-joystick
+GALBOT_JOY_DEVICE_NAME="Microsoft X-Box360 pad"
+
+# 实机服务的保守默认值，硬上限分别为 0.15 m/s、0.30 rad/s。
+GALBOT_JOY_V_LINEAR=0.10
+GALBOT_JOY_V_ANGULAR=0.20
