@@ -71,14 +71,14 @@ private:
     config.axis_linear = declare_parameter("axis_linear", config.axis_linear, readonly);
     config.axis_angular = declare_parameter("axis_angular", config.axis_angular, readonly);
     config.enable_button = declare_parameter("enable_button", config.enable_button, readonly);
-    config.axis_lateral = declare_parameter("axis_lateral", config.axis_lateral, readonly);
+    config.axis_waist = declare_parameter("axis_waist", config.axis_waist, readonly);
     config.axis_torso = declare_parameter("axis_torso", config.axis_torso, readonly);
     config.right_enable_button = declare_parameter(
       "right_enable_button", config.right_enable_button, readonly);
     config.deadzone = declare_parameter("deadzone", config.deadzone, readonly);
     config.v_linear = declare_parameter("v_linear", config.v_linear, readonly);
     config.v_angular = declare_parameter("v_angular", config.v_angular, readonly);
-    config.v_lateral = declare_parameter("v_lateral", config.v_lateral, readonly);
+    config.v_waist = declare_parameter("v_waist", config.v_waist, readonly);
     config.v_torso = declare_parameter("v_torso", config.v_torso, readonly);
     return config;
   }
@@ -137,7 +137,7 @@ private:
     }
   }
 
-  // 私有 Twist 的 linear.z 表示躯干请求，底盘 SDK 另行分流处理。
+  // 私有 Twist 容纳底盘、升降和腰部意图，angular.y 属于腰部而非俯仰。
   void publish(MotionCommand command)
   {
     if (stop_requested) {
@@ -145,7 +145,7 @@ private:
     }
     geometry_msgs::msg::Twist msg;
     msg.linear.x = command.linear_x;
-    msg.linear.y = command.linear_y;
+    msg.angular.y = command.waist_rate;
     msg.linear.z = command.torso_rate;
     msg.angular.z = command.angular_z;
     commands_->publish(msg);

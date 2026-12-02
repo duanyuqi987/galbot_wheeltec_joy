@@ -26,11 +26,11 @@ void check(bool passed, const char * scenario)
   }
 }
 
-// 校验四个运动分量，单位分别为 m/s、m/s、m/s、rad/s。
+// 校验四个运动分量，单位分别为 m/s、rad/s、m/s、rad/s。
 void expected(
   const MotionCommand & cmd, double x, double y, double torso, double yaw, const char * scenario)
 {
-  check(std::abs(cmd.linear_x - x) < 1e-9 && std::abs(cmd.linear_y - y) < 1e-9 &&
+  check(std::abs(cmd.linear_x - x) < 1e-9 && std::abs(cmd.waist_rate - y) < 1e-9 &&
     std::abs(cmd.torso_rate - torso) < 1e-9 && std::abs(cmd.angular_z - yaw) < 1e-9,
     scenario);
 }
@@ -52,11 +52,11 @@ void test_startup_and_left()
   expected(joy.current(kStart), 0, 0, 0, 0, "startup needs both shoulders released");
   sample(joy, 0, 0, 0.1f, 0.0f, 0.0f, 0.1f);
   sample(joy, 1, 0, 1.0f, 0.0f, 0.0f, 0.0f);
-  expected(joy.current(kStart), 0.15, 0, 0, 0, "forward");
+  expected(joy.current(kStart), 0.35, 0, 0, 0, "forward");
   sample(joy, 1, 0, 0.0f, 0.0f, 0.0f, -1.0f);
   expected(joy.current(kStart), 0, 0, 0, -0.30, "right turn");
   sample(joy, 1, 0, -1.0f, 0.0f, 0.0f, 1.0f);
-  expected(joy.current(kStart), -0.15, 0, 0, 0.30, "reverse preserves left yaw");
+  expected(joy.current(kStart), -0.35, 0, 0, 0.30, "reverse preserves left yaw");
 }
 
 // RB 的左右和上下进入不同字段，单独松键均保持另一侧动作。
@@ -67,14 +67,14 @@ void test_right_and_independent_release()
   GalbotJoySafety joy(config);
   sample(joy, 0, 0, 0, 0, 0, 0);
   sample(joy, 1, 1, 1, 1, 1, -1);
-  expected(joy.current(kStart), 0.1, 0.05, 0.01, -0.3, "both channels");
+  expected(joy.current(kStart), 0.1, 0.10, 0.01, -0.3, "both channels");
   sample(joy, 1, 0, 1, 1, 1, -1);
   expected(joy.current(kStart), 0.1, 0, 0, -0.3, "RB release only stops right");
   sample(joy, 1, 1, 1, -1, -1, -1);
   expected(joy.current(kStart), 0.1, 0, 0, -0.3, "right held before neutral stays locked");
   sample(joy, 1, 0, 1, 0, 0, -1);
   sample(joy, 0, 1, 1, -1, -1, -1);
-  expected(joy.current(kStart), 0, -0.05, -0.01, 0, "LB release only stops left");
+  expected(joy.current(kStart), 0, -0.10, -0.01, 0, "LB release only stops left");
 }
 
 // 同批松键又重新按住不会通过，旧的接收器代次也不会重新使能。
@@ -89,7 +89,7 @@ void test_release_generation_and_reconnect()
   expected(joy.current(kStart), 0.1, 0, 0, -0.3, "skipped RB release clears only RB");
   sample(joy, 1, 0, 1, 0, 0, -1, kStart, "galbot_joy/5/0/1");
   sample(joy, 1, 1, 1, 1, 1, -1, kStart, "galbot_joy/5/1/1");
-  expected(joy.current(kStart), 0, 0.05, 0.01, 0, "skipped LB release clears only LB");
+  expected(joy.current(kStart), 0, 0.10, 0.01, 0, "skipped LB release clears only LB");
   sample(joy, 1, 1, 1, 1, 1, -1, kStart, "galbot_joy/6/0/0");
   expected(joy.current(kStart), 0, 0, 0, 0, "new receiver starts locked");
   sample(joy, 0, 0, 0, 0, 0, 0, kStart, "galbot_joy/5/1/1");
@@ -97,18 +97,25 @@ void test_release_generation_and_reconnect()
   expected(joy.current(kStart), 0, 0, 0, 0, "old neutral cannot rearm");
 }
 
-// 合成前后和平移按一个比例限幅，保持 yaw 和躯干分量。
-void test_planar_limit()
+// 满推前后可达硬上限，其余轴独立；半程、静止和死区均按模拟量工作。
+void test_analog_limits()
 {
   JoyConfig config;
-  config.v_lateral = 0.1;
+  config.v_waist = 0.20;
   GalbotJoySafety joy(config);
   sample(joy, 0, 0, 0, 0, 0, 0);
+  sample(joy, 1, 1, 0.0f, 0, 0, 0);
+  expected(joy.current(kStart), 0, 0, 0, 0, "zero at rest with held shoulders");
+  sample(joy, 1, 1, 0.12f, 0, 0, 0);
+  expected(joy.current(kStart), 0, 0, 0, 0, "input at deadband");
+  sample(joy, 1, 1, 0.56f, 0, 0, 0);
+  check(std::abs(joy.current(kStart).linear_x - 0.175) < 1e-7, "forward halfway outside deadband");
+  sample(joy, 1, 1, -0.56f, 0, 0, 0);
+  check(std::abs(joy.current(kStart).linear_x + 0.175) < 1e-7, "reverse halfway outside deadband");
   sample(joy, 1, 1, 1, 1, 1, 1);
-  const auto cmd = joy.current(kStart);
-  check(std::hypot(cmd.linear_x, cmd.linear_y) <= 0.15, "planar speed cap");
-  check(std::abs(cmd.linear_x / cmd.linear_y - 1.5) < 1e-9, "keeps translation direction");
-  check(cmd.torso_rate == 0.01 && cmd.angular_z == 0.30, "independent torso and yaw");
+  expected(joy.current(kStart), 0.35, 0.20, 0.01, 0.30, "all axes retain independent caps");
+  sample(joy, 1, 1, -1, -1, -1, -1);
+  expected(joy.current(kStart), -0.35, -0.20, -0.01, -0.30, "symmetric full reverse");
 }
 
 // 300 ms 达到边界立即停车，重连须双肩松开和双杆归中。
@@ -117,14 +124,14 @@ void test_timeout()
   GalbotJoySafety joy(JoyConfig{});
   sample(joy, 0, 0, 0, 0, 0, 0);
   sample(joy, 1, 1, 1, 0, 1, 0, kStart + 10ms);
-  expected(joy.current(kStart + 309ms), 0.15, 0, 0.01, 0, "fresh before limit");
+  expected(joy.current(kStart + 309ms), 0.35, 0, 0.01, 0, "fresh before limit");
   expected(joy.current(kStart + 310ms), 0, 0, 0, 0, "timeout stops both");
   sample(joy, 0, 1, 0, 0, 1, 0, kStart + 311ms);
   sample(joy, 1, 1, 1, 0, 1, 0, kStart + 312ms);
   expected(joy.current(kStart + 312ms), 0, 0, 0, 0, "one released is insufficient");
   sample(joy, 0, 0, 0, 0, 0, 0, kStart + 313ms);
   sample(joy, 1, 1, 1, 0, 1, 0, kStart + 314ms);
-  expected(joy.current(kStart + 314ms), 0.15, 0, 0.01, 0, "fresh neutral re-arms");
+  expected(joy.current(kStart + 314ms), 0.35, 0, 0.01, 0, "fresh neutral re-arms");
   sample(joy, 1, 1, 1, 0, 1, 0, kStart + 614ms);
   expected(joy.current(kStart + 614ms), 0, 0, 0, 0, "receive also checks timeout");
 }
@@ -162,7 +169,7 @@ int main()
   test_startup_and_left();
   test_right_and_independent_release();
   test_release_generation_and_reconnect();
-  test_planar_limit();
+  test_analog_limits();
   test_timeout();
   reject_bad_sample({}, {0, 0, 0, 0, 1, 1});
   reject_bad_sample({0, 1, 1, 0, 1}, {0, 0, 0, 0, 1});
@@ -173,13 +180,16 @@ int main()
   config.axis_linear = -1;
   reject_bad_config(config);
   config = JoyConfig{};
-  config.axis_torso = config.axis_lateral;
+  config.axis_torso = config.axis_waist;
   reject_bad_config(config);
   config = JoyConfig{};
-  config.v_lateral = 0.11;
+  config.v_waist = 0.201;
   reject_bad_config(config);
   config = JoyConfig{};
   config.v_torso = 0.021;
+  reject_bad_config(config);
+  config = JoyConfig{};
+  config.v_linear = 0.351;
   reject_bad_config(config);
   config = JoyConfig{};
   config.deadzone = std::numeric_limits<double>::infinity();

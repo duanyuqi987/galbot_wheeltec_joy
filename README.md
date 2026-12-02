@@ -8,15 +8,15 @@
 
 | 操作 | 手柄输入 | 开机服务默认限速 |
 | --- | --- | --- |
-| 前进、后退 | 按住 LB，左摇杆向前、向后 | 0.10 m/s |
+| 前进、后退 | 按住 LB，左摇杆向前、向后 | 0–0.35 m/s，随推杆幅度变化 |
 | 左转、右转 | 按住 LB，左摇杆向左、向右 | 0.20 rad/s |
-| 左右平移 | 按住 RB，右摇杆向左、向右 | 0.05 m/s |
+| 腰部左转、右转 | 按住 RB，右摇杆向左、向右 | 默认请求 0.10 rad/s |
 | 躯干升降 | 按住 RB，右摇杆向上、向下 | 默认请求 0.01 m/s |
 | 停止一组动作 | 松开该组肩键，或让对应摇杆回到死区 | 0 |
 
-两组可以同时操作。独立松开 LB 会停止前后和转向，独立松开 RB 会停止横移并清除升降目标。双摇杆死区均为 0.12。倒车时仍按左摇杆的左右方向转向。指令按 20 Hz 发布，底盘平面合速度最高 0.15 m/s，横移最高 0.10 m/s，偏航最高 0.30 rad/s。若遥控失败，先松开两个肩键。若底盘未停，立即使用机器人急停。
+两组可以同时操作。松开 LB 停止底盘前后和转向。松开 RB 清除腰部和升降目标，右摇杆单个方向回中只停止该方向。双摇杆死区均为 0.12。前后在死区外按幅度连续调速，满推或满拉均达到对应方向的 0.35 m/s。底盘只走前后和绕自身转向，偏航硬上限为 0.30 rad/s。倒车时仍按左摇杆的左右方向转向。若遥控失败，先松开两个肩键。若底盘未停，立即使用机器人急停。
 
-升降沿用厂家的三关节联动控制，操作时保持上身直立。连杆运动可带来少量前后位移。单次高度目标最多前瞻 5 mm，软限位为 0.98–1.52 m。若实测高度已在软限位之外，只允许朝有效范围回退。程序发现位姿过时或明显倾斜时会停止遥控并重启服务。实物升降和停车仍需现场验证。
+升降沿用厂家的三关节联动控制，操作时保持上身直立。连杆运动可带来少量前后位移。单次高度目标最多前瞻 5 mm，软限位为 0.98–1.52 m。若实测高度已在软限位之外，只允许朝有效范围回退。程序发现位姿过时或明显倾斜时会停止遥控并重启服务。腰部使用同一厂家控制器的独立旋转目标，请求硬上限为 0.20 rad/s，软限位为 ±1.55 rad。每次最多前瞻 0.05 rad，并保持本次旋转开始时的另一关节角度。首次腰部操作会先暂停底盘，切换完成且输入仍有效时才继续。实际腰部旋向、升降与松键停车仍需现场验证。
 
 这只飞智接收器在一次实际关机和开机测试中从 USB 消失后重新枚举。服务会检测到设备消失并重建连接。若接收器在某种无线故障下仍在线且保持旧值，系统无法仅凭设备在线或持续收到 Joy 判断无线链路健康。
 
@@ -44,7 +44,7 @@ journalctl -u galbot-joy.service -f
 
 看到日志中的“银河 G1 SDK 已就绪”和“已绑定飞智接收器”后，可按日常步骤使能。SDK 在握手阶段不发送速度或停车指令。服务使用 `galbot` 用户和 `input` 附加组，无需图形登录。SDK 目录默认为 `/data/galbot/lib`，使用主机配套的 SDK 1.10.0；服务等待 SDK 最多 30 秒，设备等待独立继续。实机入口统一走 systemd 锁，手动 launch 保留干运行。
 
-需要调节服务限速、工作区或 SDK 目录时，使用 `sudoedit /etc/default/galbot-joy`，再执行 `sudo systemctl restart galbot-joy.service`。期望的接收器路径是 `/dev/input/by-id/usb-Flydigi_Flydigi_Direwolf_4_Flydigi_Direwolf_4-event-joystick`。启动时会核对同一设备的 joydev 接口和 `Microsoft X-Box 360 pad` 名称。
+需要调节服务限速、工作区或 SDK 目录时，使用 `sudoedit /etc/default/galbot-joy`，再执行 `sudo systemctl restart galbot-joy.service`。升级旧服务时，将 `GALBOT_JOY_V_LINEAR` 设为 `0.35`、`GALBOT_JOY_V_WAIST` 设为 `0.10`，并移除旧的 `GALBOT_JOY_V_LATERAL`。期望的接收器路径是 `/dev/input/by-id/usb-Flydigi_Flydigi_Direwolf_4_Flydigi_Direwolf_4-event-joystick`。启动时会核对同一设备的 joydev 接口和 `Microsoft X-Box 360 pad` 名称。
 
 ### 停止和回退
 
@@ -68,7 +68,7 @@ sudo cp -p /usr/local/libexec/galbot-joy/run-service.previous /usr/local/libexec
 sudo systemctl daemon-reload
 ```
 
-服务退出后 systemd 会尝试重新启动，手动执行 `stop` 或 `disable --now` 时保持停止。SDK 1.10.0 的底盘 `duration_s=0.0` 是单次发令。输入超时、进程断开或关闭时，程序会尝试发出 `stop_base()` 并清除本模块发出的升降目标。SDK 卡死、被强制结束或主机掉电时，程序无法保证实物停车。
+服务退出后 systemd 会尝试重新启动，手动执行 `stop` 或 `disable --now` 时保持停止。SDK 1.10.0 的底盘 `duration_s=0.0` 是单次发令。输入超时、进程断开或关闭时，程序会尝试发出 `stop_base()` 并清除本模块发出的腰部和升降目标。SDK 卡死、被强制结束或主机掉电时，程序无法保证实物停车。
 
 ## 干运行与排查
 
@@ -98,6 +98,6 @@ ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79 ros2 topic echo /galbot_joy/joy
 ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79 ros2 topic echo /galbot_joy/cmd_vel
 ```
 
-工程调试时，私有速度话题的 `linear.x`、`linear.y` 分别为底盘前后、左右，`angular.z` 为偏航。`linear.z` 只表示躯干垂直速度请求，底盘 SDK 的 Z 分量始终为零。
+工程调试时，私有速度话题只用 `linear.x` 表示底盘前后、`angular.z` 表示底盘偏航、`angular.y` 表示腰部旋转请求、`linear.z` 表示躯干升降请求。底盘 SDK 线速度的 Y/Z 始终为零。收到含非零 `linear.y` 的旧消息会停止遥控。
 
 旧 `wheeltec_joy` 和轮趣入口沿用原行为。旧夹爪和语音节点 `joy_remote` 默认关闭。需要构建时先安装并加载 `rclcpp_action`、`control_msgs` 和 `preset_voice`，再指定 `-DBUILD_LEGACY_REMOTE=ON`。

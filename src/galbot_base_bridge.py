@@ -2,7 +2,6 @@
 """将银河专用的速度话题转换为独立进程中的 G1 底盘 SDK 调用。"""
 
 from importlib import import_module
-import math
 import os
 from pathlib import Path
 import select
@@ -15,34 +14,35 @@ import time
 
 from galbot_torso_control import TorsoController
 
-MAX_LINEAR = 0.15
-MAX_LATERAL = 0.10
+MAX_LINEAR = 0.35
+MAX_WAIST = 0.20
 MAX_TORSO = 0.02
 MAX_ANGULAR = 0.30
 COMMAND_TIMEOUT_NS = 300_000_000
 WATCHDOG_PERIOD = 0.02
 SDK_DEFAULT_DIR = "/data/galbot/lib"
 STOP = (0.0, 0.0, 0.0, 0.0)
+# 单调时戳，底盘前后，腰部旋转，躯干升降，底盘偏航。
 PACKET = struct.Struct("!Qdddd")
-SDK_READY = b"ready"
+# 旧版第二分量是底盘横移，拒绝与旧 SDK 子进程或 ROS 桥混用。
+SDK_READY = b"galbot-joy-ready/waist-1"
 SDK_STARTUP_TIMEOUT_NS = 30_000_000_000
 
 
-def checked_velocity(linear_x, linear_y, torso_rate, angular_z):
-    """检查四个分量及底盘平面速度，拒绝非有限值和超限请求。"""
-    if not (math.hypot(linear_x, linear_y) <= MAX_LINEAR and
-            abs(linear_y) <= MAX_LATERAL and abs(torso_rate) <= MAX_TORSO and
-            abs(angular_z) <= MAX_ANGULAR):
-        raise ValueError("底盘或躯干速度超限，或包含非有限数值")
-    return (linear_x, linear_y, torso_rate, angular_z)
+def checked_velocity(linear_x, waist_rate, torso_rate, angular_z):
+    """限制四个遥控分量，拒绝非有限值和超限请求。"""
+    if not (abs(linear_x) <= MAX_LINEAR and abs(waist_rate) <= MAX_WAIST and
+            abs(torso_rate) <= MAX_TORSO and abs(angular_z) <= MAX_ANGULAR):
+        raise ValueError("底盘、腰部或升降速度超限，或包含非有限数值")
+    return (linear_x, waist_rate, torso_rate, angular_z)
 
 
 def checked_twist(message):
-    """私有 Twist 只允许底盘 X/Y、偏航和单独的躯干高度变化请求。"""
-    if message.angular.x != 0.0 or message.angular.y != 0.0:
-        raise ValueError("遥控指令不支持滚转或俯仰")
+    """从私有 Twist 解出腰部和升降意图，拒绝任何底盘横移分量。"""
+    if message.linear.y != 0.0 or message.angular.x != 0.0:
+        raise ValueError("遥控指令禁止底盘横移和滚转")
     return checked_velocity(
-        message.linear.x, message.linear.y, message.linear.z, message.angular.z
+        message.linear.x, message.angular.y, message.linear.z, message.angular.z
     )
 
 
@@ -112,25 +112,27 @@ class SdkSession:
             raise RuntimeError("银河 SDK 发送前指令已超时或连接断开。请重启遥控入口。")
 
     def drive(self, command, sent_ns):
-        """清除归零的躯干目标后独立控制底盘；故障由外层统一停止。"""
+        """分别清除已归零的躯干目标，然后独立控制底盘和躯干。"""
         if not self._connected():
             return False
-        linear_x, linear_y, torso_rate, angular_z = command
-        if not torso_rate:
-            self._torso.stop()
-        if linear_x or linear_y or angular_z:
-            self._drive_base(linear_x, linear_y, angular_z, sent_ns)
+        linear_x, waist_rate, torso_rate, angular_z = command
+        self._torso.stop(height=not torso_rate, waist=not waist_rate)
+        verify_current = lambda: self._require_current(sent_ns)
+        # 首次切换可能阻塞。此时底盘须已停，原命令过期时不会发出新的底盘运动。
+        self._torso.prepare_waist(waist_rate, verify_current, self._stop_base)
+        if linear_x or angular_z:
+            self._drive_base(linear_x, angular_z, sent_ns)
         else:
             self._stop_base()
-        if torso_rate:
-            self._torso.move(torso_rate, lambda: self._require_current(sent_ns))
+        if torso_rate or waist_rate:
+            self._torso.move(torso_rate, waist_rate, verify_current)
         return True
 
-    def _drive_base(self, linear_x, linear_y, angular_z, sent_ns):
-        """底盘只能平移和转向，SDK 的线速度 z 永远为零。"""
+    def _drive_base(self, linear_x, angular_z, sent_ns):
+        """底盘仅前后和偏航，SDK 线速度的 y/z 恒为零。"""
         self._require_current(sent_ns)
         self._stop_needed = True
-        status = self._robot.set_base_velocity([linear_x, linear_y, 0], [0, 0, angular_z], 0.0)
+        status = self._robot.set_base_velocity([linear_x, 0, 0], [0, 0, angular_z], 0.0)
         if status != self._sdk.ControlStatus.SUCCESS:
             raise RuntimeError(f"银河 SDK 速度发送失败 {status!r}")
 
@@ -394,8 +396,8 @@ class BaseBridge:
         if self._worker is not None:
             self._worker.send(command, now)
         elif command != self._last_command:
-            x, y, torso, yaw = command
-            self._log(f"干运行 linear.x={x:.3f} linear.y={y:.3f} torso={torso:.3f} angular.z={yaw:.3f}")
+            x, waist, torso, yaw = command
+            self._log(f"干运行 linear.x={x:.3f} waist={waist:.3f} torso={torso:.3f} angular.z={yaw:.3f}")
         self._last_command = command
 
 

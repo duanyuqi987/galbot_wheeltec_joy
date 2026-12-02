@@ -18,11 +18,11 @@ import galbot_base_bridge as bridge  # noqa: E402
 import galbot_torso_control as torso  # noqa: E402
 
 
-def twist(x=0.0, z=0.0, y=0.0, torso=0.0, roll=0.0):
+def twist(x=0.0, z=0.0, y=0.0, torso=0.0, roll=0.0, waist=0.0):
     """构造含全部六轴分量的轻量 Twist。"""
     return SimpleNamespace(
         linear=SimpleNamespace(x=x, y=y, z=torso),
-        angular=SimpleNamespace(x=roll, y=0.0, z=z),
+        angular=SimpleNamespace(x=roll, y=waist, z=z),
     )
 
 
@@ -43,6 +43,9 @@ class FakeRobot:
         self.clear_status = 0
         self.leg_stop_status = 0
         self.leg_height_status = 0
+        self.waist_status = 0
+        self.switch_status = 0
+        self.joints = dict(zip(torso.WAIST_JOINTS, (-0.20, 0.01)))
         self.pose = [0.1, 0.0, 1.41, 0.0, 0.0, 0.0, 1.0]
         self.now = time.time_ns
 
@@ -55,7 +58,13 @@ class FakeRobot:
             TargetConfig=SimpleNamespace,
             TargetTaskTrajectory=SimpleNamespace,
             TargetGroupTrajectory=SimpleNamespace,
-            SingoriXTarget=SimpleNamespace,
+            SingoriXTarget=lambda: SimpleNamespace(target_task_trajectory_map={},
+                                                 target_group_trajectory_map={}),
+            GroupCommand=SimpleNamespace,
+            JointCommand=SimpleNamespace,
+            TARGET_DATA_JOINT_POSITION="position",
+            TARGET_TYPE_PROVERRIDE="priority",
+            TargetSampling=SimpleNamespace(TARGET_SAMPLING_S_CURVE_PROFILE="scurve"),
             TARGET_TYPE_CLEAR=2,
         )
 
@@ -93,10 +102,25 @@ class FakeRobot:
         self.calls.append(("height", height, duration, is_blocking))
         return self.leg_height_status
 
+    def switch_controller(self, name):
+        """记录厂家腰部控制器切换。"""
+        self.calls.append(("switch", name))
+        return self.switch_status
+
+    def get_joint_states(self, joint_names):
+        """按查询名称返回带新鲜时间戳的有效关节反馈。"""
+        self.calls.append(("joints", tuple(joint_names)))
+        return [SimpleNamespace(joint_name=name, position=self.joints[name],
+                                timestamp_ns=self.now()) for name in joint_names]
+
     def publish_target(self, target):
-        """记录两个指定名称与清除标志，模拟厂家发布结果。"""
+        """记录原生轨迹结构的字段和CLEAR范围。"""
         tasks = target.target_task_trajectory_map
         groups = target.target_group_trajectory_map
+        group = groups.get("leg")
+        if group is not None and group.target_config.target_type != 2:
+            self.calls.append(("waist", target))
+            return self.waist_status
         self.calls.append(("clear", {key: val.target_config.target_type for key, val in tasks.items()},
                            {key: val.target_config.target_type for key, val in groups.items()}))
         return self.clear_status
@@ -156,8 +180,9 @@ class BridgeTest(unittest.TestCase):
     def test_twist_rejects_invalid_values(self):
         """拒绝意外轴、超限数值、无穷大和 NaN。"""
         for message in (twist(y=0.101), twist(y=float("nan")), twist(x=float("inf")),
-                        twist(z=float("nan")), twist(x=0.151), twist(z=-0.31),
-                        twist(x=0.15, y=0.05), twist(torso=0.021), twist(roll=0.01)):
+                        twist(z=float("nan")), twist(x=0.351), twist(z=-0.31),
+                        twist(x=0.35, y=0.00001), twist(torso=0.021), twist(roll=0.01),
+                        twist(waist=0.201), twist(waist=float("nan"))):
             with self.subTest(message=message), self.assertRaises(ValueError):
                 bridge.checked_twist(message)
 
@@ -172,11 +197,11 @@ class BridgeTest(unittest.TestCase):
         node = bridge.BaseBridge(True, fail, lambda: 100, messages.append)
         node.receive(twist(0.15))
         node.receive(twist())
-        node.receive(twist(0.10, -0.30, y=-0.05, torso=0.01))
+        node.receive(twist(0.35, -0.30, waist=-0.05, torso=0.01))
         node.close()
         self.assertEqual(len(messages), 2)
         self.assertIn("angular.z=-0.300", messages[0])
-        self.assertIn("linear.y=-0.050 torso=0.010", messages[0])
+        self.assertIn("waist=-0.050 torso=0.010", messages[0])
         self.assertIn("linear.x=0.000", messages[1])
 
     def test_ros_timeout_sends_stop_and_aborts(self):
@@ -235,6 +260,17 @@ class BridgeTest(unittest.TestCase):
             self.assertNotIn("ROS_DOMAIN_ID", env)
             self.assertEqual(env["LD_LIBRARY_PATH"], str(library.parent.resolve()))
             self.assertEqual(env["PYTHONPATH"], str(library.parent.resolve()))
+
+    def test_rejects_old_sdk_handshake(self):
+        """旧IPC第二分量是横移，旧就绪标记必须拒绝。"""
+        worker = bridge.SdkWorker.__new__(bridge.SdkWorker)
+        worker._ready = False
+        worker._clock = lambda: 0
+        worker._startup_deadline_ns = bridge.SDK_STARTUP_TIMEOUT_NS
+        worker._process = SimpleNamespace(poll=lambda: None)
+        worker._connection = SimpleNamespace(recv=lambda maximum: b"ready")
+        with self.assertRaisesRegex(RuntimeError, "就绪通知无效"):
+            worker.check()
 
     def test_worker_handshake_deadline(self):
         """无就绪通知时不阻塞 ROS，达到 30 秒即退出。"""
@@ -303,22 +339,47 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([call[0] for call in fake.calls],
                          ["instance", "init", "velocity", "stop", "shutdown", "wait", "destroy"])
 
-    def test_sdk_maps_only_planar_velocity_and_yaw(self):
-        """躯干意图不得进入 SDK 底盘 z，横移可与前后、转向并行。"""
+    def test_sdk_maps_base_x_and_yaw_with_waist_and_height(self):
+        """同时操作也只向底盘发送 X 和偏航，四个分量分别处理。"""
         fake = FakeRobot()
         wire = [
             planar_packet(0),
-            bridge.PACKET.pack(0, 0.10, -0.05, 0.01, 0.20),
+            bridge.PACKET.pack(0, 0.35, -0.05, 0.01, 0.20),
             bridge.PACKET.pack(0, 0.0, 0.0, 0.01, 0.0),
             b"",
         ]
         session = bridge.SdkSession(fake.sdk, lambda: 0)
         bridge.serve_sdk(FakeConnection(wire), session, lambda: 0)
-        self.assertEqual(fake.calls[2], ("velocity", [0.10, -0.05, 0], [0, 0, 0.20], 0.0))
+        self.assertEqual(fake.calls[3], ("velocity", [0.35, 0, 0], [0, 0, 0.20], 0.0))
         self.assertEqual([call[0] for call in fake.calls], [
-            "instance", "init", "velocity", "tf", "height", "stop", "clear",
-            "shutdown", "wait", "destroy",
+            "instance", "init", "switch", "velocity", "tf", "height", "joints", "waist",
+            "clear", "stop", "clear", "shutdown", "wait", "destroy",
         ])
+        self.assertEqual(fake.calls[8], ("clear", {}, {"leg": 2}))
+        self.assertEqual(fake.calls[10], ("clear", {"leg_height": 2}, {}))
+
+    def test_first_waist_switch_stops_old_base_before_blocking(self):
+        """首次切控制器之前停车；旧消息到期时禁止发送新底盘或躯干运动。"""
+        fake = FakeRobot()
+        now = [0]
+        switch = fake.switch_controller
+
+        def delayed_switch(name):
+            """模拟切换阻塞超过速度看门狗的期限。"""
+            status = switch(name)
+            now[0] += bridge.COMMAND_TIMEOUT_NS
+            return status
+
+        fake.switch_controller = delayed_switch
+        session = bridge.SdkSession(fake.sdk, clock=lambda: now[0])
+        session.connect()
+        session.drive((0.35, 0.0, 0.0, 0.0), 0)
+        with self.assertRaisesRegex(RuntimeError, "指令已超时"):
+            session.drive((0.20, 0.10, 0.01, 0.10), 0)
+        session.close()
+        self.assertEqual([call[0] for call in fake.calls],
+                         ["instance", "init", "velocity", "stop", "switch",
+                          "shutdown", "wait", "destroy"])
 
     def test_release_rb_clears_height_before_continuing_lb(self):
         """RB 归零先清任务，再发合法的 LB 速度，无底盘停车间隙。"""
@@ -327,7 +388,7 @@ class BridgeTest(unittest.TestCase):
                 planar_packet(0, 0.10, 0.20), b""]
         bridge.serve_sdk(FakeConnection(wire), bridge.SdkSession(fake.sdk, lambda: 0), lambda: 0)
         self.assertEqual(fake.calls[5:8], [
-            ("clear", {"leg_height": 2}, {"leg": 2}),
+            ("clear", {"leg_height": 2}, {}),
             ("velocity", [0.10, 0.0, 0], [0, 0, 0.20], 0.0),
             ("stop",),
         ])
@@ -340,7 +401,7 @@ class BridgeTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "高度发送失败"):
             bridge.serve_sdk(FakeConnection(wire), bridge.SdkSession(fake.sdk, lambda: 0), lambda: 0)
         self.assertEqual(fake.calls[4:],
-                         [("clear", {"leg_height": 2}, {"leg": 2}),
+                         [("clear", {"leg_height": 2}, {}),
                           ("shutdown",), ("wait",), ("destroy",)])
 
     def test_stop_attempts_base_and_torso_independently(self):
@@ -352,9 +413,10 @@ class BridgeTest(unittest.TestCase):
         session.drive((0.10, 0.05, 0.01, 0.20), 0)
         with self.assertRaisesRegex(RuntimeError, "底盘停车|银河 SDK 停车发送失败"):
             session.close()
-        self.assertEqual(fake.calls[5:],
+        self.assertEqual(fake.calls[-7:],
                          [("stop",), ("clear", {"leg_height": 2}, {"leg": 2}),
-                          ("fallback", "leg"), ("shutdown",), ("wait",), ("destroy",)])
+                          ("fallback", "leg"), ("clear", {"leg_height": 2}, {"leg": 2}),
+                          ("shutdown",), ("wait",), ("destroy",)])
 
     def test_partial_release_has_priority_without_stopping_other_channels(self):
         """队列中的两组松键分别掩掉分量，不借用旧非零分量。"""
@@ -443,15 +505,15 @@ class TorsoTest(unittest.TestCase):
         steady, wall = [0], 1_000_000_000_000
         fake.now = lambda: wall
         driver = torso.TorsoController(fake, fake.sdk(), lambda: steady[0], lambda: wall)
-        driver.move(0.02, lambda: None)
+        driver.move(0.02, 0.0, lambda: None)
         self.assertEqual(fake.calls[0], ("tf", "base_link", "head_base_link", 0, 50))
         self.assertEqual(fake.calls[1], ("height", 1.41 + 0.005, 0.5, False))
         steady[0] = torso.UPDATE_NS - 1
-        driver.move(0.02, lambda: None)
+        driver.move(0.02, 0.0, lambda: None)
         self.assertEqual(len(fake.calls), 2)
         steady[0] = torso.UPDATE_NS
         fake.pose[2] = 1.40
-        driver.move(-0.01, lambda: None)
+        driver.move(-0.01, 0.0, lambda: None)
         self.assertEqual(fake.calls[3], ("height", 1.40 - 0.005, 0.5, False))
 
     def test_soft_limit_allows_retreat_not_outward_motion(self):
@@ -471,8 +533,8 @@ class TorsoTest(unittest.TestCase):
         both = math.sin(math.radians(2.5) / 2.0)
         mixed_tilt = level[:3] + [both, both, 0.0, math.sqrt(1.0 - 2.0 * both * both)]
         invalid = [
-            (level, wall - torso.TF_MAX_AGE_NS),
-            (level, wall + torso.TF_FUTURE_TOLERANCE_NS + 1),
+            (level, wall - torso.FEEDBACK_MAX_AGE_NS),
+            (level, wall + torso.FEEDBACK_FUTURE_TOLERANCE_NS + 1),
             (level[:-1], wall),
             (level[:2] + [float("nan")] + level[3:], wall),
             (level[:-1] + [1.2], wall),
@@ -486,7 +548,7 @@ class TorsoTest(unittest.TestCase):
                 fake.now = lambda: stamp
                 driver = torso.TorsoController(fake, fake.sdk(), wall_clock=lambda: wall)
                 with self.assertRaises(RuntimeError):
-                    driver.move(0.01, lambda: None)
+                    driver.move(0.01, 0.0, lambda: None)
                 driver.stop()
                 self.assertEqual([call[0] for call in fake.calls], ["tf"])
 
@@ -495,6 +557,121 @@ class TorsoTest(unittest.TestCase):
         wall = 1_000_000_000_000
         pose = [0.0, 0.0, 1.41, 0.0, 0.0, math.sqrt(0.5), math.sqrt(0.5)]
         self.assertEqual(torso.measured_height((pose, wall), wall), 1.41)
+
+    def test_waist_commands_have_native_shape_and_hold_q5_until_release(self):
+        """转腰只构造两个原生关节位置，换向继续保持 q5，松键后重新锁存。"""
+        fake = FakeRobot()
+        steady, wall = [0], 1_000_000_000_000
+        fake.now = lambda: wall
+        driver = torso.TorsoController(fake, fake.sdk(), lambda: steady[0], lambda: wall)
+        driver.move(0.0, 0.20, lambda: None)
+        self.assertEqual([call[0] for call in fake.calls], ["switch", "tf", "joints", "waist"])
+        target = fake.calls[3][1]
+        self.assertEqual(target.target_task_trajectory_map, {})
+        self.assertEqual(list(target.target_group_trajectory_map), ["leg"])
+        group = target.target_group_trajectory_map["leg"]
+        self.assertEqual(group.joint_names, ["leg_joint4", "leg_joint5"])
+        self.assertEqual(vars(group.target_config), dict(target_data="position",
+                                                         target_type="priority",
+                                                         target_sampling="scurve"))
+        command, = group.group_commands
+        self.assertEqual(command.time_from_start_s, 0.50)
+        self.assertAlmostEqual(command.joint_commands[0].position, -0.15)
+        self.assertEqual(command.joint_commands[1].position, 0.01)
+
+        steady[0] = torso.UPDATE_NS - 1
+        driver.move(0.0, -0.10, lambda: None)
+        self.assertEqual(len(fake.calls), 4)
+        steady[0] += 1
+        fake.joints.update(leg_joint4=0.20, leg_joint5=0.08)
+        driver.move(0.0, -0.10, lambda: None)
+        reverse = fake.calls[-1][1].target_group_trajectory_map["leg"].group_commands[0]
+        self.assertAlmostEqual(reverse.joint_commands[0].position, 0.15)
+        self.assertEqual(reverse.joint_commands[1].position, 0.01)
+        driver.stop(height=False)
+        self.assertEqual(fake.calls[-1], ("clear", {}, {"leg": 2}))
+        steady[0] += torso.UPDATE_NS
+        driver.move(0.0, 0.10, lambda: None)
+        resumed = fake.calls[-1][1].target_group_trajectory_map["leg"].group_commands[0]
+        self.assertEqual(resumed.joint_commands[1].position, 0.08)
+        self.assertEqual([call[0] for call in fake.calls].count("switch"), 1)
+
+    def test_waist_limits_block_outward_and_allow_inward(self):
+        """两端软限禁止继续外转，向内仍按最多 0.05 rad 的局部目标恢复。"""
+        for sign in (1.0, -1.0):
+            with self.subTest(sign=sign):
+                fake = FakeRobot()
+                fake.joints["leg_joint4"] = 1.57 * sign
+                now = [0]
+                driver = torso.TorsoController(fake, fake.sdk(), clock=lambda: now[0])
+                driver.move(0.0, 0.10 * sign, lambda: None)
+                self.assertNotIn("waist", [call[0] for call in fake.calls])
+                now[0] = torso.UPDATE_NS
+                driver.move(0.0, -0.10 * sign, lambda: None)
+                command = fake.calls[-1][1].target_group_trajectory_map["leg"].group_commands[0]
+                self.assertAlmostEqual(command.joint_commands[0].position, 1.52 * sign)
+
+    def test_waist_feedback_checks_each_joint_and_timestamp(self):
+        """乱序的正确反馈按名处理，异常反馈不能用于发腰部目标。"""
+        wall = 1_000_000_000_000
+        q4 = SimpleNamespace(joint_name="leg_joint4", position=-0.20, timestamp_ns=wall)
+        q5 = SimpleNamespace(joint_name="leg_joint5", position=0.01, timestamp_ns=wall)
+        self.assertEqual(torso.measured_waist([q5, q4], wall), (-0.20, 0.01))
+        bad = (
+            [q4, q4], [q4], [q5],
+            [q4, SimpleNamespace(joint_name="arm_joint5", position=0.0, timestamp_ns=wall)],
+            [q4, SimpleNamespace(joint_name="leg_joint5", position=0.17, timestamp_ns=wall)],
+            [q4, SimpleNamespace(joint_name="leg_joint5", position=float("nan"), timestamp_ns=wall)],
+            [q4, SimpleNamespace(joint_name="leg_joint5", position=0.01,
+                                 timestamp_ns=wall - torso.FEEDBACK_MAX_AGE_NS)],
+        )
+        for states in bad:
+            with self.subTest(states=states):
+                with self.assertRaises(RuntimeError):
+                    torso.measured_waist(states, wall)
+        fake = FakeRobot()
+        fake.joints["leg_joint4"] = float("nan")
+        driver = torso.TorsoController(fake, fake.sdk())
+        with self.assertRaisesRegex(RuntimeError, "角度超出范围"):
+            driver.move(0.0, 0.10, lambda: None)
+        self.assertEqual([call[0] for call in fake.calls], ["switch", "tf", "joints"])
+
+    def test_switch_controller_then_checks_freshness_before_any_target(self):
+        """控制模式切换期间失效的命令不能读反馈或发送目标。"""
+        fake = FakeRobot()
+        driver = torso.TorsoController(fake, fake.sdk())
+
+        def current():
+            """切换调用后模拟原始消息到期。"""
+            if fake.calls:
+                raise RuntimeError("命令超时")
+
+        with self.assertRaisesRegex(RuntimeError, "超时"):
+            driver.move(0.01, 0.10, current)
+        self.assertEqual(fake.calls, [("switch", "leg_height_ctrl")])
+
+    def test_releasing_height_does_not_clear_waist_and_exit_clears_active_group(self):
+        """右杆纵轴回中只清升降，同一会话结束再清仍在用的腰部组。"""
+        fake = FakeRobot()
+        session = bridge.SdkSession(fake.sdk, clock=lambda: 0)
+        session.connect()
+        session.drive((0.0, 0.1, 0.01, 0.0), 0)
+        session.drive((0.0, 0.1, 0.0, 0.0), 0)
+        self.assertEqual(fake.calls[-1], ("clear", {"leg_height": 2}, {}))
+        session.close()
+        self.assertEqual(fake.calls[-4:],
+                         [("clear", {}, {"leg": 2}), ("shutdown",), ("wait",), ("destroy",)])
+
+    def test_failed_waist_write_still_clears_its_group(self):
+        """腰部发布失败后只清尝试过的组目标并清理 SDK。"""
+        fake = FakeRobot()
+        fake.waist_status = 7
+        packets = [planar_packet(0), bridge.PACKET.pack(0, 0.0, 0.1, 0.0, 0.0)]
+        session = bridge.SdkSession(fake.sdk, clock=lambda: 0)
+        with self.assertRaisesRegex(RuntimeError, "腰部目标发送失败"):
+            bridge.serve_sdk(FakeConnection(packets), session, lambda: 0)
+        self.assertEqual(fake.calls[-4:],
+                         [("clear", {}, {"leg": 2}), ("shutdown",), ("wait",), ("destroy",)])
 
     def test_checks_command_expiration_after_reading_tf(self):
         """TF 等待后指令失效时不调用 set_leg_height。"""
@@ -506,7 +683,7 @@ class TorsoTest(unittest.TestCase):
             raise RuntimeError("超时")
 
         with self.assertRaisesRegex(RuntimeError, "超时"):
-            driver.move(0.01, expired)
+            driver.move(0.01, 0.0, expired)
         self.assertEqual([call[0] for call in fake.calls], ["tf"])
 
 

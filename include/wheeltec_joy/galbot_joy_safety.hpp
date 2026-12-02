@@ -17,8 +17,8 @@ namespace wheeltec_joy
 
 using SteadyClock = std::chrono::steady_clock;
 constexpr auto kJoyTimeout = std::chrono::milliseconds(300);
-constexpr double kMaxLinear = 0.15;
-constexpr double kMaxLateral = 0.10;
+constexpr double kMaxLinear = 0.35;
+constexpr double kMaxWaist = 0.20;
 constexpr double kMaxAngular = 0.30;
 constexpr double kMaxTorso = 0.02;
 
@@ -27,19 +27,19 @@ struct JoyConfig
   std::int64_t axis_linear = 1;
   std::int64_t axis_angular = 0;
   std::int64_t enable_button = 4;
-  std::int64_t axis_lateral = 3;
+  std::int64_t axis_waist = 3;
   std::int64_t axis_torso = 4;
   std::int64_t right_enable_button = 5;
   double deadzone = 0.12;
   double v_linear = kMaxLinear;
-  double v_lateral = 0.05;
+  double v_waist = 0.10;
   double v_angular = kMaxAngular;
   double v_torso = 0.01;
 
   // 启动时拒绝无效索引、重叠轴、死区和超出运动限值的速度。
   void validate() const
   {
-    std::array<std::int64_t, 4> axes{{axis_linear, axis_angular, axis_lateral, axis_torso}};
+    std::array<std::int64_t, 4> axes{{axis_linear, axis_angular, axis_waist, axis_torso}};
     std::sort(axes.begin(), axes.end());
     if (axes.front() < 0 || axes.back() > 255 ||
       std::adjacent_find(axes.begin(), axes.end()) != axes.end() ||
@@ -50,7 +50,7 @@ struct JoyConfig
     }
     if (!(deadzone >= 0.0 && deadzone < 1.0) ||
       !(v_linear > 0.0 && v_linear <= kMaxLinear) ||
-      !(v_lateral > 0.0 && v_lateral <= kMaxLateral) ||
+      !(v_waist > 0.0 && v_waist <= kMaxWaist) ||
       !(v_angular > 0.0 && v_angular <= kMaxAngular) ||
       !(v_torso > 0.0 && v_torso <= kMaxTorso))
     {
@@ -62,7 +62,7 @@ struct JoyConfig
 struct MotionCommand
 {
   double linear_x = 0.0;
-  double linear_y = 0.0;
+  double waist_rate = 0.0;
   double torso_rate = 0.0;
   double angular_z = 0.0;
 
@@ -70,20 +70,9 @@ struct MotionCommand
   bool stops_part_of(const MotionCommand & previous) const
   {
     return (linear_x == 0.0 && previous.linear_x != 0.0) ||
-           (linear_y == 0.0 && previous.linear_y != 0.0) ||
+           (waist_rate == 0.0 && previous.waist_rate != 0.0) ||
            (torso_rate == 0.0 && previous.torso_rate != 0.0) ||
            (angular_z == 0.0 && previous.angular_z != 0.0);
-  }
-
-  // 缩放组合平移的两个分量，保留方向和各轴的硬上限。
-  void limit_translation()
-  {
-    const auto speed = std::hypot(linear_x, linear_y);
-    if (speed > kMaxLinear) {
-      const auto factor = std::nextafter(kMaxLinear, 0.0) / speed;
-      linear_x *= factor;
-      linear_y *= factor;
-    }
   }
 };
 
@@ -108,28 +97,26 @@ public:
 
     const auto x = scale(axes[config_.axis_linear], config_.v_linear);
     const auto yaw = scale(axes[config_.axis_angular], config_.v_angular);
-    const auto y = scale(axes[config_.axis_lateral], config_.v_lateral);
+    const auto waist = scale(axes[config_.axis_waist], config_.v_waist);
     const auto torso = scale(axes[config_.axis_torso], config_.v_torso);
     const bool lb = buttons[config_.enable_button] != 0;
     const bool rb = buttons[config_.right_enable_button] != 0;
 
     if (needs_both_neutral_) {
-      needs_both_neutral_ = lb || rb || x != 0.0 || yaw != 0.0 || y != 0.0 || torso != 0.0;
+      needs_both_neutral_ = lb || rb || x != 0.0 || yaw != 0.0 || waist != 0.0 || torso != 0.0;
       if (needs_both_neutral_) {
         return;
       }
     }
     apply_channel(lb, x, yaw, left_ready_, command_.linear_x, command_.angular_z);
-    apply_channel(rb, y, torso, right_ready_, command_.linear_y, command_.torso_rate);
+    apply_channel(rb, waist, torso, right_ready_, command_.waist_rate, command_.torso_rate);
   }
 
-  // 超时即清零；每次发布独立计算平面速度限制，避免状态反复缩小。
+  // 到达丢失输入时限就清除两组运动，返回当前四个控制分量。
   MotionCommand current(SteadyClock::time_point now)
   {
     expire(now);
-    auto bounded = command_;
-    bounded.limit_translation();
-    return bounded;
+    return command_;
   }
 
   // 全局故障同时撤销两组使能，但保留接收器代次，用于拒绝倒退的帧。
@@ -150,11 +137,11 @@ private:
     command_.angular_z = 0.0;
   }
 
-  // 右肩键松开只清除横移和升降，不影响左侧控制。
+  // 右肩键松开只清除腰部旋转和升降，不影响左侧控制。
   void reset_right()
   {
     right_ready_ = false;
-    command_.linear_y = 0.0;
+    command_.waist_rate = 0.0;
     command_.torso_rate = 0.0;
   }
 
@@ -231,7 +218,7 @@ private:
   bool valid(const std::vector<float> & axes, const std::vector<std::int32_t> & buttons) const
   {
     const auto axis = std::max({config_.axis_linear, config_.axis_angular,
-        config_.axis_lateral, config_.axis_torso});
+        config_.axis_waist, config_.axis_torso});
     const auto button = std::max(config_.enable_button, config_.right_enable_button);
     return axes.size() > static_cast<std::size_t>(axis) &&
            buttons.size() > static_cast<std::size_t>(button) &&
