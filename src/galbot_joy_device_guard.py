@@ -16,8 +16,12 @@ EVENT = struct.Struct("=IhBB")
 BUTTON, AXIS, INITIAL = 0x01, 0x02, 0x80
 BY_ID = Path("/dev/input/by-id")
 EVENT_SUFFIX = "-event-joystick"
-LB_BUTTON, RB_BUTTON = 4, 5
+A_BUTTON, B_BUTTON, X_BUTTON, Y_BUTTON, LB_BUTTON, RB_BUTTON = range(6)
 SHOULDERS = (LB_BUTTON, RB_BUTTON)
+FACE_BUTTONS = (A_BUTTON, B_BUTTON, X_BUTTON, Y_BUTTON)
+STICK_AXES = (0, 1, 3, 4)
+TRIGGER_AXES = (2, 5)
+TRIGGER_DEADZONE = 0.05
 POLL_TIMEOUT_MS = 25
 READER_TIMEOUT_NS = 150_000_000
 INITIAL_TIMEOUT_NS = 5_000_000_000
@@ -57,14 +61,43 @@ def joydev_info(fd):
 class JoyState:
     """新连接收到完整初始化帧后才允许发布，沿用 SDL 坐标和比例。"""
 
-    def __init__(self, axes, buttons):
-        """至少需要两组摇杆与两个肩键的索引。"""
-        if axes < 5 or buttons <= RB_BUTTON:
-            raise ValueError("接收器缺少左/右摇杆或 LB/RB 肩键")
+    def __init__(self, axes, buttons, deadzone=0.12):
+        """检查飞智固定轴键映射，使用与控制节点一致的摇杆死区。"""
+        if axes <= max(TRIGGER_AXES) or buttons <= RB_BUTTON:
+            raise ValueError("接收器缺少摇杆、肩键或扳机")
+        if not 0.0 <= deadzone < 1.0:
+            raise ValueError("摇杆死区必须在 [0, 1) 内")
+        self._deadzone = deadzone
         self.axes = [0.0] * axes
         self.buttons = [0] * buttons
         self._initial = set()
         self.release_generation = {button: 0 for button in SHOULDERS}
+        self.press_generation = {button: 0 for button in FACE_BUTTONS}
+        self.eligible_mask = 0
+
+    def _neutral_at_press(self):
+        """检查按下面键这一刻的肩键、摇杆与扳机状态。"""
+        return (
+            self.complete
+            and not any(self.buttons[index] for index in SHOULDERS)
+            and all(abs(self.axes[index]) <= self._deadzone for index in STICK_AXES)
+            and all((1.0 - self.axes[index]) / 2 <= TRIGGER_DEADZONE
+                    for index in TRIGGER_AXES)
+        )
+
+    def _update_button(self, index, value, initial):
+        """保留真实的肩键释放和面键按下，初始化与重复值不产生新沿。"""
+        previous = self.buttons[index]
+        if not initial and previous != value:
+            if index in self.release_generation and not value:
+                self.release_generation[index] += 1
+            if index in self.press_generation and value:
+                self.press_generation[index] += 1
+                bit = 1 << index
+                self.eligible_mask &= ~bit
+                if self._neutral_at_press():
+                    self.eligible_mask |= bit
+        self.buttons[index] = value
 
     @property
     def complete(self):
@@ -81,9 +114,7 @@ class JoyState:
             if kind == AXIS:
                 self.axes[index] = -max(-32767, value) / 32767.0
             elif kind == BUTTON and value in (0, 1):
-                if not initial and index in self.release_generation and value == 0:
-                    self.release_generation[index] += 1
-                self.buttons[index] = value
+                self._update_button(index, value, initial)
             else:
                 raise ValueError("接收器事件格式异常")
             if initial:
@@ -97,7 +128,15 @@ class JoySnapshot(NamedTuple):
     buttons: tuple
     lb_generation: int
     rb_generation: int
+    press_generations: tuple
+    eligible_mask: int
     stamp_ns: int
+
+    def frame_id(self, receiver_id):
+        """序列化接收器、两肩键释放、四面键按下和最新按下的中立资格。"""
+        fields = (receiver_id, self.lb_generation, self.rb_generation,
+                  *self.press_generations, self.eligible_mask)
+        return "galbot_joy_v2/" + "/".join(str(value) for value in fields)
 
 
 class JoyReader:
@@ -201,6 +240,8 @@ class JoyReader:
                 tuple(self._state.buttons),
                 self._state.release_generation[LB_BUTTON],
                 self._state.release_generation[RB_BUTTON],
+                tuple(self._state.press_generation[button] for button in FACE_BUTTONS),
+                self._state.eligible_mask,
                 self._stamp_ns,
             )
 
@@ -217,7 +258,7 @@ def wait_for_input(poller):
 class BoundReceiver:
     """保持唯一的设备身份和当前按键，拔出后交给 systemd 重新启动。"""
 
-    def __init__(self, event_path, expected_name, resources):
+    def __init__(self, event_path, expected_name, resources, deadzone=0.12):
         """只读打开两个 by-id 接口并验证设备名及相同的物理输入节点。"""
         self._paths = (event_path, joystick_path(event_path))
         self._fds = [self._open(path, resources) for path in self._paths]
@@ -234,7 +275,7 @@ class BoundReceiver:
         poller.register(event_fd, 0)
         poller.register(joystick_fd, select.POLLIN)
         self._reader = JoyReader(
-            JoyState(axes, buttons),
+            JoyState(axes, buttons, deadzone),
             lambda: wait_for_input(poller),
             lambda: os.read(joystick_fd, EVENT.size * 64),
         )
@@ -256,11 +297,11 @@ class BoundReceiver:
         return self._reader.snapshot()
 
 
-def open_first_connection(path, name, resources):
+def open_first_connection(path, name, resources, deadzone=0.12):
     """首次等待期间允许晚插入设备，失败的打开不会泄漏文件描述符。"""
     try:
         with ExitStack() as attempt:
-            receiver = BoundReceiver(path, name, attempt)
+            receiver = BoundReceiver(path, name, attempt, deadzone)
             resources.enter_context(attempt.pop_all())
             return receiver
     except (FileNotFoundError, PermissionError):
@@ -280,6 +321,7 @@ def run():
     try:
         path = Path(node.declare_parameter("device_path", "").value)
         name = node.declare_parameter("device_name", "Microsoft X-Box360 pad").value
+        deadzone = node.declare_parameter("deadzone", 0.12).value
         qos = QoSProfile(
             depth=1, reliability=QoSReliabilityPolicy.BEST_EFFORT,
             durability=QoSDurabilityPolicy.VOLATILE,
@@ -300,7 +342,7 @@ def run():
                     if now < next_attempt:
                         return
                     next_attempt = now + 0.25
-                    receiver = open_first_connection(path, name, resources)
+                    receiver = open_first_connection(path, name, resources, deadzone)
                     if receiver is None:
                         return
                     node.get_logger().info(f"已绑定飞智接收器 {path}")
@@ -312,10 +354,8 @@ def run():
                     raise
                 if state is not None:
                     msg = Joy()
-                    # DDS 即使丢掉松键帧，后续快照仍保留各肩键的释放代次。
-                    msg.header.frame_id = (
-                        f"galbot_joy/{receiver_id}/{state.lb_generation}/{state.rb_generation}"
-                    )
+                    # 后续快照保留肩键释放、面键按下和事件当时的中立资格。
+                    msg.header.frame_id = state.frame_id(receiver_id)
                     msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(
                         state.stamp_ns, 1_000_000_000
                     )

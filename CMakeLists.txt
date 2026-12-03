@@ -21,22 +21,33 @@ find_package(rcl_interfaces REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
 
-add_executable(wheeltec_joy src/wheeltec_joy_control.cpp)
-ament_target_dependencies(wheeltec_joy rclcpp geometry_msgs sensor_msgs)
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/GalbotTeleopCommand.msg"
+  DEPENDENCIES geometry_msgs std_msgs
+)
+
+add_executable(wheeltec_joy_node src/wheeltec_joy_control.cpp)
+set_target_properties(wheeltec_joy_node PROPERTIES OUTPUT_NAME wheeltec_joy)
+ament_target_dependencies(wheeltec_joy_node rclcpp geometry_msgs sensor_msgs)
 
 add_executable(galbot_joy_control src/galbot_joy_control.cpp)
 target_include_directories(galbot_joy_control PRIVATE include)
 ament_target_dependencies(
   galbot_joy_control rclcpp rcl_interfaces geometry_msgs sensor_msgs std_msgs
 )
+rosidl_target_interfaces(galbot_joy_control ${PROJECT_NAME} "rosidl_typesupport_cpp")
 
-install(TARGETS wheeltec_joy galbot_joy_control DESTINATION lib/${PROJECT_NAME})
+install(TARGETS wheeltec_joy_node galbot_joy_control DESTINATION lib/${PROJECT_NAME})
 install(
   PROGRAMS src/galbot_base_bridge.py src/galbot_joy_device_guard.py
   DESTINATION lib/${PROJECT_NAME}
 )
-install(FILES src/galbot_torso_control.py DESTINATION lib/${PROJECT_NAME})
+install(
+  FILES src/galbot_torso_control.py src/galbot_arm_control.py src/galbot_teleop_protocol.py
+  DESTINATION lib/${PROJECT_NAME}
+)
 install(PROGRAMS scripts/run_galbot_joy.sh DESTINATION share/${PROJECT_NAME}/scripts)
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 
@@ -58,6 +69,10 @@ if(BUILD_TESTING)
   target_include_directories(galbot_joy_safety_test PRIVATE include)
   add_test(NAME galbot_joy_safety COMMAND galbot_joy_safety_test)
 
+  add_executable(galbot_teleop_safety_test test/galbot_teleop_safety_test.cpp)
+  target_include_directories(galbot_teleop_safety_test PRIVATE include)
+  add_test(NAME galbot_teleop_safety COMMAND galbot_teleop_safety_test)
+
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(
     NAME galbot_base_bridge
@@ -65,4 +80,5 @@ if(BUILD_TESTING)
   )
 endif()
 
+ament_export_dependencies(rosidl_default_runtime)
 ament_package()

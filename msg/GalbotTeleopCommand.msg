@@ -1,0 +1,19 @@
+uint8 MODE_BASE=0
+uint8 MODE_ARM=1
+uint8 ARM_NONE=0
+uint8 ARM_LEFT=1
+uint8 ARM_RIGHT=2
+
+std_msgs/Header header
+uint64 epoch
+uint8 mode
+uint8 arm
+bool enabled
+bool rotation_mode
+bool precision
+float64 base_linear
+float64 base_yaw
+float64 waist_rate
+float64 torso_rate
+geometry_msgs/Twist arm_velocity
+float64 gripper_rate
