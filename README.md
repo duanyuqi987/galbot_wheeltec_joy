@@ -132,7 +132,7 @@ source /opt/ros/foxy/setup.bash
 source ~/galbot_joy_ws/install/setup.bash
 ros2 run joy joy_enumerate_devices
 ls -l /dev/input/by-id/
-ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79 ros2 topic echo /galbot_joy_dry_run/joy
+ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79 ros2 topic echo --qos-reliability best_effort /galbot_joy_dry_run/joy
 ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79 ros2 topic echo /galbot_joy_dry_run/control
 ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79 ros2 topic echo --qos-durability transient_local /galbot_joy_dry_run/status
 ```
@@ -142,9 +142,11 @@ ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79 ros2 topic echo --qos-durability transient
 ```bash
 source /opt/ros/foxy/setup.bash
 source ~/galbot_joy_ws/install/setup.bash
-ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79 ros2 topic echo /galbot_joy/joy
+ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79 ros2 topic echo --qos-reliability best_effort /galbot_joy/joy
 ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79 ros2 topic echo /galbot_joy/control
 ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=79 ros2 topic echo --qos-durability transient_local /galbot_joy/status
 ```
 
 控制话题 `/galbot_joy/control` 类型为 `wheeltec_joy/msg/GalbotTeleopCommand`，取代旧私有 `Twist`；状态话题 `/galbot_joy/status` 是带 `transient_local` 的 `std_msgs/msg/String`。干运行使用对应的 `/galbot_joy_dry_run/control` 和 `/galbot_joy_dry_run/status`。旧 `wheeltec_joy` 和轮趣入口沿用原行为，旧夹爪和语音节点 `joy_remote` 默认关闭；需要构建时先安装并加载 `rclcpp_action`、`control_msgs` 和 `preset_voice`，再指定 `-DBUILD_LEGACY_REMOTE=ON`。
+
+若 SDK 初始化超时且日志提示共享内存创建失败，可先检查 `df -h /dev/shm` 并由维护人员排查使用者；只能在充分确认无引用后处理失效段，切勿执行 `rm -rf /dev/shm/*` 或删除活动段。共享内存空间恢复不等于运动规划服务发现已恢复。

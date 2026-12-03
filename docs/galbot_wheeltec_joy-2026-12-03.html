@@ -12,4 +12,13 @@
 <tr><td>正式服务</td><td>2026-12-03 09:33 观察到旧 <code>waist-20261202</code> 服务 active/enabled，接收器重新出现。</td><td>双臂新版本尚未部署；部署后需重新核验 active、SDKready、参数及回退。</td></tr>
 </tbody></table>
 <p>待办：最终版目标机完整构建与回归、真实接收器完整入口、现场零位移持姿及部署核验。实物抓放、负载、制动与工具 TCP 标定仍待验证。原始主机日志和采样不入 Git，不记录凭据。</p></section>
+<section><h2>2026-12-03 09:54:39 — 目标机重建与共享内存排查</h2>
+<p>本次追加依据 root 提供的现场汇总；涉及 <code>README.md</code>、当天入口、计划、月度台账与本记录。目的：记录最终发布包的测试范围、资源回收和仍未解决的发现故障，不将阶段结果写成部署完成。</p>
+<table><thead><tr><th>对象</th><th>结果</th><th>状态与边界</th></tr></thead><tbody>
+<tr><td>发布包与目标测试</td><td><code>335e273</code> 完整包 SHA-256 <code>4dc594480dd36ff55e88dcadc753f1664d8aee15e20012ebf42efe6a0405e938</code>；目标 <code>/home/galbot/galbot_joy_releases/arms-20261203</code> 的 46 文件校验通过；清洁 ROS 环境 colcon 构建成功，16.5 秒。目标 build 目录下 <code>ctest -R '^(galbot_.*|xmllint)$'</code> 4/4，包含 92 项 Python 测试、无跳过。</td><td>原 package.xml schema 失败已修复；此前全量 11 项 CTest 有 5 项版权/风格未过，不宣称全量通过。</td></tr>
+<tr><td>共享内存满额</td><td><code>/dev/shm</code> 31 GiB 曾 100% 使用，fastrtps 约 25.67 GiB、datasharing 约 4.05 GiB；Embosa 创建 SHM 段失败导致原生 MPS 初始化超时。root 以 sudo 扫描全部 539 进程 maps/FD，按双快照、年龄大于 30 分钟、<code>_el</code> 独占锁和 inode/大小/mtime 再核验，仅回收 1283 个无人引用 fastrtps 旧数据段，26902368256 字节。</td><td>保留活动段、ports、locks、datasharing、aphropm；使用率 100% 降至 19%，约 26 GiB 可用。未重启任何服务，旧正式 PID 469856、NRestarts 1 不变；未布置全局定时清理。</td></tr>
+<tr><td>服务发现</td><td>回收后无旧 SHM 创建错误，但新客户端仍发现不到 MPS/HPU 管理端点，UDP-only 环境探针未恢复；<code>service_motion_plan</code> 11711 仍发布状态，WBC 订阅在回收前 09:35 已停。<code>hpu_task_command</code> 单组件重启确有发生，新客户端仍为 servers 0。</td><td>不能盲杀连接 WBC 目标和控制器的 MPS。root 已询问现场静止、无悬挂物及有人看护；确认后才计划短暂停遥控并重启 <code>discovery_server.service</code>，不重启 launcher 或盲删活动 SHM。双臂版暂不部署，旧正式服务 enabled/active。</td></tr>
+<tr><td>真实 USB 干运行首测</td><td>外部观察器 QoS 配置错误：可靠订阅不兼容传感器 best-effort，ready 未用 transient_local；产品 guard 实际已绑定、输入就绪。外部测试器已修正。</td><td>重跑结果待提供；首测不能作为产品故障或最终通过证据。</td></tr>
+</tbody></table>
+<p>待办：取得现场安全确认并继续服务发现诊断，完成真实接收器重跑、零位移持姿与部署核验；原始主机日志和采样不入 Git。严禁使用 <code>rm -rf /dev/shm/*</code>，仅可由维护人员在充分确认无引用后处理失效段。</p></section>
 </body></html>
