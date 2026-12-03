@@ -131,10 +131,10 @@ journalctl -u galbot-joy.service -n 100 --no-pager
 journalctl -u galbot-joy.service -f
 ```
 
-检查日志中的 SDK 就绪、接收器连接和输入就绪；没有接收器时服务持续等待。按住 LB 操作左摇杆前后或左右，松开 LB 停止；重新连接后须重新松 LB 并回中。无 SDK 干运行可在停用真实入口并记录其原状态后执行。下面将路径替换为本机实际 by-id，并在结束或中断后按原状态重新启动真实入口：
+检查日志中的 SDK 就绪、接收器连接和输入就绪；没有接收器时服务持续等待。按住 LB 操作左摇杆前后或左右，松开 LB 停止；重新连接后须重新松 LB 并回中。无 SDK 干运行可在停用真实入口并记录其原状态后执行。下面将路径替换为本机实际 by-id；命令以 `galbot` 用户及 `input` 组运行，以读取所属 `input` 组的设备节点。结束或中断后按原状态重新启动真实入口：
 
 ```bash
-sudo -u galbot env \
+sudo -u galbot -g input env \
   GALBOT_JOY_DEVICE_PATH=/dev/input/by-id/REPLACE_WITH_ACTUAL_EVENT_JOYSTICK \
   GALBOT_JOY_DEVICE_NAME="Microsoft X-Box360 pad" \
   /usr/bin/python3 -E -s -B -u /opt/galbot-joy/current/lib/galbot_base_runtime.pyc --dry-run
