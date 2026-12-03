@@ -408,13 +408,14 @@ def sdk_environment(sdk_dir):
 class SdkWorker:
     """在 ROS 外创建 SDK 进程。只有当前桥接器可以通过本地套接字发送速度。"""
 
-    def __init__(self, clock=time.monotonic_ns, *, worker_path=None):
-        """启动 SDK 子进程后立即返回，后续由 ROS 定时器检查握手。"""
+    def __init__(self, clock=time.monotonic_ns, *, worker_path=None, close_timeout=3.0):
+        """非阻塞启动 SDK 子进程，保存正常停车和释放的最长等待秒数。"""
         self._env = sdk_environment(os.environ.get("GALBOT_SDK_DIR", SDK_DEFAULT_DIR))
         self._worker_path = Path(worker_path or __file__).resolve()
         self._process = None
         self._connection = None
         self._clock = clock
+        self._close_timeout = close_timeout
         self._startup_deadline_ns = clock() + SDK_STARTUP_TIMEOUT_NS
         self._ready = False
         self._start()
@@ -467,7 +468,7 @@ class SdkWorker:
         if self._process is None:
             return
         try:
-            status = self._process.wait(timeout=3.0)
+            status = self._process.wait(timeout=self._close_timeout)
         except subprocess.TimeoutExpired as error:
             self._process.kill()
             self._process.wait()
