@@ -3,6 +3,7 @@
 from dataclasses import replace
 import math
 from pathlib import Path
+import struct
 import sys
 from types import SimpleNamespace
 import unittest
@@ -25,7 +26,7 @@ class ProtocolTest(unittest.TestCase):
         """A malformed selection, vector, layer, or disabled request cannot move."""
         quiet = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True)
         cases = (
-            replace(quiet, mode=2), replace(quiet, arm=protocol.ARM_NONE),
+            replace(quiet, mode=3), replace(quiet, arm=protocol.ARM_NONE),
             replace(quiet, epoch=-1), replace(quiet, body=(0.10, 0, 0, 0)),
             replace(quiet, linear=(0.015, 0.015, 0)),
             replace(quiet, linear=(0.006, 0, 0), precision=True),
@@ -122,6 +123,65 @@ class ProtocolTest(unittest.TestCase):
         moving = protocol.Command(11, enabled=True, body=(0.20, 0, 0, 0))
         batch.add(100, moving, True)
         self.assertEqual(batch.result(), (0, moving.stopped(), None, False, False))
+
+    def test_head_wire_isolated_and_old_packets_rejected(self):
+        """HEAD appends two bounded axes to the existing shape with a new handshake."""
+        head = protocol.Command(12, protocol.MODE_HEAD, enabled=True, head=(0.12, -0.08))
+        self.assertEqual(protocol.PACKET.format, "!QQ6B13d")
+        self.assertNotEqual(protocol.SDK_READY, b"galbot-teleop-ready/arms-1")
+        self.assertEqual(protocol.unpack(protocol.pack(100, head)), (100, head, True))
+        self.assertEqual(head.stopped().head, (0.0, 0.0))
+        with self.assertRaises(struct.error):
+            protocol.unpack(protocol.pack(100, head)[:-16])
+        invalid = (
+            replace(head, arm=protocol.ARM_LEFT), replace(head, rotation_mode=True),
+            replace(head, precision=True), replace(head, body=(0.01, 0, 0, 0)),
+            replace(head, linear=(0.01, 0, 0)), replace(head, angular=(0.01, 0, 0)),
+            replace(head, gripper=0.01), replace(head, enabled=False),
+            replace(head, head=(0.12001, 0)), replace(head, head=(0, -0.08001)),
+            replace(head, head=(float("nan"), 0)), replace(head, head=(0,)),
+            replace(head, mode=protocol.MODE_BASE),
+            replace(head, mode=protocol.MODE_ARM, arm=protocol.ARM_LEFT),
+        )
+        for cmd in invalid:
+            with self.subTest(cmd=cmd), self.assertRaises(ValueError):
+                protocol.validate(cmd)
+
+    def test_ros_wire_has_two_modes_and_no_head_channels(self):
+        """Accept the original message without a head field and reject a forged HEAD mode."""
+        vector = SimpleNamespace(x=0.0, y=0.0, z=0.0)
+        msg = SimpleNamespace(epoch=2, mode=protocol.MODE_BASE, arm=protocol.ARM_NONE,
+                              enabled=True, rotation_mode=False, precision=False,
+                              base_linear=0.20, waist_rate=0.0, torso_rate=0.0, base_yaw=0.0,
+                              arm_velocity=SimpleNamespace(linear=vector, angular=vector),
+                              gripper_rate=0.0)
+        self.assertEqual(protocol.from_ros(msg).head, (0.0, 0.0))
+        msg.mode = protocol.MODE_HEAD
+        with self.assertRaises(ValueError):
+            protocol.from_ros(msg)
+
+    def test_head_epochs_and_queued_reversal_revoke_earlier_motion(self):
+        """A transient opposite direction is remembered and only real zero rearms the new epoch."""
+        head = protocol.Command(1, protocol.MODE_HEAD, enabled=True, head=(0.12, 0.08))
+        batch = protocol.PacketBatch(head, head)
+        batch.add(100, replace(head, head=(-0.12, 0.08)), True)
+        batch.add(101, head, True)
+        self.assertTrue(batch.arm_revoked)
+        self.assertIsNone(batch.result()[2])
+        gate = protocol.CommandGate()
+        gate.observe(protocol.Command())
+        gate.allow(True)
+        self.assertTrue(gate.observe(head))
+        self.assertFalse(gate.allow(False))
+        self.assertTrue(gate.allow(True))
+        self.assertTrue(gate.observe(replace(head, epoch=2)))
+        self.assertFalse(gate.allow(False))
+
+    def test_arm_precision_cannot_change_in_place(self):
+        """A forged precision change cannot retain the current route authorization."""
+        arm = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT)
+        with self.assertRaises(ValueError):
+            protocol.verify_order(arm, replace(arm, precision=True))
 
     def test_partial_base_stop_survives_epoch_while_other_axis_continues(self):
         """A BASE shoulder edge preserves an earlier waist stop without stopping height."""

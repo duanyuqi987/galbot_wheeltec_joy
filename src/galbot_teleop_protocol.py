@@ -5,17 +5,19 @@ import math
 import struct
 
 
-MODE_BASE, MODE_ARM = 0, 1
+MODE_BASE, MODE_ARM, MODE_HEAD = 0, 1, 2
 ARM_NONE, ARM_LEFT, ARM_RIGHT = 0, 1, 2
 COMMAND_TIMEOUT_NS = 300_000_000
-SDK_READY = b"galbot-teleop-ready/arms-1"
+SDK_READY = b"galbot-teleop-ready/arms-head-2"
+ZERO2 = (0.0, 0.0)
 ZERO3 = (0.0, 0.0, 0.0)
 ZERO4 = (0.0, 0.0, 0.0, 0.0)
 BODY_LIMITS = (0.35, 0.20, 0.02, 0.30)
+HEAD_LIMITS = (0.12, 0.08)
 # Source monotonic time, epoch, mode/arm/enabled/rotation/precision,
-# then base X, waist, torso, base yaw, arm XYZ, arm RPY, gripper.
+# then base X, waist, torso, base yaw, arm XYZ, arm RPY, gripper, head yaw/pitch.
 # A sixth flag distinguishes source-authorized frames from cancel-only heartbeats.
-PACKET = struct.Struct("!QQ6B11d")
+PACKET = struct.Struct("!QQ6B13d")
 UINT64_MAX = (1 << 64) - 1
 
 
@@ -33,6 +35,7 @@ class Command:
     linear: tuple = ZERO3
     angular: tuple = ZERO3
     gripper: float = 0.0
+    head: tuple = ZERO2
 
     @property
     def scope(self):
@@ -42,7 +45,7 @@ class Command:
     @property
     def speeds(self):
         """Flatten the independent velocity channels in the IPC wire order."""
-        return (*self.body, *self.linear, *self.angular, self.gripper)
+        return (*self.body, *self.linear, *self.angular, self.gripper, *self.head)
 
     def stopped(self):
         """Preserve route metadata in a zero, disabled cancellation."""
@@ -58,6 +61,7 @@ class Command:
         return Command(
             self.epoch, self.mode, self.arm, self.enabled, self.rotation_mode, self.precision,
             tuple(values[:4]), tuple(values[4:7]), tuple(values[7:10]), values[10],
+            tuple(values[11:13]),
         )
 
 
@@ -76,18 +80,23 @@ def validate(command):
     """Reject malformed, unsafe and inconsistent commands on both process boundaries."""
     if type(command.epoch) is not int or not 0 <= command.epoch <= UINT64_MAX:
         raise ValueError("遥控 epoch 超出范围")
-    if (type(command.mode) is not int or command.mode not in (MODE_BASE, MODE_ARM) or
+    if (type(command.mode) is not int or command.mode not in (MODE_BASE, MODE_ARM, MODE_HEAD) or
             type(command.arm) is not int or command.arm not in (ARM_NONE, ARM_LEFT, ARM_RIGHT)):
         raise ValueError("遥控模式或选臂无效")
     if any(type(flag) is not bool for flag in
            (command.enabled, command.rotation_mode, command.precision)):
         raise ValueError("遥控授权标志无效")
-    if len(command.body) != 4 or len(command.linear) != 3 or len(command.angular) != 3:
+    if (len(command.body) != 4 or len(command.linear) != 3 or len(command.angular) != 3 or
+            len(command.head) != 2):
         raise ValueError("遥控速度分量数量无效")
     if not all(math.isfinite(value) for value in command.speeds):
         raise ValueError("遥控速度包含非有限数值")
     if not command.enabled and command.moving:
         raise ValueError("未使能的遥控指令包含运动")
+    if command.mode == MODE_HEAD:
+        return _validate_head(command)
+    if any(command.head):
+        raise ValueError("头部动作只能在头部模式下发送")
     if command.mode == MODE_BASE:
         if (command.arm != ARM_NONE or command.rotation_mode or
                 any((*command.linear, *command.angular, command.gripper))):
@@ -105,11 +114,23 @@ def validate(command):
         raise ValueError("夹爪速度超限")
     linear = _limit_vector(command.linear, linear_limit)
     angular = _limit_vector(command.angular, angular_limit)
-    return command.with_speeds((*command.body, *linear, *angular, command.gripper))
+    return command.with_speeds((*command.body, *linear, *angular, command.gripper, *command.head))
+
+
+def _validate_head(command):
+    """Require an isolated yaw/pitch request and the native head speed limits."""
+    if (command.arm != ARM_NONE or command.rotation_mode or command.precision or
+            any((*command.body, *command.linear, *command.angular, command.gripper))):
+        raise ValueError("头部模式包含其他执行器或手臂配置")
+    if any(abs(value) > limit for value, limit in zip(command.head, HEAD_LIMITS)):
+        raise ValueError("头部速度超限")
+    return command
 
 
 def from_ros(message):
     """Convert the frozen ROS message fields without importing ROS in the SDK worker."""
+    if message.mode not in (MODE_BASE, MODE_ARM):
+        raise ValueError("ROS 遥控消息只支持底盘与手臂模式")
     linear = message.arm_velocity.linear
     angular = message.arm_velocity.angular
     return validate(Command(
@@ -154,12 +175,19 @@ def verify_order(previous, command):
         return
     if command.epoch < previous.epoch:
         raise ValueError("遥控 epoch 倒退")
-    if command.epoch == previous.epoch and command.scope != previous.scope:
-        raise ValueError("遥控模式、选臂或姿态层变化时必须更新 epoch")
+    changed_precision = command.mode == MODE_ARM and command.precision != previous.precision
+    if command.epoch == previous.epoch and (command.scope != previous.scope or changed_precision):
+        raise ValueError("遥控模式、选臂、姿态层或档位变化时必须更新 epoch")
+
+
+def _crosses_motion_epoch(previous, command):
+    """Preserve independent BASE shoulders, but require a barrier around scoped motion."""
+    return (previous is not None and previous.epoch != command.epoch and
+            (previous.mode != MODE_BASE or command.mode != MODE_BASE))
 
 
 class CommandGate:
-    """Stop across arm epochs and require a genuine fresh zero before motion resumes."""
+    """Stop across scoped motion epochs and require a fresh source zero before resuming."""
 
     def __init__(self):
         """Start unarmed even if the SDK process is already initialized."""
@@ -169,8 +197,7 @@ class CommandGate:
     def observe(self, command):
         """Update route metadata and report transitions that must stop prior SDK goals."""
         verify_order(self.last, command)
-        boundary = (self.last is not None and command.epoch != self.last.epoch and
-                    (self.last.mode == MODE_ARM or command.mode == MODE_ARM))
+        boundary = _crosses_motion_epoch(self.last, command)
         self.last = command
         if boundary:
             self.armed = False
@@ -186,7 +213,7 @@ class PacketBatch:
     """Coalesce packets without losing cancellation, partial releases, or fresh zero evidence."""
 
     def __init__(self, previous=None, active_arm=None):
-        """Track route order and any revocation of the accepted or still-preparing ARM command."""
+        """Track route order and revocations of the active arm or head command."""
         self.previous = previous
         self._active_arm = active_arm
         self.arm_revoked = False
@@ -212,7 +239,7 @@ class PacketBatch:
         verify_order(self.previous, command)
         self.arm_revoked = self.arm_revoked or self._revokes_arm(command, live)
         if self.previous is not None and command.epoch != self.previous.epoch:
-            if MODE_ARM in (self.previous.mode, command.mode):
+            if _crosses_motion_epoch(self.previous, command):
                 self.crossed_arm_boundary = True
                 self.stopped = None
             self.zero_ns = None
