@@ -1,0 +1,614 @@
+"""Exercise small Cartesian steps and the motion/grasp state independently of ROS."""
+
+import math
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import galbot_arm_control as arms  # noqa: E402
+import galbot_teleop_protocol as protocol  # noqa: E402
+
+
+class FakeBackend:
+    """Expose the same arm ownership interface without physical setters."""
+
+    def __init__(self):
+        """Keep an unchanging actual pose and record all attempted native actions."""
+        self.events = []
+        self.pose = (0.4, 0.2, 0.8, 0.0, 0.0, 0.0, 1.0)
+        self.fail_send = False
+
+    def read_pose(self, arm, verify_current):
+        """Verify authorization and return a snapshot from the selected arm."""
+        verify_current()
+        self.events.append(("read", arm))
+        return self.pose
+
+    def send_pose(self, arm, current, linear, angular, verify_current):
+        """Capture only the current bounded target and optionally fail the native write."""
+        verify_current()
+        self.events.append(("pose", arm, arms.pose_target(current, linear, angular)))
+        if self.fail_send:
+            raise RuntimeError("native pose failure")
+
+    def hold_pose(self, arm):
+        """Record a hold for the owned arm."""
+        self.events.append(("hold", arm))
+
+    def move_tool(self, arm, rate, verify_current):
+        """Record the selected tool change without affecting arm targets."""
+        verify_current()
+        self.events.append(("tool", arm, rate))
+
+    def hold_tool(self, arm):
+        """Simulate releasing a closing trigger, which needs no new command."""
+
+
+class ArmTest(unittest.TestCase):
+    """Check pose math, feedback validity, small steps, hold, and grasp preservation."""
+
+    def test_cartesian_and_local_rotation_are_independent(self):
+        """XYZ is in the parent frame and RPY composes on the right in the tool frame."""
+        root_half = math.sqrt(0.5)
+        pose = (0.4, 0.2, 0.8, 0, 0, root_half, root_half)
+        moved = arms.pose_target(pose, (0.02, 0, 0), protocol.ZERO3)
+        self.assertAlmostEqual(moved[0], 0.4018)
+        self.assertEqual(moved[1:], pose[1:])
+        rotated = arms.pose_target(pose, protocol.ZERO3, (math.radians(5), 0, 0))
+        self.assertEqual(rotated[:3], pose[:3])
+        half = math.radians(0.45) / 2
+        self.assertAlmostEqual(rotated[3], root_half * math.sin(half))
+        self.assertAlmostEqual(rotated[4], root_half * math.sin(half))
+        self.assertAlmostEqual(math.hypot(*rotated[3:]), 1.0)
+
+    def test_actual_step_accepts_exact_limit_and_quaternion_sign_flip(self):
+        """The hard Cartesian limit tolerates roundoff and equivalent quaternion signs."""
+        before = (0.4, 0.1, 1.0, 0, 0, 0, 1)
+        half = arms.MAX_ROTATION_DELTA / 2
+        at_limit = (before[0] + arms.MAX_POSE_DELTA, *before[1:3],
+                    0, 0, -math.sin(half), -math.cos(half))
+        arms.verify_actual_pose_step(at_limit, before)
+
+    def test_feedback_rejects_stale_bad_pose_and_bad_joint_state(self):
+        """All TCP components and every expected joint must be verified."""
+        ns = 2_000_000_000
+        pose = (0.4, 0.2, 0.8, 0.0, 0.0, 0.0, 1.0)
+        self.assertEqual(arms.measured_pose((pose, ns), ns), pose)
+        for bad in ((pose, ns - 300_000_000), ((*pose[:6], 0.5), ns),
+                    ((float("nan"), *pose[1:]), ns)):
+            with self.assertRaises(RuntimeError):
+                arms.measured_pose(bad, ns)
+        good = SimpleNamespace(joint_name="arm_1", position=0.002, timestamp_ns=ns)
+        limits = {"arm_1": (-0.5, 0.5)}
+        self.assertEqual(arms.checked_joint_feedback([good], limits, ns), {"arm_1": 0.002})
+        with self.assertRaises(RuntimeError):
+            arms.checked_joint_feedback([good, good], limits, ns)
+        good.position = float("inf")
+        with self.assertRaises(RuntimeError):
+            arms.checked_joint_feedback([good], limits, ns)
+
+    def test_repeated_targets_use_actual_pose_and_release_preserves_grasp(self):
+        """Neither a lagging TCP nor repeated gripper frames accumulate unexecuted motion."""
+        fake = FakeBackend()
+        steady = [0]
+        driver = arms.ArmController(None, None, lambda: steady[0],
+                                    backend_factory=lambda *_: fake)
+        self.assertEqual(fake.events, [])
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True,
+                               linear=(0.02, 0, 0), gripper=-0.01)
+        driver.drive(cmd, lambda: None)
+        steady[0] = arms.ARM_UPDATE_NS - 1
+        driver.drive(cmd, lambda: None)
+        self.assertEqual([event[0] for event in fake.events], ["read", "pose", "tool"])
+        steady[0] += 1
+        driver.drive(cmd, lambda: None)
+        self.assertEqual(fake.events[1], fake.events[4])
+        self.assertEqual([event[0] for event in fake.events].count("tool"), 1)
+        steady[0] = arms.GRIPPER_UPDATE_NS
+        driver.drive(cmd, lambda: None)
+        driver.drive(cmd.stopped(), lambda: None)
+        driver.stop()
+        self.assertEqual(fake.events[-1], ("hold", protocol.ARM_RIGHT))
+        self.assertEqual([event[2] for event in fake.events if event[0] == "tool"],
+                         [-0.01, -0.01])
+
+    def test_feedback_latency_cannot_create_an_owned_goal(self):
+        """Feedback that arrives after the original sample deadline sends no new pose or hold."""
+        fake = FakeBackend()
+        steady = [0]
+        base_read = fake.read_pose
+
+        def slow_read(arm, verify_current):
+            """Advance time after reading a valid pose."""
+            pose = base_read(arm, verify_current)
+            steady[0] += protocol.COMMAND_TIMEOUT_NS
+            return pose
+
+        def verify():
+            """Fail at the exact source age limit."""
+            if steady[0] >= protocol.COMMAND_TIMEOUT_NS:
+                raise RuntimeError("expired")
+
+        fake.read_pose = slow_read
+        driver = arms.ArmController(None, None, clock=lambda: steady[0],
+                                    backend_factory=lambda *_: fake)
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                               linear=(0.005, 0, 0))
+        with self.assertRaisesRegex(RuntimeError, "expired"):
+            driver.drive(cmd, verify)
+        driver.stop()
+        self.assertEqual(fake.events, [("read", protocol.ARM_LEFT)])
+
+    def test_failed_pose_attempt_is_held_and_new_arm_requires_separate_epoch(self):
+        """A native failure can partly apply, so it still marks exactly one owned goal."""
+        fake = FakeBackend()
+        fake.fail_send = True
+        driver = arms.ArmController(None, None, backend_factory=lambda *_: fake)
+        cmd = protocol.Command(4, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                               linear=(0.005, 0, 0))
+        with self.assertRaisesRegex(RuntimeError, "native pose failure"):
+            driver.drive(cmd, lambda: None)
+        driver.stop()
+        self.assertEqual(fake.events[-1], ("hold", protocol.ARM_LEFT))
+
+    def test_tool_width_bounds_leave_existing_grasp_untouched_at_limit(self):
+        """A small signed position step saturates at itself without a reset command."""
+        self.assertAlmostEqual(arms.gripper_target(0.05, 0.01, 0.0, 0.1), 0.0525)
+        self.assertAlmostEqual(arms.gripper_target(0.001, -0.01, 0.0, 0.1), 0.0)
+        self.assertIsNone(arms.gripper_target(0.0, -0.01, 0.0, 0.1))
+        with self.assertRaises(RuntimeError):
+            arms.gripper_target(float("nan"), 0.01, 0.0, 0.1)
+
+
+class NativeArmRobot:
+    """Expose the native SDK's selected-arm methods and capture exact attempted writes."""
+
+    def __init__(self):
+        """Keep deterministic, fresh readings with no movement requested by construction."""
+        self.writes = []
+        self.joint_names = []
+        self.ns = 2_000_000_000
+        self.pose = (0.4, 0.2, 1.0, 0, 0, 0, 1)
+        self.torso = (0.1, 0, 0.9, 0, 0, 0, 1)
+        self.position = 0.0
+        self.transform_age = 0
+        self.joint_age = 0
+        self.joint_hook = lambda name: self.position
+        self.gripper = SimpleNamespace(timestamp_ns=self.ns, width=0.05, is_moving=False)
+        self.fail = set()
+        self.switch_hook = lambda: None
+
+    def switch_controller(self, controller):
+        """Trace a scoped switch and allow a slow-management clock simulation."""
+        self.writes.append(("switch", controller))
+        self.switch_hook()
+        return "fault" if "switch" in self.fail else "ok"
+
+    def start_controller(self, group):
+        """Trace a restart for exactly the selected arm."""
+        self.writes.append(("start", group))
+        return "fault" if "start" in self.fail else "ok"
+
+    def stop_controller(self, group):
+        """Trace the MCU hold separately from task cancellation."""
+        self.writes.append(("stop", group))
+        return "fault" if "stop" in self.fail else "ok"
+
+    def publish_target(self, native):
+        """Record the raw task map, with a per-action failure status."""
+        group = next(iter(native.target_group_trajectory_map.values()))
+        action = "clear" if group.target_config.target_type == 2 else "pose"
+        self.writes.append((action, native))
+        return "fault" if action in self.fail else "ok"
+
+    def get_joint_states(self, joint_names):
+        """Return each requested joint and a fresh timestamp."""
+        self.joint_names.append(joint_names)
+        return [SimpleNamespace(joint_name=name, position=self.joint_hook(name),
+                                timestamp_ns=self.ns - self.joint_age)
+                for name in reversed(joint_names)]
+
+    def get_transform(self, source, frame, when, timeout):
+        """Return torso or TCP feedback in the expected physical base reference."""
+        if (source, when, timeout) != ("base_link", 0, arms.FEEDBACK_TIMEOUT_MS):
+            raise AssertionError("wrong transform reference")
+        return (self.torso if frame == "torso_base_link" else self.pose,
+                self.ns - self.transform_age)
+
+    def get_gripper_state(self, end_effector):
+        """Check tool scope and return fresh measured aperture."""
+        if end_effector not in ("left_gripper", "right_gripper"):
+            raise AssertionError(end_effector)
+        return self.gripper
+
+    def set_gripper_command(self, end_effector, width, velocity, effort, is_blocking):
+        """Trace the selected aperture, rate, effort and native blocking argument."""
+        self.writes.append(("grip", end_effector, width, velocity, effort, is_blocking))
+        return "fault" if "grip" in self.fail else "ok"
+
+
+class FakeParameter:
+    """Capture the required planning-only safety flags on the native SDK parameter."""
+
+    def set_direct_execute(self, enabled):
+        """Record whether a query can command the robot directly."""
+        self.execute = enabled
+
+    def set_blocking(self, enabled):
+        """Capture the behavior requested from the motion planner."""
+        self.blocking = enabled
+
+    def set_timeout(self, seconds):
+        """Stash the requested planning budget."""
+        self.timeout = seconds
+
+    def set_check_collision(self, enabled):
+        """Record the collision policy alongside the explicit query switch."""
+        self.collision = enabled
+
+
+class NativePlanner:
+    """Fake the read-only planner with inspectable explicit state, commands, and failures."""
+
+    def __init__(self):
+        """Start with successful checks and expose one override for each planning step."""
+        self.calls = []
+        self.fail = set()
+        self.result_override = None
+        self.collision_result = [False, False, False]
+        self.fk_offset = (0, 0, 0, 0, 0, 0, 0)
+        self.collision_hook = lambda: None
+        self.desired = None
+
+    def init(self):
+        """Expose deferred planner startup without commanding any motion."""
+        self.calls.append(("init",))
+        return "init" not in self.fail
+
+    def inverse_kinematics_by_state(self, pose, chains, *, target_frame, reference_frame,
+                                    reference_robot_states, enable_collision_check, params):
+        """Check the exact flags and return bounded selected-arm joint positions."""
+        state = reference_robot_states
+        self.calls.append(("ik", chains, target_frame, reference_frame, state,
+                           enable_collision_check, params))
+        self.desired = pose
+        current = state.whole_body_joint[7:14] if chains == ["left_arm"] else state.whole_body_joint[14:]
+        result = {chains[0]: [position + 0.005 for position in current]}
+        if self.result_override is not None:
+            result = self.result_override
+        return "fault" if "ik" in self.fail else "ok", result
+
+    def forward_kinematics_by_state(self, frame, state, reference_frame, params):
+        """Record exactly which candidate state is used to check Cartesian error."""
+        self.calls.append(("fk", frame, state, reference_frame, params))
+        pose = [position + offset for position, offset in zip(self.desired, self.fk_offset)]
+        return "fault" if "fk" in self.fail else "ok", pose
+
+    def check_collision(self, path, enable_collision_check, params):
+        """Report all simulated collision states and optionally advance the test clock."""
+        self.calls.append(("collision", path, enable_collision_check, params))
+        self.collision_hook()
+        return "fault" if "collision" in self.fail else "ok", self.collision_result
+
+
+def fake_sdk(planner):
+    """Construct the SDK mirrors needed for planning and scoped PVT output."""
+    names = ("GroupCommand", "JointCommand", "TargetConfig", "TargetGroupTrajectory",
+             "RobotStates", "SingoriXTarget")
+    types = {name: SimpleNamespace for name in names}
+    return SimpleNamespace(**types, ControlStatus=SimpleNamespace(SUCCESS="ok"),
+                           MotionStatus=SimpleNamespace(SUCCESS="ok", FAULT="fault"),
+                           GalbotMotion=SimpleNamespace(get_instance=lambda _: planner),
+                           MachineType=SimpleNamespace(G1=0), Parameter=FakeParameter,
+                           TARGET_TYPE_CLEAR=2, TARGET_TYPE_PROVERRIDE=14,
+                           TARGET_DATA_JOINT_POSITION=1,
+                           TargetSampling=SimpleNamespace(TARGET_SAMPLING_S_CURVE_PROFILE=5))
+
+
+class IkPvtBackendTest(unittest.TestCase):
+    """Exercise collision checks and exact SDK scope with conservative simulated feedback."""
+
+    def setUp(self):
+        """Build a motion-less adapter; no SDK calls occur until deliberate input."""
+        self.robot = NativeArmRobot()
+        self.planner = NativePlanner()
+        self.sdk = fake_sdk(self.planner)
+        self.backend = arms.IkPvtBackend(self.robot, self.sdk, lambda: self.robot.ns)
+        self.now = 0
+        self.driver = arms.ArmController(
+            self.robot, self.sdk, lambda: self.now, backend_factory=lambda *_: self.backend
+        )
+
+    def move(self, arm, gripper=0.0):
+        """Apply a deliberate positive base-X arm request or optional trigger."""
+        self.driver.drive(protocol.Command(
+            1, protocol.MODE_ARM, arm, True, linear=(0.02, 0, 0), gripper=gripper
+        ), lambda: None)
+
+    def test_target_contains_only_selected_native_joint_group(self):
+        """Explicit whole-body checks culminate in one exact, bounded seven-joint group."""
+        self.assertEqual(self.robot.writes, [])
+        self.assertEqual(self.planner.calls, [])
+        samples = {name: index * 0.001 for index, name in enumerate(arms.WHOLE_BODY_NAMES)}
+        self.robot.joint_hook = samples.__getitem__
+        for arm, side in arms.SIDE_NAMES.items():
+            with self.subTest(side=side):
+                self.robot.writes.clear()
+                self.move(arm)
+                self.assertEqual(self.robot.writes[0], ("switch", f"{side}_pvt_ctrl"))
+                _, native = self.robot.writes[1]
+                group = native.target_group_trajectory_map[side]
+                self.assertEqual(list(native.target_group_trajectory_map), [side])
+                self.assertFalse(hasattr(native, "target_task_trajectory_map"))
+                self.assertEqual(group.joint_names, [f"{side}_joint{i}" for i in range(1, 8)])
+                self.assertEqual(group.target_config.target_type, 14)
+                self.assertEqual(group.target_config.target_data, 1)
+                self.assertEqual(group.target_config.target_sampling, 5)
+                cmd, = group.group_commands
+                self.assertEqual(cmd.time_from_start_s, arms.POSE_DURATION)
+                q = [joint.position for joint in cmd.joint_commands]
+                self.assertEqual(q, [samples[name] + 0.005 for name in group.joint_names])
+                self.assertEqual(self.robot.joint_names[-1], list(arms.WHOLE_BODY_NAMES))
+                _, chains, tool_frame, ref, initial, enabled, params = self.planner.calls[-3]
+                self.assertEqual((chains, tool_frame, ref), ([side], "EndEffector", "base_link"))
+                self.assertEqual(initial.base_state, list(arms.BASE_IDENTITY))
+                self.assertEqual(initial.whole_body_joint, list(samples.values()))
+                self.assertTrue(enabled)
+                self.assertTrue(params.collision)
+                self.assertFalse(params.execute or params.blocking)
+                self.assertEqual(params.timeout, 0.2)
+                _, path, checked, _ = self.planner.calls[-1]
+                self.assertTrue(checked)
+                self.assertEqual(len(path), 3)
+                for state in path:
+                    self.assertEqual(state.base_state, list(arms.BASE_IDENTITY))
+                    for index, name in enumerate(arms.WHOLE_BODY_NAMES):
+                        if name not in group.joint_names:
+                            self.assertEqual(state.whole_body_joint[index], samples[name])
+                part = arms.ARM_SLICES[arm]
+                self.assertEqual(path[2].whole_body_joint[part], q)
+                self.assertEqual(path[1].whole_body_joint[part],
+                                 [(samples[name] + goal) * 0.5
+                                  for name, goal in zip(group.joint_names, q)])
+                self.driver.stop()
+                self.assertEqual(self.robot.writes[-4], ("stop", side))
+                clear = self.robot.writes[-3][1].target_group_trajectory_map
+                self.assertEqual(list(clear), [side])
+                self.assertEqual(clear[side].target_config.target_type, 2)
+                self.assertEqual(self.robot.writes[-2], ("start", side))
+                hold = self.robot.writes[-1][1].target_group_trajectory_map[side]
+                held_joints = hold.group_commands[0].joint_commands
+                self.assertEqual([joint.position for joint in held_joints],
+                                 [samples[name] for name in group.joint_names])
+                self.assertEqual([joint.velocity for joint in held_joints], [0] * 7)
+
+    def test_resume_clears_prior_task_then_starts_same_group(self):
+        """A released arm restarts only after its previous target received scoped cleanup."""
+        self.move(protocol.ARM_LEFT)
+        self.driver.stop()
+        self.move(protocol.ARM_LEFT)
+        self.assertEqual([event[0] for event in self.robot.writes],
+                         ["switch", "pose", "stop", "clear", "start", "pose", "pose"])
+        self.assertEqual(self.robot.writes[-3], ("start", "left_arm"))
+
+    def test_management_deadline_expires_before_target_publish(self):
+        """A switch that consumes the source-time budget can only lead to hold and CLEAR."""
+        self.robot.switch_hook = lambda: setattr(self, "now", protocol.COMMAND_TIMEOUT_NS)
+
+        def verify_current():
+            """Use a controlled elapsed clock to enforce the original input deadline."""
+            if self.now >= protocol.COMMAND_TIMEOUT_NS:
+                raise RuntimeError("expired")
+
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True,
+                               linear=(0.02, 0, 0))
+        with self.assertRaisesRegex(RuntimeError, "expired"):
+            self.driver.drive(cmd, verify_current)
+        self.driver.stop()
+        self.assertEqual([event[0] for event in self.robot.writes],
+                         ["switch", "stop", "clear", "start", "pose"])
+
+    def test_bad_feedback_stops_before_switch_and_rejected_target_is_never_sent(self):
+        """Old, out-of-bound, or implausible feedback is rejected without commands."""
+        invalid = (
+            ("position", 4.0),
+            ("transform_age", protocol.COMMAND_TIMEOUT_NS),
+            ("joint_age", protocol.COMMAND_TIMEOUT_NS),
+            ("pose", (1.2, 0, 0.9, 0, 0, 0, 1)),
+        )
+        for field, value in invalid:
+            with self.subTest(field=field):
+                previous = getattr(self.robot, field)
+                setattr(self.robot, field, value)
+                with self.assertRaises(RuntimeError):
+                    self.move(protocol.ARM_LEFT)
+                self.driver.stop()
+                setattr(self.robot, field, previous)
+        self.assertEqual(self.robot.writes, [])
+
+    def test_failed_switch_never_holds_or_clears_unacquired_group(self):
+        """A rejected management call gives no permission to stop pre-existing arm work."""
+        self.robot.fail = {"switch"}
+        with self.assertRaisesRegex(RuntimeError, "控制器切换"):
+            self.move(protocol.ARM_LEFT)
+        self.driver.stop()
+        self.assertEqual(self.robot.writes, [("switch", "left_arm_pvt_ctrl")])
+
+    def test_invalid_ik_and_fk_are_rejected_before_controller_ownership(self):
+        """Reject other groups, missing joints, nonfinite or large steps and wrong FK."""
+        for result in ({"right_arm": [0] * 7}, {"left_arm": [0] * 6},
+                       {"left_arm": [0] * 6 + [float("nan")]},
+                       {"left_arm": [0] * 6 + [0.021]}):
+            with self.subTest(result=result):
+                self.planner.result_override = result
+                with self.assertRaises(RuntimeError):
+                    self.move(protocol.ARM_LEFT)
+                self.driver.stop()
+        self.planner.result_override = None
+        self.planner.fk_offset = (0.001, 0, 0, 0, 0, 0, 0)
+        with self.assertRaisesRegex(RuntimeError, "正解"):
+            self.move(protocol.ARM_LEFT)
+        self.driver.stop()
+        self.assertEqual(self.robot.writes, [])
+
+    def test_unavailable_or_positive_collision_is_not_allowed(self):
+        """Fail closed for missing, malformed, or colliding sampled points."""
+        cases = (({"collision"}, [False] * 3), (set(), [False, True, False]),
+                 (set(), [False, False]))
+        for failed, collision in cases:
+            with self.subTest(collision=collision, failed=failed):
+                self.planner.fail = failed
+                self.planner.collision_result = collision
+                with self.assertRaisesRegex(RuntimeError, "碰撞"):
+                    self.move(protocol.ARM_LEFT)
+                self.driver.stop()
+        self.assertEqual(self.robot.writes, [])
+
+    def test_stale_command_during_collision_check_cannot_switch_or_send(self):
+        """Native read-only call latency cannot renew the command or claim an unowned arm."""
+        self.planner.collision_hook = lambda: setattr(self, "now", protocol.COMMAND_TIMEOUT_NS)
+
+        def verify_current():
+            """Simulate the same source deadline used before native output."""
+            if self.now >= protocol.COMMAND_TIMEOUT_NS:
+                raise RuntimeError("expired")
+
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True, linear=(0.02, 0, 0))
+        with self.assertRaisesRegex(RuntimeError, "expired"):
+            self.driver.drive(cmd, verify_current)
+        self.driver.stop()
+        self.assertEqual(self.robot.writes, [])
+
+    def test_actual_motion_during_planning_cannot_expand_joint_step(self):
+        """Stop if the candidate no longer matches latest selected or nonselected feedback."""
+        self.robot.switch_hook = lambda: setattr(self.robot, "position", -0.03)
+        with self.assertRaisesRegex(RuntimeError, "非选中关节"):
+            self.move(protocol.ARM_LEFT)
+        self.driver.stop()
+        self.assertEqual([entry[0] for entry in self.robot.writes],
+                         ["switch", "stop", "clear", "start", "pose"])
+
+    def test_path_origin_cannot_cross_the_checked_endpoint_before_publish(self):
+        """A fresh joint within 0.02 rad of the goal can still lie outside the checked path."""
+        self.planner.result_override = {"left_arm": [0.018] * 7}
+
+        def cross_target():
+            """Simulate the selected arm moving from zero past the validated joint target."""
+            self.robot.joint_hook = lambda name: 0.037 if name.startswith("left_arm") else 0.0
+
+        self.robot.switch_hook = cross_target
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "路径起点"):
+            self.move(protocol.ARM_LEFT)
+        self.assertEqual(self.robot.writes, [("switch", "left_arm_pvt_ctrl")])
+
+    def test_fk_agreement_with_intent_cannot_exceed_actual_cartesian_range(self):
+        """A small FK residual never extends the actual position or rotation ceiling."""
+        self.planner.fk_offset = (0.0004, 0, 0, 0, 0, 0, 0)
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "末端相对实测位姿"):
+            self.move(protocol.ARM_LEFT)
+        self.driver.stop()
+        extra = math.sin(math.radians(0.10) / 2)
+        self.planner.fk_offset = (0, 0, 0, extra, 0, 0, 0)
+        rotate = protocol.Command(
+            1, protocol.MODE_ARM, protocol.ARM_LEFT, True, True,
+            angular=(math.radians(5.0), 0, 0)
+        )
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "末端相对实测位姿"):
+            self.driver.drive(rotate, lambda: None)
+        self.assertEqual(self.robot.writes, [])
+
+    def test_latest_tcp_after_switch_still_bounds_the_actual_step(self):
+        """Feedback drift at controller handover cannot push a previously valid FK over its cap."""
+        original = self.robot.pose
+        self.robot.switch_hook = lambda: setattr(
+            self.robot, "pose", (original[0] - 0.0004, *original[1:])
+        )
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "末端相对实测位姿"):
+            self.move(protocol.ARM_LEFT)
+        self.assertEqual(self.robot.writes, [("switch", "left_arm_pvt_ctrl")])
+
+    def test_stop_and_clear_are_attempted_even_when_other_operation_fails(self):
+        """Attempt both cleanups, and never restart a controller after a failed group CLEAR."""
+        self.move(protocol.ARM_RIGHT)
+        for action, expected in (("stop", ["stop", "clear", "start", "pose"]),
+                                 ("clear", ["stop", "clear"])):
+            with self.subTest(action=action):
+                self.robot.writes.clear()
+                self.robot.fail = {action}
+                with self.assertRaises(RuntimeError):
+                    self.driver.stop()
+                self.assertEqual([event[0] for event in self.robot.writes], expected)
+        self.robot.fail.clear()
+        self.robot.writes.clear()
+        self.driver.stop()
+        self.assertEqual([event[0] for event in self.robot.writes],
+                         ["stop", "clear", "start", "pose"])
+
+    def test_failed_hold_write_retries_stop_and_clear(self):
+        """A failed setpoint acceptance cannot leave a restarted arm without cleanup."""
+        self.move(protocol.ARM_RIGHT)
+        self.robot.writes.clear()
+        self.robot.fail = {"pose"}
+        with self.assertRaisesRegex(RuntimeError, "实测关节保持"):
+            self.driver.stop()
+        self.assertEqual([event[0] for event in self.robot.writes],
+                         ["stop", "clear", "start", "pose", "stop", "clear"])
+
+    def test_read_only_prepare_never_touches_a_controller_or_tool(self):
+        """Motion client startup finishes before command readiness and issues zero writes."""
+        self.driver.prepare()
+        self.driver.prepare()
+        self.assertEqual(self.planner.calls, [("init",)])
+        self.assertEqual(self.robot.writes, [])
+
+    def test_ik_rechecks_one_jump_and_obeys_one_absolute_time_budget(self):
+        """A second read-only solve is allowed, with the same source deadline."""
+        self.planner.result_override = {"left_arm": [0.021] * 7}
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True, linear=(0.02, 0, 0))
+        with self.assertRaises(arms.ArmPlanRejected):
+            self.driver.drive(cmd, lambda: 0.08)
+        calls = [call for call in self.planner.calls if call[0] == "ik"]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[-1][-1].timeout, 0.08)
+        self.assertEqual(self.robot.writes, [])
+
+    def test_gripper_open_freezes_measured_width_but_closing_and_idle_preserve_grasp(self):
+        """Release freezes only our opening and does not reset existing effort or close goals."""
+        self.robot.gripper.width = 0.1
+        self.robot.gripper.effort = 100.0
+        self.driver.stop()
+        self.assertEqual(self.robot.writes, [])
+        self.robot.gripper.width = 0.05
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True, gripper=0.01)
+        self.driver.drive(cmd, lambda: None)
+        _, endpoint, target, velocity, effort, blocking = self.robot.writes[-1]
+        self.assertEqual((endpoint, velocity, effort, blocking),
+                         ("right_gripper", 0.01, arms.GRIPPER_EFFORT, False))
+        self.assertAlmostEqual(target, 0.0525)
+        self.robot.gripper.width = 0.051
+        self.robot.gripper.is_moving = True
+        self.driver.stop()
+        self.assertEqual(self.robot.writes[-1],
+                         ("grip", "right_gripper", 0.051, 0.01, arms.GRIPPER_EFFORT, False))
+        self.robot.gripper.is_moving = False
+        close = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True, gripper=-0.01)
+        self.driver.drive(close, lambda: None)
+        self.assertAlmostEqual(self.robot.writes[-1][2], 0.0485)
+        self.driver.stop()
+        self.assertEqual(len(self.robot.writes), 3)
+
+    def test_gripper_freeze_is_attempted_if_arm_hold_fails(self):
+        """A pose cleanup error cannot bypass cancellation of an outstanding jaw opening."""
+        self.move(protocol.ARM_LEFT, gripper=0.01)
+        self.robot.fail = {"stop"}
+        with self.assertRaises(RuntimeError):
+            self.driver.stop()
+        self.assertEqual([event[0] for event in self.robot.writes[-5:]],
+                         ["stop", "clear", "start", "pose", "grip"])
+        self.assertEqual(self.robot.writes[-1][1:3], ("left_gripper", 0.05))
+
+
+if __name__ == "__main__":
+    unittest.main()
