@@ -47,4 +47,11 @@
 <tr><td>收尾与发布状态</td><td>观察窗口父进程退出 0，trap 自动重启旧服务，PID 751041、NRestarts 0、enabled/active；11:45 固定接收器已回。前轮 SDK 只读预检通过。</td><td>当前 XCU 厂家评分仍未就绪，需厂家正式配套修复；双臂新版未部署，未向实机发双臂目标。双臂实物四例尚未进行、未通过，实物停车、夹持及制动待验。</td></tr>
 </tbody></table>
 <p>原始主机日志及采样不入 Git。后续应补记用户确认的断连方式与厂家恢复证据。</p></section>
+<section><h2>2026-12-03 11:52:01 — 候选复验及 USB 重枚举</h2>
+<p>依据 root 汇报追加 README、当天入口、计划、台账与本记录；保留现场故障原因和实物验收边界。</p>
+<table><thead><tr><th>对象</th><th>结果</th><th>边界与后续</th></tr></thead><tbody>
+<tr><td>候选复验</td><td><code>a1a83fa</code> 已 SSH 推送并核对远端同哈希；<code>0d88e80</code> 候选隔离 ROS 域 97 通过 64 用例、492 条命令，C++ 和 Python 退出 0。</td><td>右臂 USB 测试等待现场操作确认，未观察到右臂非零期间掉线；非实物双臂验收。</td></tr>
+<tr><td>USB 与旧服务</td><td>11:44:06 dev16 断开，11:44:20 dev17 以同一 <code>045e:028e</code> 重枚举。11:45:08 dev17 再掉线，11:45:13 先出现 <code>04b4:2412</code>，11:45:14 再出现 <code>045e:028e</code>。旧服务 11:45:13 系统自动拉起 PID 758706、NRestarts 1，11:45:16 固定 by-id 绑定、11:45:26 SDKready；读取 Joy 4 条、8 轴 11 键、间隔 44 ms 以内，发布/订阅各 1，仍 enabled。</td><td>第一轮物理关手柄或拔 USB 无法判定；实际底盘动作未验。</td></tr>
+<tr><td>厂家模式状态</td><td>连续重读 3 条 XCU 工作模式状态仍 <code>ready=False</code>；未发新模式请求或臂控制。</td><td>双臂新版未部署；等待厂家正式配套修复及实物验收。工单保留 TEMP；原始现场日志和采样不入 Git。</td></tr>
+</tbody></table></section>
 </body></html>
