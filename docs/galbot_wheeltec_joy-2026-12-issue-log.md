@@ -76,3 +76,12 @@
 | 2026-12-03 10:10:44 | 真实 USB 首测观察器 QoS 与 ready 等待配置不正确 | 传感器 best-effort，C++ 干运行使用本地 ready，干运行不发布真实 SDKready | 修正外部观察器并重跑完整入口 | by-id guard、Joy/控制话题、进程组 | root 汇报：`FULL_RECEIVER_VERIFIED_TEST_EXIT=0`；Joy 26、命令 127；私有发布者 1、公共 0；4 进程且无 SDK 库、退出 0 | 仅输入入口通过，非实物运动验收 |
 | 2026-12-03 10:10:44 | 原生 MPS 发现仍失败 | 09:56:38 用户确认现场静止、无悬挂物且有人看护 | 09:56:42 暂停遥控并重启 discovery_server 8840→224450；预检失败，trap 恢复旧入口。继续维护重建 launcher：9526 按原单元 90 秒停止超时处理，新 249370 于 10:02:29 active | `discovery_server.service`、`launcher.service`；未改厂家配置或动 XCU 硬件服务 | 新 MPS 250587 于 10:02:36 启动且正确加载模型，10:02:40 因 `ABNORMAL_MODE` 主动停止 | 旧入口 active 不能证明 SDK 就绪或可操控 |
 | 2026-12-03 10:10:44 | 厂家相机启动遇锁，触发异常模式 | 另一个 SSH 会话 09:52:18 启动 `front_head_camera_capture` PID 202271，PPID 1、`session-2189.scope`，持有 `/tmp/service_sensor_capture/front_head_camera.lock` 且持续发布；厂家启动同相机遇锁退出，`hpu notify_xcu_abnormal(front_head_camera_capture, mode7)`，MPS 被降级策略移除 | 未删除活动锁、未终止未知用户进程、未绕过异常模式；已向用户询问结束独立进程并交回厂家托管 | 相机锁、HPU、厂家 MPS | 10:07 左右旧入口 enabled/active，但 SDK 初始化反复超时、NRestarts 8；`/dev/shm` 5.4/31 GiB、18%、约 26 GiB 可用 | 等用户答复，恢复厂家状态及核验旧入口 SDKready；双臂版未部署，现场持姿待验 |
+
+### 2026-12-03 11:34:38 — 相机回托管、厂家诊断与停车竞态
+
+| 时间 | 问题/现象 | 原因/判断 | 处理 | 技术手段/涉及文件 | 验证结果 | 状态/后续 |
+|---|---|---|---|---|---|---|
+| 2026-12-03 11:34:38 | 相机回归厂家托管及旧入口状态变化 | 10:31:48 XCU 先报 WORKING，来源未知；helper 首次在 import 阶段退出未发请求，11:04 正式请求到 XCU 后同模式未切换 | 保留厂家托管并观察；不把 Acknowledge 当就绪 | 相机、XCU、旧遥控入口 | root 汇报：相机 PID 439924/311284，30 秒双目 +544/+537，厂家 state 三项 RUNNING；旧入口 11:08 获 SDKready、真实 Joy 4 条、8 轴 11 键 18 ms；11:34 左右 enabled/active、PID 519832、NRestarts 0，固定路径存在 | 底盘实物动作未验；新版未部署，未发实机 PVT 或夹爪写入 |
+| 2026-12-03 11:34:38 | 当前模式未就绪，诊断缺少策略结果 | 官方只读 WORKING_MODE、关节 No errors、MissionManager Process is Ready、急停 false，但 is_current_mode_ready=false；当前 diagnose 线程只合入 metrics，mission_manager 同时要求模式主策略 score >30 | 向厂家核对策略生产者、签名兼容包和正规恢复方式；未替换部件或发布诊断 | diagnose、evaluation_result、mission_manager、厂家 release | 厂家完整日志为 3559 次发布、均有 metrics、含 mode_results 的发布为 0 次；安装件与 release 逐字节一致，清单 2.3.0、程序自报 3.0.0、MD5 相同，未发现策略资源或补丁 | `/userdata` 97% 磁盘告警和 gateway 缺 date 的因果未确认；11:26–11:33 `/dev/shm` 16/31 GiB、52%，继续观察 |
+| 2026-12-03 11:34:38 | P1：松 LB 已入队时旧目标仍可能发送 | 独立复现旧 0.02 秒命令先执行 `switch → 非零 PVT → stop/clear/hold` | 修复停车屏障并等待补丁证据 | SDK 控制队列、停机路径 | 已复现，修复进行中 | 不得报通过；未向实机发送 PVT 或夹爪写入 |
+| 2026-12-03 11:34:38 | 无线保留旧状态可出现 20 秒静默 | 已复现静默场景；真实无线故障与接收器行为仍待现场确认 | 后续无运动真实 USB 观察及现场无线验证 | 手柄接收与输入状态 | 软件复现不等于现场验证 | 待结果；旧底盘实际运动和制动另验 |

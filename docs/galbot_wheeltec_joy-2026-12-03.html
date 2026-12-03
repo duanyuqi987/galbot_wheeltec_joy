@@ -30,4 +30,13 @@
 <tr><td>当前入口与空间</td><td>10:07 左右旧入口 enabled/active，但 SDK 初始化反复超时、NRestarts 8；<code>/dev/shm</code> 5.4/31 GiB、使用 18%、约 26 GiB 可用。</td><td>不能认定旧遥控当前可操控；双臂新版本未部署。待用户决定相机处理，恢复厂家健康状态，核验 SDK 就绪，再进行现场持姿及部署验收。</td></tr>
 </tbody></table>
 <p>原始主机日志与采样不入 Git。实物抓放、负载、制动和工具 TCP 标定仍待验证。</p></section>
+<section><h2>2026-12-03 11:34:38 — 相机回托管、厂家诊断及停车竞态</h2>
+<p>本次依据 root 汇报追加 <code>README.md</code>、当天入口、计划、月度台账与本记录；目的是更新当前可观察状态、保留厂家诊断边界和未解决安全问题。</p>
+<table><thead><tr><th>对象</th><th>事实</th><th>边界与后续</th></tr></thead><tbody>
+<tr><td>相机与模式</td><td>前头相机已回厂家托管，新 PID 439924/311284；30 秒双目图像分别 +544/+537，厂家 state 三项 RUNNING。10:31:48 XCU 先报 WORKING、来源未知；模式切换 helper 首次在 import 阶段退出、未发请求，11:04 正式请求到 XCU 后同模式未切换。</td><td>Acknowledge 不等于就绪；不把模式来源归因于 helper。</td></tr>
+<tr><td>旧遥控与共享内存</td><td>旧入口 11:08 唤醒并获得 SDKready，收到真实 Joy 4 条，8 轴 11 键、18 ms；11:34 左右 enabled/active、PID 519832、NRestarts 0、固定 Flydigi 路径存在。11:26–11:33 <code>/dev/shm</code> 16/31 GiB、52%。</td><td>实际底盘动作未验；继续观察共享内存。双臂新版未部署，未向实机发送任何 PVT 目标或夹爪写入。</td></tr>
+<tr><td>厂家诊断</td><td>官方只读 WORKING_MODE、关节 errors No errors、MissionManager Process is Ready、XCU 急停 false，但 <code>is_current_mode_ready=false</code>。厂家完整日志表明唯一 diagnose 发布者发布 3559 次，均有 metrics、含 mode_results 的发布为 0 次；非网络抓包。当前 diagnose 线程只构造并合入监控指标，mission_manager 还要求本模式主策略 <code>StrategyEvaluation.score &gt; 30</code>。安装件与同一厂家 release 逐字节一致；清单 diagnose 2.3.0、程序自报 3.0.0，MD5 相同，未发现策略资源或补丁。</td><td>请求厂家确认策略生产者、签名兼容包及正规恢复方式。<code>/userdata</code> 97% 磁盘告警及 gateway 缺 date 与诊断缺失的因果未确认；未替换部件或发布诊断。</td></tr>
+<tr><td>P1 停车竞态与无线静默</td><td>独立复现：旧 0.02 秒命令遇已入队松 LB，仍可能出现 <code>switch → 非零 PVT → stop/clear/hold</code>；另复现无线保留状态下 20 秒静默。</td><td>停车修复进行中，不能报通过；无线实际故障仍待现场测试。后续追加停机补丁及无运动真实 USB 观察结果。</td></tr>
+</tbody></table>
+<p>原始主机日志与采样不入 Git。旧底盘实际动作、双臂持姿、夹爪、负载和制动均需另行现场验收。</p></section>
 </body></html>

@@ -39,3 +39,10 @@
 - 09:56:38 用户确认现场静止、无悬挂物、有人看护可维护。root 暂停遥控，09:56:42 重启 `discovery_server.service`（8840→224450），MPS 预检仍失败，trap 恢复旧遥控入口。继续维护重建厂家 `launcher.service`：9526 按原单元 90 秒停止超时处理后，10:02:29 新 PID 249370 active；未改厂家配置、未动 XCU 硬件服务。
 - 新 MPS 250587 于 10:02:36 启动并正确载入模型，10:02:40 因厂家 `ABNORMAL_MODE` 主动停止。另一个 SSH 会话于 09:52:18 启动的 `front_head_camera_capture` PID 202271（PPID 1、`session-2189.scope`）持有相机锁并持续发布；厂家启动同相机遇锁退出，引发 `hpu notify_xcu_abnormal(front_head_camera_capture, mode7)`，MPS 被降级策略移除。root 未删除活动锁、未终止未知用户进程、未绕过异常模式，等待用户对结束该独立相机并交回厂家托管的答复。
 - 10:07 左右旧入口 enabled/active，但 SDK 初始化反复超时、NRestarts 8，不能认定可操控。`/dev/shm` 5.4/31 GiB、18%、约 26 GiB 可用；双臂新版本尚未部署。待用户决定相机处理，恢复厂家健康状态并核验旧入口 SDK 就绪，再进行现场持姿及部署验收。
+
+## 相机恢复、厂家诊断与未解决问题（2026-12-03 11:34:38）
+
+- root 汇报：前头相机已回厂家托管，PID 439924/311284；30 秒双目分别新增 544/537 帧，厂家 state 三项 RUNNING。10:31:48 XCU 先报 `WORKING`、来源未知；切换 helper 首次 import 退出未发请求，11:04 正式请求到 XCU 后同模式未切换，Acknowledge 不能视为就绪。
+- 旧入口 11:08 获 SDKready 并收到真实 Joy 4 条（8 轴、11 键、18 ms），保持 enabled/active；11:34 左右 PID 519832、NRestarts 0、固定 Flydigi 路径存在。底盘实物动作未验；11:26–11:33 `/dev/shm` 16/31 GiB、52%，继续观察。新版未部署，未发送实机 PVT 目标或夹爪写入。
+- 厂家完整日志为 3559 次 diagnose 发布且均有 metrics、含 mode_results 的发布为 0 次，不是网络抓包 3559 条。XCU 官方只读为 WORKING_MODE、关节 errors 为 No errors、MissionManager Process is Ready、急停 false，但当前模式 is_current_mode_ready=false；现有 diagnose 线程仅合入监控指标，mission_manager 还要求本模式主策略 score >30。安装件与厂家 release 逐字节一致；版本清单 2.3.0、程序自报 3.0.0，MD5 相同，未发现策略资源或补丁。磁盘告警及 gateway 缺 date 与此因果未明，待厂商确认策略生产者、签名兼容包或正规恢复方式。
+- 独立复现 P1：旧 0.02 秒命令遇已入队松 LB 仍可能按 `switch → 非零 PVT → stop/clear/hold` 执行；修复进行中，不能将停车屏障记为通过。无线保留状态造成 20 秒静默已复现，实际无线故障场景待现场测试。待停机补丁与无运动真实 USB 观察证据，再继续现场验收与部署。
