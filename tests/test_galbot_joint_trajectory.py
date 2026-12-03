@@ -51,6 +51,24 @@ class JointTrajectoryTest(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 motion.joint_trajectory(None, *args)
 
+    def test_hold_and_clear_match_native_batch_target_priority(self):
+        """Both overrides use the native batch priority in their exact group descriptor."""
+        sdk = SimpleNamespace(
+            TargetConfig=lambda: SimpleNamespace(target_priority=0), GroupCommand=SimpleNamespace,
+            JointCommand=SimpleNamespace, TargetGroupTrajectory=SimpleNamespace,
+            SingoriXTarget=SimpleNamespace, TARGET_TYPE_PROVERRIDE=14, TARGET_TYPE_CLEAR=2,
+            TARGET_DATA_JOINT_POSITION=1, TargetSampling=SimpleNamespace(TARGET_SAMPLING_DIRECT_PASS=1),
+        )
+        group = "head"
+        targets = (motion.pvt_hold_target(sdk, group, ("head_joint1", "head_joint2"), (0.1, 0.2)),
+                   motion.pvt_clear_target(sdk, group))
+        for target, target_type in zip(targets, (14, 2)):
+            with self.subTest(target_type=target_type):
+                groups = target.target_group_trajectory_map
+                self.assertEqual(tuple(groups), (group,))
+                config = groups[group].target_config
+                self.assertEqual((config.target_type, config.target_priority), (target_type, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

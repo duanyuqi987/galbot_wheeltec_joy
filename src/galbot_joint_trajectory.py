@@ -7,6 +7,8 @@ POINT_SPACING_S = 0.008
 POINT_COUNT = 25
 TRAJECTORY_NS = 200_000_000
 STATUS_GRACE_NS = 150_000_000
+# Match the native set_joint_commands_batch encoder when overriding its queued targets.
+BATCH_TARGET_PRIORITY = 1
 
 
 def _check_positions(names, positions):
@@ -58,6 +60,7 @@ def pvt_hold_target(sdk, group, names, positions):
     _check_positions(names, positions)
     config = sdk.TargetConfig()
     config.target_type = sdk.TARGET_TYPE_PROVERRIDE
+    config.target_priority = BATCH_TARGET_PRIORITY
     config.target_data = sdk.TARGET_DATA_JOINT_POSITION
     config.target_sampling = sdk.TargetSampling.TARGET_SAMPLING_DIRECT_PASS
     command = sdk.GroupCommand()
@@ -80,6 +83,7 @@ def pvt_clear_target(sdk, group):
     """Clear only the failed PVT group's queued goals."""
     config = sdk.TargetConfig()
     config.target_type = sdk.TARGET_TYPE_CLEAR
+    config.target_priority = BATCH_TARGET_PRIORITY
     trajectory = sdk.TargetGroupTrajectory()
     trajectory.target_config = config
     return _group_target(sdk, group, trajectory)
