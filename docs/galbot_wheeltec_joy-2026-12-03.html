@@ -63,4 +63,9 @@
 </tbody></table></section>
 <section><h2>2026-12-03 12:12:49 — 后续只读状态</h2>
 <p>root 于 12:11:50 后只读观察：12:10:39 固定接收器路径消失，systemd 自动拉起旧服务 PID 943044、NRestarts 2；12:11:00 SDK 就绪并在 USB 缺席时等待。实际工作区仍为 <code>waist-20261202</code>，服务 enabled/active；新鲜 3 帧厂家状态仍为 <code>WORKING_MODE</code> 且 <code>ready=False</code>。本次无服务或控制写入，SSH 已退出；此前 PID 758706 为历史观察，SDK 就绪不等于厂家模式评分就绪。</p></section>
+<section><h2>2026-12-03 16:24:16 — 另一台 G1 无 ROS 底盘入口</h2>
+<p>root 汇报：不同实体 <code>.191</code> 为 GBS rc68、aarch64/Ubuntu 20.04.6、CPython 3.8.10，使用厂家原有 SDK 1.10.0、无 ROS；飞智 Dune Fox/xpad 的 USB 事件和 LB/左杆已只读定位，SDK 只读预检通过，未下发非零执行。</p>
+<p>源码集成 <code>26c4d5c3</code>，开发树 112 项中 100 通过、12 项 Linux 专属跳过，git diff --check 通过。阶段包 SHA-256 <code>fa3adc0d0a851d09fa3dc5d83999676816caea043938c77a7a2e22765729f2b6</code>；后续修改后以最终包及摘要为准。</p>
+<p>涉及 <code>scripts/build_galbot_runtime.py</code>、<code>systemd/galbot-joy-runtime.*</code>、<code>src/galbot_base_runtime.py</code>、README、日入口和月台账。原因是目标无 ROS 且不放项目源码；由开发端 CPython 3.8 打包字节码、运行配置与清单，复用目标配套 SDK，仅开放底盘前后及转向。</p>
+<p>目标安全干运行、实际底盘动作、断连停车、开机自启和制动距离待后续验证；本阶段不宣称实物通过。</p></section>
 </body></html>

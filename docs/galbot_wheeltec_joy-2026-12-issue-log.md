@@ -115,3 +115,9 @@
 | 时间 | 现象及结果 | 边界 |
 |---|---|---|
 | 2026-12-03 12:12:49 | root 于 12:11:50 后只读观察：12:10:39 固定接收器路径消失，systemd 自动拉起旧服务 PID 943044、NRestarts 2；12:11:00 SDK 就绪并在 USB 缺席时等待；实际工作区 `waist-20261202`，服务 enabled/active；新鲜 3 帧厂家状态为 `WORKING_MODE` 且 `ready=False` | 无服务或控制写入，SSH 已退出；此前 PID 758706 是历史观察，SDK 就绪不等于厂家模式评分就绪 |
+
+### 2026-12-03 16:24:16 — 另一台 G1 无 ROS 底盘交付入口
+
+| 时间 | 现象与目标 | 处理及涉及文件 | 验证结果 | 状态/后续 |
+|---|---|---|---|---|
+| 2026-12-03 16:24:16 | 不同实体 `.191` 无 ROS，要求底盘先打通且机器人不放项目源码 | 开发端 CPython 3.8 编译 `.pyc`、systemd 配置和 SHA 清单；仅底盘前后/转向，关闭腰臂；`scripts/build_galbot_runtime.py`、`systemd/galbot-joy-runtime.*`、`src/galbot_base_runtime.py`、README | root 汇报：GBS rc68、aarch64/Ubuntu 20.04.6、CPython 3.8.10、厂家 SDK 1.10.0；Dune Fox/xpad 事件及 LB/左杆已只读定位，SDK 只读预检通过、未发非零；源码集成 `26c4d5c3`，开发树 112 项中 100 通过/12 Linux 专属跳过，diff check 通过 | 阶段包 SHA-256 `fa3adc0d0a851d09fa3dc5d83999676816caea043938c77a7a2e22765729f2b6`；后续以最终包为准。目标安全干运行、实物运动、断连停车、自启和制动待验 |

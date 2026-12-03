@@ -1,5 +1,7 @@
 # 银河 G1 手柄遥控
 
+目标机器人仅需底盘时，优先使用[无 ROS 底盘运行包](#无-ros-底盘运行包优先用于目标机器人)。下方双臂按键说明适用于另一套 ROS 遥控入口，不适用于该底盘包。
+
 ## 日常使用
 
 > 状态（2026-12-03 11:45 后现场观察）：旧 `waist-20261202` 服务保持 enabled，接收器已重新绑定并获得 SDKready，实际底盘动作尚未验证。双臂新版未部署，厂家当前模式评分仍未就绪，实物双臂验收尚未进行。停车竞态修复已通过软件复验；下文双臂操作说明适用于新版本。
@@ -56,7 +58,93 @@ LB、RB 是位于 LT、RT 扳机上方的左、右肩键。开机进入底盘模
 
 输入断流时运动请求全零、使能为 false，原选臂仍可显示，不能把显示选臂理解为已使能；恢复输入后须先松开两个肩键和扳机、让双杆回中。识别到新接收器时才清除选臂，需重新选择。USB 接收器拔出后服务继续等待，无总等待时限；插回后自动核对固定身份并读取初始状态。若无线链路故障但接收器仍在线并持续保留旧值，不能仅凭设备在线判断链路健康。
 
-## 构建和安装开机服务
+## 无 ROS 底盘运行包：优先用于目标机器人
+
+另一台 G1 的底盘入口使用开发端生成的 CPython 3.8 字节码包。目标机器人无需 ROS 或本项目源码，仅安装包中的 `.pyc`、systemd 配置、版本及校验清单，并使用机器原有配套 SDK。字节码并非加密或保密机制。本入口仅控制底盘前后与转向，禁用机械臂后端，不提供腰部、升降、双臂或夹爪操作。旧版 ROS 源码工作区流程见下一节，适用于开发和调试。
+
+### 开发端打包和传递
+
+在含源码的开发环境使用 **CPython 3.8**（与目标机器主次版本一致）：
+
+```bash
+cd /path/to/galbot_wheeltec_joy
+python3.8 scripts/build_galbot_runtime.py --version "$(git rev-parse HEAD)" --output /tmp/galbot-base-runtime.tar.gz
+sha256sum /tmp/galbot-base-runtime.tar.gz
+tar -tzf /tmp/galbot-base-runtime.tar.gz
+```
+
+把归档传到目标机器，并通过可信渠道携带开发端输出的 SHA-256；目标机先核对归档摘要，再解压并执行包内 `SHA256SUMS` 校验。版本号、接收器标识和归档位置按实际情况替换。应使用最终验收通过的包，不能用旧包摘要代替新包校验。
+
+### 目标机安装与核对
+
+目标需有 CPython 3.8、`galbot` 用户、`input` 组及与机器匹配的厂家 SDK；使用固定 `/dev/input/by-id/*-event-joystick` 和对应设备名。以下假设包已传到 `/tmp/galbot-base-runtime.tar.gz`，在目标机由维护人员执行。若已有同名 `galbot-joy.service`，先记录其 enabled/active 状态、当前 unit、环境配置及 `/opt/galbot-joy/current` 指向，备份现有文件；安装会切换同名服务。确认安全后停止旧服务，完成后按原运行状态恢复。
+
+```bash
+# 对照开发端记录的完整包 SHA-256，再继续。
+sha256sum /tmp/galbot-base-runtime.tar.gz
+/usr/bin/python3 --version
+id galbot
+ls -l /dev/input/by-id/
+
+# 版本目录必须是此前不存在的新目录，不覆盖现有版本。
+version=REPLACE_WITH_RELEASE_VERSION
+release="/opt/galbot-joy/releases/$version"
+sudo mkdir -p /opt/galbot-joy/releases
+sudo mkdir "$release" && sudo tar -xzf /tmp/galbot-base-runtime.tar.gz -C "$release" && \
+  (cd "$release" && sha256sum -c SHA256SUMS)
+```
+
+只有校验全部通过才继续。先保存原 enabled/active 状态、unit、配置和原 `current` 指向，再停止旧服务。使用 `systemctl cat galbot-joy.service` 确认是否存在其他位置的 unit 或 drop-in，并一并保存。`/opt/galbot-joy/current` 须是符号链接或不存在；若是实际目录，先由维护人员处理，勿直接覆盖。以下示例把本机已有文件备份到新的时间戳目录；备份路径应记录下来。若任一步失败，停止安装并恢复原状态。
+
+```bash
+backup_dir="/var/backups/galbot-joy-$(date +%Y%m%d-%H%M%S)"
+sudo mkdir "$backup_dir"
+systemctl is-enabled galbot-joy.service | sudo tee "$backup_dir/enabled.txt"
+systemctl is-active galbot-joy.service | sudo tee "$backup_dir/active.txt"
+readlink /opt/galbot-joy/current | sudo tee "$backup_dir/current.txt"
+if [ -f /etc/systemd/system/galbot-joy.service ]; then
+  sudo cp -a /etc/systemd/system/galbot-joy.service "$backup_dir/galbot-joy.service"
+fi
+if [ -f /etc/default/galbot-joy ]; then
+  sudo cp -a /etc/default/galbot-joy "$backup_dir/galbot-joy.default"
+fi
+if systemctl cat galbot-joy.service >/dev/null 2>&1; then
+  sudo systemctl stop galbot-joy.service
+fi
+sudo install -m 0644 "$release/systemd/galbot-joy.service" /etc/systemd/system/galbot-joy.service
+sudo install -m 0644 "$release/systemd/galbot-joy.default" /etc/default/galbot-joy
+sudoedit /etc/default/galbot-joy
+sudo ln -sfn "$release" /opt/galbot-joy/current
+sudo systemctl daemon-reload
+sudo systemd-analyze verify /etc/systemd/system/galbot-joy.service
+```
+
+将 `GALBOT_JOY_DEVICE_PATH` 中的 `REPLACE_ME` 改成本机实际 by-id 标识，核对 `GALBOT_JOY_DEVICE_NAME` 与设备名称；确认 `GALBOT_SDK_DIR=/data/galbot/lib` 对应该机器配套 SDK，`GALBOT_JOY_ARM_BACKEND=disabled`。`GALBOT_JOY_V_LINEAR`、`GALBOT_JOY_V_ANGULAR` 默认分别为 0.35 m/s、0.20 rad/s，可在允许范围内降低。不要把另一台设备的 by-id 或 SDK 目录直接当作本机事实。
+
+确认现场安全、接收器配对，松开 LB 并将左摇杆回中后，按原服务状态启动；需开机自启时启用：
+
+```bash
+sudo systemctl enable galbot-joy.service
+sudo systemctl start galbot-joy.service
+systemctl status galbot-joy.service
+journalctl -u galbot-joy.service -n 100 --no-pager
+journalctl -u galbot-joy.service -f
+```
+
+检查日志中的 SDK 就绪、接收器连接和输入就绪；没有接收器时服务持续等待。按住 LB 操作左摇杆前后或左右，松开 LB 停止；重新连接后须重新松 LB 并回中。无 SDK 干运行可在停用真实入口并记录其原状态后执行。下面将路径替换为本机实际 by-id，并在结束或中断后按原状态重新启动真实入口：
+
+```bash
+sudo -u galbot env \
+  GALBOT_JOY_DEVICE_PATH=/dev/input/by-id/REPLACE_WITH_ACTUAL_EVENT_JOYSTICK \
+  GALBOT_JOY_DEVICE_NAME="Microsoft X-Box360 pad" \
+  /usr/bin/python3 -E -s -B -u /opt/galbot-joy/current/lib/galbot_base_runtime.pyc --dry-run
+```
+
+干运行只输出速度，不加载 SDK，不验证实物运动。
+
+需要回退时先 `sudo systemctl stop galbot-joy.service`，将 `current` 恢复到已记录的旧版本指向，恢复备份的旧 unit 和环境配置，执行 `sudo systemctl daemon-reload`；按安装前的 enabled/active 状态恢复并检查日志。若安装前没有服务，停用新服务并保留包供排查。手动 `stop` 不会自动恢复，须明确 `start`。实际底盘运动、断联停车和制动距离必须在现场验收，SDK 或系统卡死及断电时软件无法保证物理停车。
+
+## ROS 源码开发与调试
 
 把仓库放在 ROS 2 Foxy 工作区的 `src` 下。以下以 `~/galbot_joy_ws` 为例，需安装 `colcon` 和 `ros-foxy-joy`：
 
