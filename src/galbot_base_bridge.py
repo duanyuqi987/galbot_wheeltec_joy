@@ -74,6 +74,7 @@ class SdkSession:
         self._stop_needed = False
         self._torso = None
         self._arms = None
+        self.accepted_arm = None
 
     def connect(self):
         """启动 SDK，初始化失败交给调用者统一清理并退出。"""
@@ -97,6 +98,7 @@ class SdkSession:
     def apply(self, command, sent_ns, check_pending=lambda: None):
         """Route ARM only after stopping body controls; BASE never sends an arm target."""
         if command.mode != MODE_ARM:
+            self.accepted_arm = None
             self._arms.stop()
             return self.drive(command.body, sent_ns)
         self._stop_base()
@@ -110,6 +112,9 @@ class SdkSession:
             return self._require_current(sent_ns)
 
         self._arms.drive(command, verify_current)
+        # Later accepted commands can retain or add active components. Any release or
+        # reversal of a previous component must pass through scoped stop first.
+        self.accepted_arm = command if command.moving else None
         return True
 
     def drive(self, command, sent_ns):
@@ -147,6 +152,7 @@ class SdkSession:
 
     def stop(self):
         """Always attempt base, leg and owned arm cleanup independently."""
+        self.accepted_arm = None
         if self._torso is None:
             return
         errors = []
@@ -211,9 +217,9 @@ def queued_packets(connection, capacity):
         connection.settimeout(WATCHDOG_PERIOD)
 
 
-def newest_command(connection, first_packet, ready_ns, previous=None, buffered=()):
-    """Process already read packets and new arrivals with the same cancellation barriers."""
-    batch = PacketBatch(previous)
+def newest_command(connection, first_packet, ready_ns, previous=None, buffered=(), active_arm=None):
+    """Coalesce ready packets and report a latched stop against the last accepted arm vector."""
+    batch = PacketBatch(previous, active_arm)
     packets = [first_packet, *buffered]
     if packets[-1]:
         packets.extend(queued_packets(connection, COMMAND_BATCH_LIMIT - len(packets)))
@@ -223,14 +229,14 @@ def newest_command(connection, first_packet, ready_ns, previous=None, buffered=(
         sample_ns, command, live = unpack(packet)
         if not live or sample_ns >= ready_ns:
             batch.add(sample_ns, command, live)
-    return batch.result()
+    latest = batch.result()
+    return (*latest, batch.arm_revoked) if latest is not None else None
 
 
-def check_arm_queue(connection, buffered, scan, ready_ns, original):
+def check_arm_queue(connection, buffered, scan, ready_ns):
     """Preserve pending packet order and refuse to finish work revoked by any later packet."""
     packets = queued_packets(connection, COMMAND_BATCH_LIMIT - len(buffered))
     buffered.extend(packets)
-    interrupted = False
     for packet in packets:
         if not packet:
             raise ArmCommandInterrupted()
@@ -238,11 +244,7 @@ def check_arm_queue(connection, buffered, scan, ready_ns, original):
         if live and sample_ns < ready_ns:
             continue
         scan.add(sample_ns, command, live)
-        if (not live or not command.enabled or command.epoch != original.epoch or
-                any(before and (not after or (before < 0) != (after < 0))
-                    for before, after in zip(original.speeds, command.speeds))):
-            interrupted = True
-    if interrupted:
+    if scan.arm_revoked:
         raise ArmCommandInterrupted()
 
 
@@ -250,9 +252,9 @@ def apply_current_motion(session, connection, command, sample_ns, ready_ns, buff
     """Install the pending-packet checkpoint only for ARM operations."""
     if command.mode != MODE_ARM:
         return session.apply(command, sample_ns)
-    scan = PacketBatch(command)
+    scan = PacketBatch(command, active_arm=command)
     return session.apply(
-        command, sample_ns, lambda: check_arm_queue(connection, buffered, scan, ready_ns, command),
+        command, sample_ns, lambda: check_arm_queue(connection, buffered, scan, ready_ns),
     )
 
 
@@ -283,17 +285,19 @@ def serve_sdk(connection, session, clock=time.monotonic_ns):
                 remaining = ()
             if not packet:
                 return
-            latest = newest_command(connection, packet, ready_ns, gate.last, remaining)
+            latest = newest_command(connection, packet, ready_ns, gate.last, remaining,
+                                    session.accepted_arm)
             suppress_motion, skip_buffered_motion = skip_buffered_motion, False
             now_ns = clock()
             check_sdk_watchdog(session, last_received_ns, last_motion_ns, now_ns)
             if latest is None:
                 continue
             last_received_ns = now_ns
-            sample_ns, command, zero_ns, live, crossed_arm_boundary = latest
+            sample_ns, command, zero_ns, live, crossed_arm_boundary, arm_revoked = latest
             boundary = gate.observe(command) or crossed_arm_boundary
             if boundary:
                 gate.armed = False
+            if boundary or arm_revoked:
                 session.stop()
                 last_motion_ns = None
                 now_ns = clock()
@@ -311,9 +315,8 @@ def serve_sdk(connection, session, clock=time.monotonic_ns):
                 rejected_arm_epoch = None
             if not gate.allow(zero_ns is not None and 0 <= now_ns - zero_ns < COMMAND_TIMEOUT_NS):
                 continue
-            # Keep genuine zero evidence for a future batch, with no movement from the batch
-            # that revoked the active command.
-            if suppress_motion:
+            # A genuine zero may authorize a later batch, after this batch has stopped.
+            if suppress_motion or boundary or arm_revoked:
                 continue
             last_motion_ns = sample_ns if command.moving else None
             if command.moving:
