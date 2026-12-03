@@ -167,6 +167,16 @@ class ArmTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             arms.gripper_target(float("nan"), 0.01, 0.0, 0.1)
 
+    def test_measured_gripper_endpoint_tolerance_keeps_command_limits(self):
+        """Quantized endpoint feedback permits inward travel and leaves outward travel saturated."""
+        self.assertAlmostEqual(arms.gripper_target(0.100001, -0.01, 0.0, 0.1), 0.0975)
+        self.assertIsNone(arms.gripper_target(0.100001, 0.01, 0.0, 0.1))
+        self.assertAlmostEqual(arms.gripper_target(-0.000001, 0.01, 0.0, 0.1), 0.0025)
+        self.assertIsNone(arms.gripper_target(-0.000001, -0.01, 0.0, 0.1))
+        for width in (0.100101, -0.000101, float("inf"), float("nan")):
+            with self.subTest(width=width), self.assertRaisesRegex(RuntimeError, "开度"):
+                arms.gripper_target(width, -0.01, 0.0, 0.1)
+
 
 class NativeArmRobot:
     """Expose the native SDK's selected-arm methods and capture exact attempted writes."""
@@ -724,6 +734,18 @@ class IkPvtBackendTest(unittest.TestCase):
         self.assertEqual([event[0] for event in self.robot.writes[-4:]],
                          ["pose", "stop", "clear", "grip"])
         self.assertEqual(self.robot.writes[-1][1:3], ("left_gripper", 0.05))
+
+    def test_gripper_release_clips_hold_to_hard_upper_command_bound(self):
+        """Releasing an opening grip freezes at the permitted endpoint despite measurement error."""
+        self.robot.gripper.width = 0.099
+        opening = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True, gripper=0.01)
+        self.driver.drive(opening, lambda: None)
+        self.robot.gripper.width = 0.100001
+        self.robot.gripper.is_moving = True
+        self.driver.stop()
+        self.driver.stop()
+        expected = ("grip", "right_gripper", 0.10, 0.01, arms.GRIPPER_EFFORT, False)
+        self.assertEqual(self.robot.writes, [expected, expected])
 
 
 if __name__ == "__main__":

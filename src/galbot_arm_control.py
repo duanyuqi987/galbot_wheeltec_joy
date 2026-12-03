@@ -34,6 +34,7 @@ ARM_LIMITS = {
 # Gross plausibility bound relative to the arm groups' parent, torso_base_link.
 MAX_TORSO_RADIUS_M = 1.0
 GRIPPER_LIMITS = (0.0, 0.10)
+GRIPPER_FEEDBACK_TOLERANCE_M = 0.0001
 GRIPPER_EFFORT = 5.0
 MOTION_TIMEOUT_S = 0.2
 # Fixed SDK G1 RobotStates order, independent of the order of joint feedback.
@@ -120,10 +121,17 @@ def checked_joint_feedback(states, limits, wall_ns):
     return positions
 
 
+def _bounded_gripper_width(width, lower, upper):
+    """Clip small endpoint measurement errors to the unchanged gripper command limits."""
+    tolerance = GRIPPER_FEEDBACK_TOLERANCE_M
+    if not math.isfinite(width) or not lower - tolerance <= width <= upper + tolerance:
+        raise RuntimeError("夹爪实测开度超出验证范围")
+    return max(lower, min(upper, width))
+
+
 def gripper_target(width, rate, lower, upper):
     """Bound each gripper target from measured aperture; do not integrate old goals."""
-    if not lower <= width <= upper:
-        raise RuntimeError("夹爪实测开度超出验证范围")
+    width = _bounded_gripper_width(width, lower, upper)
     target = max(lower, min(upper, width + rate * GRIPPER_STEP_SECONDS))
     return target if target != width else None
 
@@ -401,9 +409,9 @@ class IkPvtBackend:
             return
         goal, speed = self._opening[arm]
         tool, state = self._gripper_feedback(arm)
-        gripper_target(state.width, 0.0, *GRIPPER_LIMITS)
-        if state.is_moving or abs(state.width - goal) > 1e-6:
-            self._send_gripper(tool, state.width, speed)
+        width = _bounded_gripper_width(state.width, *GRIPPER_LIMITS)
+        if state.is_moving or abs(width - goal) > 1e-6:
+            self._send_gripper(tool, width, speed)
         del self._opening[arm]
 
 
