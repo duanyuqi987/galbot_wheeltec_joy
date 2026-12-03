@@ -175,9 +175,8 @@ def verify_order(previous, command):
         return
     if command.epoch < previous.epoch:
         raise ValueError("遥控 epoch 倒退")
-    changed_precision = command.mode == MODE_ARM and command.precision != previous.precision
-    if command.epoch == previous.epoch and (command.scope != previous.scope or changed_precision):
-        raise ValueError("遥控模式、选臂、姿态层或档位变化时必须更新 epoch")
+    if command.epoch == previous.epoch and command.scope != previous.scope:
+        raise ValueError("遥控模式、选臂或姿态层变化时必须更新 epoch")
 
 
 def _crosses_motion_epoch(previous, command):
@@ -212,21 +211,21 @@ class CommandGate:
 class PacketBatch:
     """Coalesce packets without losing cancellation, partial releases, or fresh zero evidence."""
 
-    def __init__(self, previous=None, active_arm=None):
+    def __init__(self, previous=None, active_command=None):
         """Track route order and revocations of the active arm or head command."""
         self.previous = previous
-        self._active_arm = active_arm
-        self.arm_revoked = False
+        self._active_command = active_command
+        self.scope_revoked = False
         self.latest = None
         self.zero_ns = None
         self.last_sample_ns = None
         self.stopped = None
         self.cancel = False
-        self.crossed_arm_boundary = False
+        self.crossed_scope_boundary = False
 
-    def _revokes_arm(self, command, live):
+    def _revokes_active(self, command, live):
         """Recognize a partial release or reversal before later packets can cover it."""
-        active = self._active_arm
+        active = self._active_command
         if active is None:
             return False
         return (not live or not command.enabled or command.epoch != active.epoch or
@@ -237,10 +236,10 @@ class PacketBatch:
     def add(self, sample_ns, command, live):
         """Keep cancellation across epochs, plus zero axes across compatible BASE epochs."""
         verify_order(self.previous, command)
-        self.arm_revoked = self.arm_revoked or self._revokes_arm(command, live)
+        self.scope_revoked = self.scope_revoked or self._revokes_active(command, live)
         if self.previous is not None and command.epoch != self.previous.epoch:
             if _crosses_motion_epoch(self.previous, command):
-                self.crossed_arm_boundary = True
+                self.crossed_scope_boundary = True
                 self.stopped = None
             self.zero_ns = None
         self.previous = command
@@ -264,7 +263,7 @@ class PacketBatch:
             return None
         sample_ns, command = self.latest
         if self.cancel:
-            return 0, command.stopped(), None, False, self.crossed_arm_boundary
+            return 0, command.stopped(), None, False, self.crossed_scope_boundary
         speeds = tuple(0.0 if stopped else value
                        for stopped, value in zip(self.stopped, command.speeds))
-        return sample_ns, command.with_speeds(speeds), self.zero_ns, True, self.crossed_arm_boundary
+        return sample_ns, command.with_speeds(speeds), self.zero_ns, True, self.crossed_scope_boundary

@@ -166,7 +166,7 @@ class ProtocolTest(unittest.TestCase):
         batch = protocol.PacketBatch(head, head)
         batch.add(100, replace(head, head=(-0.12, 0.08)), True)
         batch.add(101, head, True)
-        self.assertTrue(batch.arm_revoked)
+        self.assertTrue(batch.scope_revoked)
         self.assertIsNone(batch.result()[2])
         gate = protocol.CommandGate()
         gate.observe(protocol.Command())
@@ -177,11 +177,20 @@ class ProtocolTest(unittest.TestCase):
         self.assertTrue(gate.observe(replace(head, epoch=2)))
         self.assertFalse(gate.allow(False))
 
-    def test_arm_precision_cannot_change_in_place(self):
-        """A forged precision change cannot retain the current route authorization."""
-        arm = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT)
-        with self.assertRaises(ValueError):
-            protocol.verify_order(arm, replace(arm, precision=True))
+    def test_ros_arm_precision_edge_preserves_its_legacy_epoch(self):
+        """The ROS C++ producer toggles precision at neutral without increasing the epoch."""
+        vector = SimpleNamespace(x=0.0, y=0.0, z=0.0)
+        msg = SimpleNamespace(epoch=1, mode=protocol.MODE_ARM, arm=protocol.ARM_RIGHT,
+                              enabled=False, rotation_mode=False, precision=False,
+                              base_linear=0.0, waist_rate=0.0, torso_rate=0.0, base_yaw=0.0,
+                              arm_velocity=SimpleNamespace(linear=vector, angular=vector),
+                              gripper_rate=0.0)
+        normal = protocol.from_ros(msg)
+        msg.precision = True
+        fine = protocol.from_ros(msg)
+        protocol.verify_order(normal, fine)
+        self.assertEqual(fine.epoch, normal.epoch)
+        self.assertTrue(fine.precision)
 
     def test_partial_base_stop_survives_epoch_while_other_axis_continues(self):
         """A BASE shoulder edge preserves an earlier waist stop without stopping height."""

@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""将银河专用的速度话题转换为独立进程中的 G1 底盘 SDK 调用。"""
+"""Route validated Galbot teleoperation commands to an independent G1 SDK worker."""
 
 from importlib import import_module
 import os
@@ -12,9 +12,10 @@ import sys
 import time
 
 from galbot_arm_control import ArmController, ArmPlanRejected
+from galbot_head_control import HeadController
 from galbot_teleop_protocol import (
-    COMMAND_TIMEOUT_NS, MODE_ARM, PACKET, SDK_READY, Command, CommandGate, PacketBatch, from_ros,
-    pack, source_stamp_ns, unpack, verify_order,
+    COMMAND_TIMEOUT_NS, MODE_ARM, MODE_BASE, MODE_HEAD, PACKET, SDK_READY, Command, CommandGate,
+    PacketBatch, from_ros, pack, source_stamp_ns, unpack, validate, verify_order,
 )
 from galbot_torso_control import TorsoController
 
@@ -53,8 +54,8 @@ def deadline_exceeded(sample_ns, now_ns):
     return sample_ns is not None and now_ns - sample_ns >= COMMAND_TIMEOUT_NS
 
 
-class ArmCommandInterrupted(Exception):
-    """Report that pending input has revoked an arm command still being prepared."""
+class ScopedCommandInterrupted(Exception):
+    """Report queued revocation while an arm or head command is being prepared."""
 
 
 class SdkSession:
@@ -62,7 +63,7 @@ class SdkSession:
 
     def __init__(self, load_sdk, clock=time.monotonic_ns, connected=lambda: True,
                  log=print, wall_clock=time.time_ns, arm_factory=ArmController, *,
-                 torso_factory=TorsoController):
+                 torso_factory=TorsoController, head_enabled=False):
         """保存延迟加载器、手臂配置工厂及单调时钟，不调用 SDK。"""
         self._load_sdk = load_sdk
         self._clock = clock
@@ -71,12 +72,14 @@ class SdkSession:
         self._log = log
         self._arm_factory = arm_factory
         self._torso_factory = torso_factory
+        self._head_enabled = head_enabled
         self._sdk = None
         self._robot = None
         self._stop_needed = False
         self._torso = None
         self._arms = None
-        self.accepted_arm = None
+        self._head = None
+        self.accepted_scoped = None
 
     def connect(self):
         """启动 SDK，初始化失败交给调用者统一清理并退出。"""
@@ -88,6 +91,9 @@ class SdkSession:
         self._torso = self._torso_factory(self._robot, self._sdk, self._clock, self._wall_clock)
         self._arms = self._arm_factory(self._robot, self._sdk, self._clock, self._wall_clock)
         self._arms.prepare()
+        if self._head_enabled:
+            self._head = HeadController(self._robot, self._sdk, self._clock, self._wall_clock)
+            self._head.prepare()
         self._log("银河 G1 SDK 已就绪。请松开 LB 和 RB 并将双摇杆归中，再使用对应肩键操作。")
 
     def _require_current(self, sent_ns):
@@ -97,12 +103,22 @@ class SdkSession:
             raise RuntimeError("银河 SDK 发送前指令已超时或连接断开。请重启遥控入口。")
         return (COMMAND_TIMEOUT_NS - age) / 1_000_000_000
 
+    def validate_command(self, command):
+        """Reject head commands unless the SDK session was configured to control the head."""
+        if command.mode == MODE_HEAD and not self._head_enabled:
+            raise ValueError("当前 SDK 会话未启用头部遥控")
+
     def apply(self, command, sent_ns, check_pending=lambda: None):
-        """Route ARM only after stopping body controls; BASE never sends an arm target."""
-        if command.mode != MODE_ARM:
-            self.accepted_arm = None
+        """Stop other scopes before routing one validated body, arm, or head command."""
+        command = validate(command)
+        self.validate_command(command)
+        if command.mode == MODE_BASE:
+            self.accepted_scoped = None
             self._arms.stop()
+            if self._head is not None:
+                self._head.stop()
             return self.drive(command.body, sent_ns)
+
         self._stop_base()
         self._torso.stop()
         if not self._connected():
@@ -113,10 +129,16 @@ class SdkSession:
             check_pending()
             return self._require_current(sent_ns)
 
-        self._arms.drive(command, verify_current)
+        if command.mode == MODE_HEAD:
+            self._arms.stop()
+            self._head.drive(command, verify_current)
+        else:
+            if self._head is not None:
+                self._head.stop()
+            self._arms.drive(command, verify_current)
         # Later accepted commands can retain or add active components. Any release or
         # reversal of a previous component must pass through scoped stop first.
-        self.accepted_arm = command if command.moving else None
+        self.accepted_scoped = command if command.moving else None
         return True
 
     def drive(self, command, sent_ns):
@@ -153,14 +175,16 @@ class SdkSession:
             self._stop_needed = False
 
     def stop(self):
-        """Always attempt base, leg and owned arm cleanup independently."""
-        self.accepted_arm = None
+        """Always attempt base, leg, and owned arm and head cleanup independently."""
+        self.accepted_scoped = None
         if self._torso is None:
             return
         errors = []
         operations = [self._stop_base, self._torso.stop]
         if self._arms is not None:
             operations.append(self._arms.stop)
+        if self._head is not None:
+            operations.append(self._head.stop)
         for operation in operations:
             try:
                 operation()
@@ -219,10 +243,10 @@ def queued_packets(connection, capacity):
         connection.settimeout(WATCHDOG_PERIOD)
 
 
-def newest_command(connection, first_packet, ready_ns, previous=None, buffered=(), active_arm=None,
+def newest_command(connection, first_packet, ready_ns, previous=None, buffered=(), active=None,
                    *, validate_command=None):
-    """Coalesce ready packets and report a latched stop against the last accepted arm vector."""
-    batch = PacketBatch(previous, active_arm)
+    """Coalesce ready packets and report a latched stop against an accepted arm or head vector."""
+    batch = PacketBatch(previous, active)
     packets = [first_packet, *buffered]
     if packets[-1]:
         packets.extend(queued_packets(connection, COMMAND_BATCH_LIMIT - len(packets)))
@@ -235,31 +259,36 @@ def newest_command(connection, first_packet, ready_ns, previous=None, buffered=(
         if not live or sample_ns >= ready_ns:
             batch.add(sample_ns, command, live)
     latest = batch.result()
-    return (*latest, batch.arm_revoked) if latest is not None else None
+    return (*latest, batch.scope_revoked) if latest is not None else None
 
 
-def check_arm_queue(connection, buffered, scan, ready_ns):
+def check_scoped_queue(connection, buffered, scan, ready_ns, validate_command):
     """Preserve pending packet order and refuse to finish work revoked by any later packet."""
     packets = queued_packets(connection, COMMAND_BATCH_LIMIT - len(buffered))
     buffered.extend(packets)
     for packet in packets:
         if not packet:
-            raise ArmCommandInterrupted()
+            raise ScopedCommandInterrupted()
         sample_ns, command, live = unpack(packet)
+        validate_command(command)
         if live and sample_ns < ready_ns:
             continue
         scan.add(sample_ns, command, live)
-    if scan.arm_revoked:
-        raise ArmCommandInterrupted()
+    if scan.scope_revoked:
+        raise ScopedCommandInterrupted()
 
 
-def apply_current_motion(session, connection, command, sample_ns, ready_ns, buffered):
-    """Install the pending-packet checkpoint only for ARM operations."""
-    if command.mode != MODE_ARM:
+def apply_current_motion(session, connection, command, sample_ns, ready_ns, buffered,
+                         validate_command):
+    """Share pending-packet checks for both scoped arm and head operations."""
+    if command.mode == MODE_BASE:
         return session.apply(command, sample_ns)
-    scan = PacketBatch(command, active_arm=command)
+    scan = PacketBatch(command, active_command=command)
+    scan.add(sample_ns, command, True)
     return session.apply(
-        command, sample_ns, lambda: check_arm_queue(connection, buffered, scan, ready_ns),
+        command, sample_ns, lambda: check_scoped_queue(
+            connection, buffered, scan, ready_ns, validate_command,
+        ),
     )
 
 
@@ -273,6 +302,8 @@ def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=
     buffered = []
     blocked_body = ()
     skip_buffered_motion = False
+    if validate_command is None:
+        validate_command = session.validate_command
     connection.settimeout(WATCHDOG_PERIOD)
     try:
         session.connect()
@@ -293,24 +324,24 @@ def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=
             if not packet:
                 return
             latest = newest_command(connection, packet, ready_ns, gate.last, remaining,
-                                    session.accepted_arm, validate_command=validate_command)
+                                    session.accepted_scoped, validate_command=validate_command)
             suppress_motion, skip_buffered_motion = skip_buffered_motion, False
             now_ns = clock()
             check_sdk_watchdog(session, last_received_ns, last_motion_ns, now_ns)
             if latest is None:
                 continue
             last_received_ns = now_ns
-            sample_ns, command, zero_ns, live, crossed_arm_boundary, arm_revoked = latest
+            sample_ns, command, zero_ns, live, crossed_scope_boundary, scope_revoked = latest
             if blocked_body:
                 command = command.with_speeds(tuple(
                     0.0 if index in blocked_body else speed
                     for index, speed in enumerate(command.speeds)
                 ))
                 blocked_body = ()
-            boundary = gate.observe(command) or crossed_arm_boundary
+            boundary = gate.observe(command) or crossed_scope_boundary
             if boundary:
                 gate.armed = False
-            if boundary or arm_revoked:
+            if boundary or scope_revoked:
                 session.stop()
                 last_motion_ns = None
                 now_ns = clock()
@@ -329,19 +360,19 @@ def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=
             if not gate.allow(zero_ns is not None and 0 <= now_ns - zero_ns < COMMAND_TIMEOUT_NS):
                 continue
             # A genuine zero may authorize a later batch, after this batch has stopped.
-            if suppress_motion or boundary or arm_revoked:
+            if suppress_motion or boundary or scope_revoked:
                 continue
             last_motion_ns = sample_ns if command.moving else None
             if command.moving:
                 try:
-                    if apply_body is not None and command.mode != MODE_ARM:
+                    if apply_body is not None and command.mode == MODE_BASE:
                         blocked_body = apply_body(connection, command, sample_ns, ready_ns, buffered)
                         if blocked_body is None:
                             return
                     elif not apply_current_motion(session, connection, command, sample_ns,
-                                                  ready_ns, buffered):
+                                                  ready_ns, buffered, validate_command):
                         return
-                except ArmCommandInterrupted:
+                except ScopedCommandInterrupted:
                     session.stop()
                     last_motion_ns = None
                     skip_buffered_motion = True
