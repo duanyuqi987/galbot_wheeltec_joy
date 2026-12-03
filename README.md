@@ -1,6 +1,6 @@
 # 银河 G1 手柄遥控
 
-目标机器人使用[无 ROS 运行包](#无-ros-底盘运行包优先用于目标机器人)控制底盘，并可在更新包中按需启用躯干。下方双臂按键说明适用于另一套 ROS 遥控入口，不适用于该运行包。
+目标机器人优先使用[无 ROS 独立运行包](#无-ros-独立运行包优先用于目标机器人)控制底盘，并可分别启用躯干、单臂及头部。下方 ROS 入口说明保留原有行为；两种入口的头部操作不同。
 
 ## 日常使用
 
@@ -58,9 +58,9 @@ LB、RB 是位于 LT、RT 扳机上方的左、右肩键。开机进入底盘模
 
 输入断流时运动请求全零、使能为 false，原选臂仍可显示，不能把显示选臂理解为已使能；恢复输入后须先松开两个肩键和扳机、让双杆回中。识别到新接收器时才清除选臂，需重新选择。USB 接收器拔出后服务继续等待，无总等待时限；插回后自动核对固定身份并读取初始状态。若无线链路故障但接收器仍在线并持续保留旧值，不能仅凭设备在线判断链路健康。
 
-## 无 ROS 底盘运行包：优先用于目标机器人
+## 无 ROS 独立运行包：优先用于目标机器人
 
-另一台 G1 使用开发端生成的 CPython 3.8 字节码包。目标机器人无需 ROS 或本项目源码，仅安装包中的 `.pyc`、systemd 配置、版本及校验清单，并使用机器原有配套 SDK。字节码并非加密或保密机制。默认控制底盘前后与转向；包含躯干功能的更新包可明确启用腰部旋转与升降，机械臂和夹爪后端始终禁用。既有底盘包不具备躯干功能，仅设置新环境变量不能给旧包增加功能；须先安装包含该功能且已验收的更新包。旧版 ROS 源码工作区流程见下一节，适用于开发和调试。
+G1 使用开发端生成的 CPython 3.8 字节码包。源码保留在开发端；目标机器人无需 ROS 或本项目源码，包包含 8 个 `.pyc`、systemd 配置、版本及校验清单，使用机器原有配套 SDK。字节码并非加密或保密机制。默认控制底盘前后与转向；躯干、机械臂与头部分别独立开启，缺省关闭。旧包不因增加环境变量而获得新功能，须使用包含相应功能且已验收的更新包。
 
 | 操作 | 手柄输入 | 默认请求速度 |
 | --- | --- | --- |
@@ -69,7 +69,26 @@ LB、RB 是位于 LT、RT 扳机上方的左、右肩键。开机进入底盘模
 | 躯干升降（需启用） | 按住 RB，右摇杆上下 | 0.01 m/s |
 | 腰部旋转（需启用） | 按住 RB，右摇杆左右 | 0.10 rad/s |
 
-启动或重连后，左右两组各自先松开对应肩键并将对应摇杆回中，再按肩键操作。两组可同时使用；松开 LB 只停止底盘，松开 RB 只清除腰部和升降目标，摇杆对应方向回中也停止该方向。升降使用厂家三电机联动并保持上身直立，连杆运动可能带来少量水平位移。[厂家腿部高度接口说明](https://developer.galbot.com/docs/SDK/1.10.0/g1/zh/api_python_reference/#设置腿部高度set_leg_height)。腰部旋向、升降、分组停车和实际制动仍需现场验证。
+以上为 BASE 底盘/躯干模式。启动或重连后两组分别先松开对应肩键并将对应摇杆回中，再按肩键操作。两组可同时使用；松开 LB 只停止底盘，松开 RB 只清除腰部和升降目标，摇杆对应方向回中也停止该方向。升降使用厂家三电机联动并保持上身直立，连杆运动可能带来少量水平位移。[厂家腿部高度接口说明](https://developer.galbot.com/docs/SDK/1.10.0/g1/zh/api_python_reference/#设置腿部高度set_leg_height)。腰部旋向、升降、分组停车和实际制动仍需现场验证。
+
+
+### 无 ROS 机械臂与头部操作
+
+以下仅适用于包含相应功能的更新包，并须分别显式开启。先松开 LB、RB、LT、RT，让双摇杆和十字键回中，再按面键；不符合中立条件的按键不会自动补执行。Y 在 BASE 与 ARM 机械臂场景之间切换；进入 ARM 默认无选臂、普通档。X 选择左臂，B 选择右臂，再次按相同键取消选择并锁定；A 切换普通和精细档。选臂和档位只在机械臂后端开启时生效。重新连接从 BASE 开始，清除选臂并重新取得操作资格。
+
+| ARM 场景操作 | 输入 |
+| --- | --- |
+| 末端前后、左右平移 | 按住 LB，左摇杆上下、左右 |
+| 末端上下平移 | 按住 LB，右摇杆上下 |
+| 末端俯仰、偏航 | 同时按住 LB、RB，左摇杆上下、左右 |
+| 末端自身轴 roll | 同时按住 LB、RB，右摇杆左右 |
+| 开爪、合爪 | 按住 LB，分别按 LT、RT |
+
+只有选中一臂并取得资格后，LB 才使能该臂。LB 单独按住为平移层；LB、RB 同时按住为姿态层，平移为零。切层先使摇杆、扳机和十字键回中；松 LB 触发该臂停止持姿及夹爪保持。同按 LT、RT 停止开合；合爪停止保持最后握持目标，开爪停止冻结实测宽度。普通档平移、旋转、夹爪请求上限分别为 0.02 m/s、5°/s、0.01 m/s；精细档为 0.005 m/s、1°/s、0.005 m/s。控制点为厂家末端挂载点，夹指中心 TCP 偏置尚需标定；机器人和地面模型碰撞检查不代替实时环境避障。
+
+头部独立启用后，在 ARM 场景中无需选臂：先松开双肩、释放扳机并让双摇杆和十字键回中，再**单独按住 RB**，用十字键左右偏航、上下俯仰；松开 RB 停止并请求保持头部当前位置。该路径使用 `head_pvt_ctrl` 的头部关节组，偏航、俯仰请求上限分别为 0.12、0.08 rad/s。头部运动请求与臂、夹爪开合、底盘、躯干运动请求互斥：操作头部时不能按 LB 或推动摇杆/扳机；发生冲突会撤销头部操作，须释放双肩并回中，再重新取得对应操作资格。LB 与 RB 同按属于机械臂姿态层，不触发头部。仅启用头部时也可通过 Y 进入该场景。
+
+机械臂、夹爪保持、头部方向和停住后的实际姿态仍须现场验收；只读反馈、目标构造和干运行不代表实物动作通过。厂家规划未就绪时保持已验证的旧入口，不将软件请求成功当作实物抓握或制动保证。
 
 当前底盘入口在设备节点消失或读线程失效时撤销使能。若接收器仍在线并冻结了旧值，仅凭设备节点存活和摇杆事件静默无法判断无线是否失联。这样的场景需要验证所用接收器是否在失联时主动归零或撤下输入设备。 [Linux 摇杆设备文档](https://www.kernel.org/doc/html/v5.4/input/joydev/joystick-api.html)
 
@@ -130,17 +149,19 @@ sudo systemctl daemon-reload
 sudo systemd-analyze verify /etc/systemd/system/galbot-joy.service
 ```
 
-将 `GALBOT_JOY_DEVICE_PATH` 中的 `REPLACE_ME` 改成本机实际 by-id 标识，核对 `GALBOT_JOY_DEVICE_NAME` 与设备名称；确认 `GALBOT_SDK_DIR=/data/galbot/lib` 对应该机器配套 SDK，`GALBOT_JOY_ARM_BACKEND=disabled`。`GALBOT_JOY_V_LINEAR`、`GALBOT_JOY_V_ANGULAR` 默认分别为 0.35 m/s、0.20 rad/s，可在允许范围内降低。不要把另一台设备的 by-id 或 SDK 目录直接当作本机事实。
+将 `GALBOT_JOY_DEVICE_PATH` 中的 `REPLACE_ME` 改成本机实际 by-id 标识，核对 `GALBOT_JOY_DEVICE_NAME` 与设备名称；确认 `GALBOT_SDK_DIR=/data/galbot/lib` 对应该机器配套 SDK。`GALBOT_JOY_V_LINEAR`、`GALBOT_JOY_V_ANGULAR` 默认分别为 0.35 m/s、0.20 rad/s，可在允许范围内降低。不要把另一台设备的 by-id 或 SDK 目录直接当作本机事实。
 
-在支持躯干的更新包中，`GALBOT_JOY_TORSO_ENABLED` 缺省为 `0`（关闭），只接受 `0` 或 `1`。确认配置与现场条件后，要启用 RB 右杆操作，在 `/etc/default/galbot-joy` 添加或修改：
+在支持相应功能的更新包中，三个开关相互独立且默认关闭。确认版本及现场条件后，在 `/etc/default/galbot-joy` 按实际需要设置；以下示例保持全部关闭：
 
 ```bash
-GALBOT_JOY_TORSO_ENABLED=1
+GALBOT_JOY_TORSO_ENABLED=0
+GALBOT_JOY_ARM_BACKEND=disabled
+GALBOT_JOY_HEAD_ENABLED=0
 GALBOT_JOY_V_WAIST=0.10
 GALBOT_JOY_V_TORSO=0.01
 ```
 
-腰部与升降请求速度单位分别为 rad/s 和 m/s，可在允许范围内降低。修改配置后重启服务才生效；如需仅保留底盘，将 `GALBOT_JOY_TORSO_ENABLED` 设为 `0` 并重启。升级时若保留了既有环境文件，也须明确检查该设置。
+躯干和头部开关仅接受 `0` 或 `1`，要启用时分别改为 `1`；机械臂后端仅接受 `disabled` 或 `ik_pvt`，后者开启单臂及夹爪，夹爪 `GALBOT_JOY_GRIPPER_EFFORT` 最大为 5。可单独启用头部而保持机械臂 `disabled`。腰部与升降请求速度单位分别为 rad/s 和 m/s，可在允许范围内降低。修改配置后重启服务才生效；升级或回退时检查实际包版本和保留的环境文件，未验证的执行器保持关闭。
 
 确认现场安全、接收器配对，松开 LB、RB 并将左右摇杆回中后，按原服务状态启动；需开机自启时启用：
 
@@ -152,7 +173,7 @@ journalctl -u galbot-joy.service -n 100 --no-pager
 journalctl -u galbot-joy.service -f
 ```
 
-检查日志中的 SDK 就绪、接收器连接和输入就绪；没有接收器时服务持续等待。重新连接后两组分别重新松肩并回中。无 SDK 干运行前需临时停真实入口。下面示例用于支持躯干的更新包，将路径替换为本机实际 by-id；命令以 `galbot` 用户及 `input` 组运行，并在退出时恢复原先运行的服务：
+检查日志中的 SDK 就绪、接收器连接和输入就绪；没有接收器时服务持续等待。重新连接后两组分别重新松肩并回中。无 SDK 干运行前需临时停真实入口。下面示例用于支持躯干、双臂和头部的更新包，将路径替换为本机实际 by-id；命令以 `galbot` 用户及 `input` 组运行，并在退出时恢复原先运行的服务：
 
 ```bash
 (
@@ -171,13 +192,14 @@ journalctl -u galbot-joy.service -f
     GALBOT_JOY_DEVICE_PATH=/dev/input/by-id/REPLACE_WITH_ACTUAL_EVENT_JOYSTICK \
     GALBOT_JOY_DEVICE_NAME="Microsoft X-Box360 pad" \
     GALBOT_JOY_TORSO_ENABLED=1 GALBOT_JOY_V_WAIST=0.10 GALBOT_JOY_V_TORSO=0.01 \
+    GALBOT_JOY_ARM_BACKEND=ik_pvt GALBOT_JOY_HEAD_ENABLED=1 \
     /usr/bin/python3 -E -s -B -u /opt/galbot-joy/current/lib/galbot_base_runtime.pyc --dry-run
 )
 ```
 
-干运行显示底盘、腰部和升降请求，不加载 SDK、不驱动实物。若只验证底盘，将示例中的 `GALBOT_JOY_TORSO_ENABLED` 改为 `0`；检查两组操作和松肩后的输出，并确认服务恢复原状态；若终端或主机异常中断使清理未执行，手动检查并在原先运行时执行 `sudo systemctl start galbot-joy.service`。干运行不能验证实际运动、停车或制动。
+干运行显示底盘、躯干、机械臂、夹爪和头部的请求，不加载 SDK、不驱动实物。示例仅用于检查输入映射；可将相应开关设为关闭，分别验证各功能及冲突、松肩输出。确认服务恢复原状态；若终端或主机异常中断使清理未执行，手动检查并在原先运行时执行 `sudo systemctl start galbot-joy.service`。干运行不能验证实际运动、停车或制动。
 
-需要回退时先 `sudo systemctl stop galbot-joy.service`，将 `current` 恢复到已记录的旧版本指向，恢复备份的旧 unit 和环境配置，执行 `sudo systemctl daemon-reload`；按安装前的 enabled/active 状态恢复并检查日志。回退后以旧包和旧配置的实际能力为准；旧底盘包不支持躯干，即使环境中仍有 `GALBOT_JOY_TORSO_ENABLED=1` 也不会新增该功能。若安装前没有服务，停用新服务并保留包供排查。手动 `stop` 不会自动恢复，须明确 `start`。实际底盘运动、断联停车和制动距离必须在现场验收，SDK 或系统卡死及断电时软件无法保证物理停车。
+需要回退时先 `sudo systemctl stop galbot-joy.service`，将 `current` 恢复到已记录的旧版本指向，恢复备份的旧 unit 和环境配置，执行 `sudo systemctl daemon-reload`；按安装前的 enabled/active 状态恢复并检查日志。回退后以旧包和旧配置的实际能力为准；旧包不因保留新环境变量而新增躯干、机械臂或头部功能。若安装前没有服务，停用新服务并保留包供排查。手动 `stop` 不会自动恢复，须明确 `start`。实际底盘运动、断联停车和制动距离必须在现场验收，SDK 或系统卡死及断电时软件无法保证物理停车。
 
 ## ROS 源码开发与调试
 
