@@ -39,4 +39,12 @@
 <tr><td>P1 停车竞态与无线静默</td><td>独立复现：旧 0.02 秒命令遇已入队松 LB，仍可能出现 <code>switch → 非零 PVT → stop/clear/hold</code>；另复现无线保留状态下 20 秒静默。</td><td>停车修复进行中，不能报通过；无线实际故障仍待现场测试。后续追加停机补丁及无运动真实 USB 观察结果。</td></tr>
 </tbody></table>
 <p>原始主机日志与采样不入 Git。旧底盘实际动作、双臂持姿、夹爪、负载和制动均需另行现场验收。</p></section>
+<section><h2>2026-12-03 11:48:49 — 停车竞态修复与真实接收器断连</h2>
+<p>依据 root 汇报追加 <code>README.md</code>、当天入口、计划、月度台账和本记录。目的：区分软件修复、现场无运动输入观察与尚未完成的实物验收。</p>
+<table><thead><tr><th>对象</th><th>阶段结果</th><th>边界与后续</th></tr></thead><tbody>
+<tr><td>停车竞态修复</td><td><code>63de921</code>、<code>0d88e80</code> 合入 <code>0914ab5</code>，独立二审通过，<code>63c61e5</code> 增加验收门槛。候选 <code>0d88e80</code> 包 SHA-256 <code>abc968842bb7a084716c380af9ec34b3ee7ddbf925f3e7b47197aae801ef476b</code>，目标目录 <code>/home/galbot/galbot_joy_releases/arms-candidate-0d88e80</code>；Foxy 构建 75 秒，相关 CTest 4/4、Python 101 项无跳过；Windows 101 项中 89 通过、12 Linux 专属跳过。</td><td>Linux 真实 SEQPACKET 覆盖规划中/前排队停止及反向短沿：停止批不发动作，之后须真实零门禁，同向不续期；软件复验不代替实物停车。</td></tr>
+<tr><td>真实接收器断连观察</td><td>11:41:20–11:44:12 隔离域 96 干运行，一次链路启动超时后隔离 launch 自动重启；用户真实 Y/X 选左，LB 加偏杆最后请求 0.02 m/s。11:44:06 raw poll HUP、固定 js 路径缺失，约 11.34 ms 后全零、disabled、header 0，另一臂及全部 body 输出零。</td><td>物理触发是关手柄还是拔 USB 尚待用户确认；不能记作两种故障、右臂或实物动作通过。既有无 USB 65.05 秒、1272 条全零取消帧证据保留。</td></tr>
+<tr><td>收尾与发布状态</td><td>观察窗口父进程退出 0，trap 自动重启旧服务，PID 751041、NRestarts 0、enabled/active；11:45 固定接收器已回。前轮 SDK 只读预检通过。</td><td>当前 XCU 厂家评分仍未就绪，需厂家正式配套修复；双臂新版未部署，未向实机发双臂目标。双臂实物四例尚未进行、未通过，实物停车、夹持及制动待验。</td></tr>
+</tbody></table>
+<p>原始主机日志及采样不入 Git。后续应补记用户确认的断连方式与厂家恢复证据。</p></section>
 </body></html>

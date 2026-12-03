@@ -46,3 +46,10 @@
 - 旧入口 11:08 获 SDKready 并收到真实 Joy 4 条（8 轴、11 键、18 ms），保持 enabled/active；11:34 左右 PID 519832、NRestarts 0、固定 Flydigi 路径存在。底盘实物动作未验；11:26–11:33 `/dev/shm` 16/31 GiB、52%，继续观察。新版未部署，未发送实机 PVT 目标或夹爪写入。
 - 厂家完整日志为 3559 次 diagnose 发布且均有 metrics、含 mode_results 的发布为 0 次，不是网络抓包 3559 条。XCU 官方只读为 WORKING_MODE、关节 errors 为 No errors、MissionManager Process is Ready、急停 false，但当前模式 is_current_mode_ready=false；现有 diagnose 线程仅合入监控指标，mission_manager 还要求本模式主策略 score >30。安装件与厂家 release 逐字节一致；版本清单 2.3.0、程序自报 3.0.0，MD5 相同，未发现策略资源或补丁。磁盘告警及 gateway 缺 date 与此因果未明，待厂商确认策略生产者、签名兼容包或正规恢复方式。
 - 独立复现 P1：旧 0.02 秒命令遇已入队松 LB 仍可能按 `switch → 非零 PVT → stop/clear/hold` 执行；修复进行中，不能将停车屏障记为通过。无线保留状态造成 20 秒静默已复现，实际无线故障场景待现场测试。待停机补丁与无运动真实 USB 观察证据，再继续现场验收与部署。
+
+## 停车修复和真实接收器断连观察（2026-12-03 11:48:49）
+
+- root 汇报：`63de921`、`0d88e80` 停车竞态修复合入 `0914ab5`，独立二审通过，`63c61e5` 增加验收门槛。候选 `0d88e80` 包 SHA-256 `abc968842bb7a084716c380af9ec34b3ee7ddbf925f3e7b47197aae801ef476b`，目标 `/home/galbot/galbot_joy_releases/arms-candidate-0d88e80`；Foxy 构建 75 秒，相关 CTest 4/4、Python 101 项无跳过；Windows 101 项中 89 通过、12 项 Linux 专属跳过。
+- Linux 真实 SEQPACKET 测试覆盖规划中/规划前排队停止及反向短沿：停止批不发动作，后续须真实零值门禁，同向不续期。软件复验不能代替现场实物停车或制动。
+- 11:41:20–11:44:12 隔离域 96 真实手柄干运行：一次链路超时后隔离 launch 自动重启；真实 Y/X 选择左臂，LB 加偏杆最后请求 0.02 m/s。11:44:06 raw poll HUP 且固定 js 路径缺失，约 11.34 ms 后全零、disabled、header 0，另一臂及 body 全零。物理触发是关手柄或拔 USB 尚待用户确认；不能记为两种故障、右臂或实物动作通过。无 USB 65.05 秒、1272 条全零取消帧的既有证据保留。
+- 窗口父进程退出 0，trap 恢复旧服务 PID 751041、NRestarts 0、enabled/active；11:45 固定接收器已回。前轮 SDK 只读预检通过，但当前厂家 XCU 评分未就绪，需正式配套修复；新版未部署、未发实机双臂目标。双臂实物四例尚未进行、未通过，待厂商恢复、用户确认断连方式后再按门槛验收。
