@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>银河 G1 双臂遥控迭代记录</title><style>body{font:16px/1.6 system-ui,sans-serif;max-width:1100px;margin:36px auto;padding:0 24px;color:#202934}table{border-collapse:collapse;width:100%;font-size:14px}td,th{border:1px solid #b8c4d0;padding:8px;text-align:left}th{background:#edf2f7}code{background:#f0f3f6}</style></head><body>
+<h1>银河 G1 双臂遥控迭代记录</h1>
+<section><h2>2026-12-03 09:34:54 — 双臂合并与阶段验证</h2>
+<p>修改：双臂六自由度与夹爪控制、控制消息和安全门禁已合并至 <code>fc248a4</code>；整理当前路线、说明与待验边界。涉及 <code>README.md</code>、<code>readme_20261203.md</code>、双臂设计与计划、月度问题台账及本记录。目的：区分已验证的软件行为、只读原生探针与尚未部署的现场能力。</p>
+<p>当前路线：新鲜完整 21 关节状态和固定局部基座，经厂家 IK 查询（碰撞开启、不直接执行）、候选 FK、三点模型碰撞和单步关节限制，仅对选中臂发送 7 关节 PVT；目标单步不超过 2 mm / 0.5°。控制点为厂家末端挂载点，工具 TCP 偏置尚未标定；碰撞模型仅覆盖已加载机器人和地面，不是实时避障。</p>
+<table><thead><tr><th>对象</th><th>root 汇报的结果</th><th>边界与后续</th></tr></thead><tbody>
+<tr><td>独立审查与 Windows 回归</td><td><code>78640e0</code>、<code>f42a7b0</code> 审查通过；合并后 unittest 92 项，89 通过、3 项 Linux 专属跳过。</td><td>跳过项不能计为 Windows 通过。</td></tr>
+<tr><td>目标机 Foxy 干运行</td><td>隔离域 96、无 SDK，64 场景、496 消息；<code>ROS_SMOKE_EXIT=0</code>。覆盖双臂六轴正负、松 LB、夹爪、模式、0.35 比例、层切换、断流归零/回中门禁、NaN、新接收器清选臂和返回底盘。</td><td>软件消息验收，不代表实物动作；断流保留选臂显示但全零且禁用，恢复须先松键回中。</td></tr>
+<tr><td>目标机测试</td><td><code>9550</code> 版 91 项通过，CTest 3/3。</td><td>最终 <code>78640e0</code> 版尚待重建和完整回归。</td></tr>
+<tr><td>SDK 原生只读</td><td>SDK 1.10 / G1 v2.2 双臂 IK、FK、三点碰撞及目标构造通过，未调用执行器。</td><td>首次零位移持姿尝试 native IK 两次 <code>FAULT</code> 均安全拒绝，未发送控制器管理或目标；现场持姿未验收。</td></tr>
+<tr><td>正式服务</td><td>2026-12-03 09:33 观察到旧 <code>waist-20261202</code> 服务 active/enabled，接收器重新出现。</td><td>双臂新版本尚未部署；部署后需重新核验 active、SDKready、参数及回退。</td></tr>
+</tbody></table>
+<p>待办：最终版目标机完整构建与回归、真实接收器完整入口、现场零位移持姿及部署核验。实物抓放、负载、制动与工具 TCP 标定仍待验证。原始主机日志和采样不入 Git，不记录凭据。</p></section>
+</body></html>
