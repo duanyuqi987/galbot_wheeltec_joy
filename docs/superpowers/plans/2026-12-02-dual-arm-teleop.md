@@ -32,3 +32,10 @@
 - `/dev/shm` 满额导致 Embosa 创建 SHM 段失败，原生 MPS 初始化超时。root 复核全部 539 个进程 maps/FD、双快照及年龄、锁和 inode/大小/mtime 后，仅清 1283 个无人引用的旧 fastrtps 段（26902368256 字节）；可用约 26 GiB，使用率由 100% 至 19%，保留活动段及其他共享内存对象，未重启服务。旧正式服务 PID 469856、NRestarts 1 不变。
 - 空间恢复后新客户端仍发现不到 MPS/HPU 管理端点，UDP-only 探针未恢复。`service_motion_plan` 11711 状态仍发布；WBC 订阅 09:35 在回收前已停止。`hpu_task_command` 单组件重启确有发生，但新客户端 servers 仍为 0。不能盲杀连接 WBC 目标和控制器的 MPS。root 已询问现场静止、无悬挂物且有人看护，确认后才计划短暂停遥控并重启 `discovery_server.service`；双臂版暂不部署，旧正式服务保持 enabled/active。
 - 完整真实 USB 干运行首测为外部观察器 QoS 不匹配：传感器 best-effort 与可靠订阅不兼容，ready 未使用 transient_local；产品 guard 已绑定、输入就绪。观察器已修正，重跑待结果。现场持姿、实物动作和发布后核验仍待完成。
+
+## 真实接收器与厂家异常模式（2026-12-03 10:10:44）
+
+- root 汇报：真实 USB 完整入口干运行重跑 `FULL_RECEIVER_VERIFIED_TEST_EXIT=0`，Joy 26、命令 127，私有 Joy 发布者 1、公共 0，进程组 4 且无 SDK 库，退出 0。观察器改为传感器 best_effort，且不等待干运行不发布的真实 SDKready；C++ 干运行使用本地 ready。此结果不代替实物动作验收。
+- 09:56:38 用户确认现场静止、无悬挂物、有人看护可维护。root 暂停遥控，09:56:42 重启 `discovery_server.service`（8840→224450），MPS 预检仍失败，trap 恢复旧遥控入口。继续维护重建厂家 `launcher.service`：9526 按原单元 90 秒停止超时处理后，10:02:29 新 PID 249370 active；未改厂家配置、未动 XCU 硬件服务。
+- 新 MPS 250587 于 10:02:36 启动并正确载入模型，10:02:40 因厂家 `ABNORMAL_MODE` 主动停止。另一个 SSH 会话于 09:52:18 启动的 `front_head_camera_capture` PID 202271（PPID 1、`session-2189.scope`）持有相机锁并持续发布；厂家启动同相机遇锁退出，引发 `hpu notify_xcu_abnormal(front_head_camera_capture, mode7)`，MPS 被降级策略移除。root 未删除活动锁、未终止未知用户进程、未绕过异常模式，等待用户对结束该独立相机并交回厂家托管的答复。
+- 10:07 左右旧入口 enabled/active，但 SDK 初始化反复超时、NRestarts 8，不能认定可操控。`/dev/shm` 5.4/31 GiB、18%、约 26 GiB 可用；双臂新版本尚未部署。待用户决定相机处理，恢复厂家健康状态并核验旧入口 SDK 就绪，再进行现场持姿及部署验收。

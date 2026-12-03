@@ -68,3 +68,11 @@
 | 2026-12-03 09:54:39 | `/dev/shm` 31 GiB 满额，Embosa 创建 SHM 段失败并致原生 MPS 初始化超时 | fastrtps 约 25.67 GiB、datasharing 约 4.05 GiB；新客户端端点发现失败不能仅归因于满额 | root 用 sudo 扫全部 539 进程 maps/FD，双快照、年龄大于 30 分钟、`_el` 独占锁及 inode/大小/mtime 复核后，仅清无人引用旧段 | fastrtps 16 位十六进制旧数据段；保留活动段、ports、locks、datasharing、aphropm | 1283 段、26902368256 字节；使用率 100% 降至 19%，约 26 GiB 可用；无服务重启，旧正式 PID 469856、NRestarts 1 不变 | 不得批量删除 `/dev/shm`；未设置全局定时清理 |
 | 2026-12-03 09:54:39 | 回收后新客户端仍发现不到 MPS/HPU 管理端点 | 旧 SHM 创建错误消失，UDP-only 探针仍失败；不能断言服务发现根因已解决 | 不盲杀连接 WBC 目标/控制器的 MPS；root 已询问现场安全条件，确认后才计划短暂停遥控并重启 discovery_server | `service_motion_plan` 11711、WBC 订阅、`hpu_task_command`、`discovery_server.service` | 规划服务仍发布状态；WBC 订阅在回收前 09:35 已停；hpu_task_command 单组件重启确有发生但新客户端 servers 0 | 待现场确认与定位；旧版 enabled/active，新臂版不部署 |
 | 2026-12-03 09:54:39 | 真实 USB 干运行首测观察器未收到预期消息 | 外部观察器可靠订阅与传感器 best-effort 不兼容，ready 未用 transient_local | 修正外部测试器 QoS 后重跑 | guard、观察器、ROS QoS | 产品 guard 已绑定且输入就绪；重跑结果待提供 | 不将首测归咎于产品输入，也不预写重跑通过 |
+
+### 2026-12-03 10:10:44 — 真实接收器复验与相机锁阻塞
+
+| 时间 | 问题/现象 | 原因/判断 | 处理 | 技术手段/涉及文件 | 验证结果 | 状态/后续 |
+|---|---|---|---|---|---|---|
+| 2026-12-03 10:10:44 | 真实 USB 首测观察器 QoS 与 ready 等待配置不正确 | 传感器 best-effort，C++ 干运行使用本地 ready，干运行不发布真实 SDKready | 修正外部观察器并重跑完整入口 | by-id guard、Joy/控制话题、进程组 | root 汇报：`FULL_RECEIVER_VERIFIED_TEST_EXIT=0`；Joy 26、命令 127；私有发布者 1、公共 0；4 进程且无 SDK 库、退出 0 | 仅输入入口通过，非实物运动验收 |
+| 2026-12-03 10:10:44 | 原生 MPS 发现仍失败 | 09:56:38 用户确认现场静止、无悬挂物且有人看护 | 09:56:42 暂停遥控并重启 discovery_server 8840→224450；预检失败，trap 恢复旧入口。继续维护重建 launcher：9526 按原单元 90 秒停止超时处理，新 249370 于 10:02:29 active | `discovery_server.service`、`launcher.service`；未改厂家配置或动 XCU 硬件服务 | 新 MPS 250587 于 10:02:36 启动且正确加载模型，10:02:40 因 `ABNORMAL_MODE` 主动停止 | 旧入口 active 不能证明 SDK 就绪或可操控 |
+| 2026-12-03 10:10:44 | 厂家相机启动遇锁，触发异常模式 | 另一个 SSH 会话 09:52:18 启动 `front_head_camera_capture` PID 202271，PPID 1、`session-2189.scope`，持有 `/tmp/service_sensor_capture/front_head_camera.lock` 且持续发布；厂家启动同相机遇锁退出，`hpu notify_xcu_abnormal(front_head_camera_capture, mode7)`，MPS 被降级策略移除 | 未删除活动锁、未终止未知用户进程、未绕过异常模式；已向用户询问结束独立进程并交回厂家托管 | 相机锁、HPU、厂家 MPS | 10:07 左右旧入口 enabled/active，但 SDK 初始化反复超时、NRestarts 8；`/dev/shm` 5.4/31 GiB、18%、约 26 GiB 可用 | 等用户答复，恢复厂家状态及核验旧入口 SDKready；双臂版未部署，现场持姿待验 |

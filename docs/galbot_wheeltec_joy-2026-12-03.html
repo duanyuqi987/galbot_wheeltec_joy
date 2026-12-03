@@ -21,4 +21,13 @@
 <tr><td>真实 USB 干运行首测</td><td>外部观察器 QoS 配置错误：可靠订阅不兼容传感器 best-effort，ready 未用 transient_local；产品 guard 实际已绑定、输入就绪。外部测试器已修正。</td><td>重跑结果待提供；首测不能作为产品故障或最终通过证据。</td></tr>
 </tbody></table>
 <p>待办：取得现场安全确认并继续服务发现诊断，完成真实接收器重跑、零位移持姿与部署核验；原始主机日志和采样不入 Git。严禁使用 <code>rm -rf /dev/shm/*</code>，仅可由维护人员在充分确认无引用后处理失效段。</p></section>
+<section><h2>2026-12-03 10:10:44 — 真实接收器复验与厂家异常模式</h2>
+<p>本次追加依据 root 提供的阶段事实，涉及 <code>README.md</code>、当天入口、计划、月度问题台账与本记录。目的：记录输入入口结果及厂家异常的因果证据，避免把 active 误认为遥控可用。</p>
+<table><thead><tr><th>对象</th><th>结果</th><th>边界与后续</th></tr></thead><tbody>
+<tr><td>真实 USB 完整入口</td><td>观察器改为传感器 best_effort，不等待干运行不发布的真实 SDKready（C++ 干运行用本地 ready）；<code>FULL_RECEIVER_VERIFIED_TEST_EXIT=0</code>，Joy 26、命令 127，私有 Joy 发布者 1、公共 0；进程组 4 且无 SDK 库，退出 0。</td><td>输入入口通过，不代表实物运动或夹爪持姿通过。</td></tr>
+<tr><td>已确认的维护窗口</td><td>09:56:38 用户确认静止、无悬挂物、有人看护可维护；root 暂停遥控并在 09:56:42 重启 <code>discovery_server.service</code>（8840→224450），预检仍 MPS 失败，trap 恢复旧入口。随后重建厂家 <code>launcher.service</code>：9526 按原单元 90 秒停止超时处理，新 249370 于 10:02:29 active；未改厂家配置、未动 XCU 硬件服务。</td><td>新 MPS 250587 于 10:02:36 启动并正确加载模型，10:02:40 因厂家 <code>ABNORMAL_MODE</code> 主动停止。</td></tr>
+<tr><td>厂家相机锁与异常</td><td>另一个 SSH 会话 09:52:18 启动 <code>front_head_camera_capture</code> PID 202271（PPID 1、<code>session-2189.scope</code>），持有 <code>/tmp/service_sensor_capture/front_head_camera.lock</code> 且持续发布。厂家启动同一相机遇锁退出，触发 <code>hpu notify_xcu_abnormal(front_head_camera_capture, mode7)</code>，MPS 被降级策略移除。</td><td>root 未删除活动锁、终止未知用户进程或绕过异常模式；已询问用户是否结束该独立相机进程并交回厂家托管，待答复。</td></tr>
+<tr><td>当前入口与空间</td><td>10:07 左右旧入口 enabled/active，但 SDK 初始化反复超时、NRestarts 8；<code>/dev/shm</code> 5.4/31 GiB、使用 18%、约 26 GiB 可用。</td><td>不能认定旧遥控当前可操控；双臂新版本未部署。待用户决定相机处理，恢复厂家健康状态，核验 SDK 就绪，再进行现场持姿及部署验收。</td></tr>
+</tbody></table>
+<p>原始主机日志与采样不入 Git。实物抓放、负载、制动和工具 TCP 标定仍待验证。</p></section>
 </body></html>
