@@ -45,7 +45,11 @@ install(
   DESTINATION lib/${PROJECT_NAME}
 )
 install(
-  FILES src/galbot_torso_control.py src/galbot_arm_control.py src/galbot_teleop_protocol.py
+  FILES
+    src/galbot_torso_control.py
+    src/galbot_arm_control.py
+    src/galbot_head_control.py
+    src/galbot_teleop_protocol.py
   DESTINATION lib/${PROJECT_NAME}
 )
 install(PROGRAMS scripts/run_galbot_joy.sh DESTINATION share/${PROJECT_NAME}/scripts)
