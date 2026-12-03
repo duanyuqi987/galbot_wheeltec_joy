@@ -185,9 +185,11 @@ class CommandGate:
 class PacketBatch:
     """Coalesce packets without losing cancellation, partial releases, or fresh zero evidence."""
 
-    def __init__(self, previous=None):
-        """Start without candidates, retaining the previous processed route for order checks."""
+    def __init__(self, previous=None, active_arm=None):
+        """Track route order and any revocation of the accepted or still-preparing ARM command."""
         self.previous = previous
+        self._active_arm = active_arm
+        self.arm_revoked = False
         self.latest = None
         self.zero_ns = None
         self.last_sample_ns = None
@@ -195,9 +197,20 @@ class PacketBatch:
         self.cancel = False
         self.crossed_arm_boundary = False
 
+    def _revokes_arm(self, command, live):
+        """Recognize a partial release or reversal before later packets can cover it."""
+        active = self._active_arm
+        if active is None:
+            return False
+        return (not live or not command.enabled or command.epoch != active.epoch or
+                command.scope != active.scope or
+                any(before and (not after or (before < 0) != (after < 0))
+                    for before, after in zip(active.speeds, command.speeds)))
+
     def add(self, sample_ns, command, live):
         """Keep cancellation across epochs, plus zero axes across compatible BASE epochs."""
         verify_order(self.previous, command)
+        self.arm_revoked = self.arm_revoked or self._revokes_arm(command, live)
         if self.previous is not None and command.epoch != self.previous.epoch:
             if MODE_ARM in (self.previous.mode, command.mode):
                 self.crossed_arm_boundary = True
