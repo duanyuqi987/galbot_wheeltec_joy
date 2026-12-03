@@ -61,7 +61,8 @@ class SdkSession:
     """在独立进程内创建 G1 SDK 实例，初始化期间只连接服务。"""
 
     def __init__(self, load_sdk, clock=time.monotonic_ns, connected=lambda: True,
-                 log=print, wall_clock=time.time_ns, arm_factory=ArmController):
+                 log=print, wall_clock=time.time_ns, arm_factory=ArmController, *,
+                 torso_factory=TorsoController):
         """保存延迟加载器、手臂配置工厂及单调时钟，不调用 SDK。"""
         self._load_sdk = load_sdk
         self._clock = clock
@@ -69,6 +70,7 @@ class SdkSession:
         self._connected = connected
         self._log = log
         self._arm_factory = arm_factory
+        self._torso_factory = torso_factory
         self._sdk = None
         self._robot = None
         self._stop_needed = False
@@ -83,7 +85,7 @@ class SdkSession:
         if self._robot is None or not self._robot.init(set()) or not self._robot.is_running():
             raise RuntimeError("银河 G1 SDK 初始化失败")
 
-        self._torso = TorsoController(self._robot, self._sdk, self._clock, self._wall_clock)
+        self._torso = self._torso_factory(self._robot, self._sdk, self._clock, self._wall_clock)
         self._arms = self._arm_factory(self._robot, self._sdk, self._clock, self._wall_clock)
         self._arms.prepare()
         self._log("银河 G1 SDK 已就绪。请松开 LB 和 RB 并将双摇杆归中，再使用对应肩键操作。")
@@ -217,7 +219,8 @@ def queued_packets(connection, capacity):
         connection.settimeout(WATCHDOG_PERIOD)
 
 
-def newest_command(connection, first_packet, ready_ns, previous=None, buffered=(), active_arm=None):
+def newest_command(connection, first_packet, ready_ns, previous=None, buffered=(), active_arm=None,
+                   *, validate_command=None):
     """Coalesce ready packets and report a latched stop against the last accepted arm vector."""
     batch = PacketBatch(previous, active_arm)
     packets = [first_packet, *buffered]
@@ -227,6 +230,8 @@ def newest_command(connection, first_packet, ready_ns, previous=None, buffered=(
         if not packet:
             return None
         sample_ns, command, live = unpack(packet)
+        if validate_command is not None:
+            validate_command(command)
         if not live or sample_ns >= ready_ns:
             batch.add(sample_ns, command, live)
     latest = batch.result()
@@ -258,13 +263,15 @@ def apply_current_motion(session, connection, command, sample_ns, ready_ns, buff
     )
 
 
-def serve_sdk(connection, session, clock=time.monotonic_ns):
+def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=None,
+              apply_body=None):
     """Warm up read-only, then enforce source deadlines and new-epoch zero barriers."""
     gate = CommandGate()
     last_received_ns = None
     last_motion_ns = None
     rejected_arm_epoch = None
     buffered = []
+    blocked_body = ()
     skip_buffered_motion = False
     connection.settimeout(WATCHDOG_PERIOD)
     try:
@@ -286,7 +293,7 @@ def serve_sdk(connection, session, clock=time.monotonic_ns):
             if not packet:
                 return
             latest = newest_command(connection, packet, ready_ns, gate.last, remaining,
-                                    session.accepted_arm)
+                                    session.accepted_arm, validate_command=validate_command)
             suppress_motion, skip_buffered_motion = skip_buffered_motion, False
             now_ns = clock()
             check_sdk_watchdog(session, last_received_ns, last_motion_ns, now_ns)
@@ -294,6 +301,12 @@ def serve_sdk(connection, session, clock=time.monotonic_ns):
                 continue
             last_received_ns = now_ns
             sample_ns, command, zero_ns, live, crossed_arm_boundary, arm_revoked = latest
+            if blocked_body:
+                command = command.with_speeds(tuple(
+                    0.0 if index in blocked_body else speed
+                    for index, speed in enumerate(command.speeds)
+                ))
+                blocked_body = ()
             boundary = gate.observe(command) or crossed_arm_boundary
             if boundary:
                 gate.armed = False
@@ -321,8 +334,12 @@ def serve_sdk(connection, session, clock=time.monotonic_ns):
             last_motion_ns = sample_ns if command.moving else None
             if command.moving:
                 try:
-                    if not apply_current_motion(session, connection, command, sample_ns,
-                                                ready_ns, buffered):
+                    if apply_body is not None and command.mode != MODE_ARM:
+                        blocked_body = apply_body(connection, command, sample_ns, ready_ns, buffered)
+                        if blocked_body is None:
+                            return
+                    elif not apply_current_motion(session, connection, command, sample_ns,
+                                                  ready_ns, buffered):
                         return
                 except ArmCommandInterrupted:
                     session.stop()

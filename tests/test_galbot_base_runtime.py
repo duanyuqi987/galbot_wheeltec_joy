@@ -30,7 +30,12 @@ class RuntimeTest(unittest.TestCase):
         self.device_present = False
         self.device_closes = 0
         self.worker_ready = True
-        config = RuntimeConfig.from_env({"GALBOT_JOY_DEVICE_PATH": PATH})
+        self.configure_runtime()
+
+    def configure_runtime(self, torso_enabled="0"):
+        """重建输入门禁，以同一测试设备模拟可选躯干配置。"""
+        config = RuntimeConfig.from_env({"GALBOT_JOY_DEVICE_PATH": PATH,
+                                         "GALBOT_JOY_TORSO_ENABLED": torso_enabled})
         self.runtime = Runtime(
             config, self, receiver_factory=self.open_receiver, clock=lambda: self.now,
             wall_clock=lambda: self.wall, log=self.messages.append,
@@ -62,13 +67,14 @@ class RuntimeTest(unittest.TestCase):
             raise self.input
         return self.input
 
-    def tick(self, *, lb=0, generation=0, x=0.0, y=0.0, age=0, gap=50_000_000):
+    def tick(self, *, lb=0, generation=0, x=0.0, y=0.0, rb=1, rb_generation=1,
+             right_x=-0.8, right_y=0.7, age=0, gap=50_000_000):
         """用固定输入映射推进一帧，其余按钮和轴均为非零干扰值。"""
         self.now += gap
         self.wall += gap
         self.input = JoySnapshot(
-            (x, y, 0.9, -0.8, 0.7, -0.6), (1, 1, 1, 1, lb, 1),
-            generation, 1, (1, 1, 1, 1), 15, self.wall - age,
+            (x, y, 0.9, right_x, right_y, -0.6), (1, 1, 1, 1, lb, rb),
+            generation, rb_generation, (1, 1, 1, 1), 15, self.wall - age,
         )
         self.runtime.tick()
         return self.sent[-1]
@@ -108,6 +114,59 @@ class RuntimeTest(unittest.TestCase):
         self.assertFalse(self.tick(lb=1, generation=1)[2])
         self.assertTrue(self.tick(generation=1)[2])
         self.assertEqual(self.tick(lb=1, generation=1, y=1.0)[0].body[0], 0.35)
+
+    def test_enabled_right_stick_requires_own_neutral_and_maps_both_directions(self):
+        """右杆与左肩无关，按约定轴号、方向、比例和死区产生两路请求。"""
+        self.configure_runtime("1")
+        self.device_present = True
+        self.assertFalse(self.tick(lb=1, rb=1, right_x=1, right_y=1)[2])
+        self.assertFalse(self.tick(lb=1, rb=0, right_x=0.13, right_y=0)[2])
+        self.assertTrue(self.tick(lb=1, rb=0, right_x=0.12, right_y=-0.12)[2])
+        moving, stamp, live = self.tick(lb=1, x=1, y=1, right_x=0.56, right_y=-0.56)
+        self.assertTrue(live)
+        self.assertEqual(stamp, self.now)
+        self.assertEqual(moving.body[::3], (0.0, 0.0))
+        self.assertAlmostEqual(moving.body[1], 0.05)
+        self.assertAlmostEqual(moving.body[2], -0.005)
+        self.assertEqual(self.tick(right_x=-1, right_y=1)[0].body, (0, -0.1, 0.01, 0))
+        self.assertEqual(self.tick(right_x=0.12, right_y=-0.12)[0].body, (0, 0, 0, 0))
+
+    def test_same_batch_shoulder_release_and_repress_do_not_revoke_other_group(self):
+        """两肩分别松开再按时，只清除对应组，独立观察松肩归中才能再移动。"""
+        self.configure_runtime("1")
+        self.device_present = True
+        self.tick(rb=0, right_x=0, right_y=0)
+        full = self.tick(lb=1, y=1, right_x=1, right_y=1)[0]
+        self.assertEqual(full.body, (0.35, 0.10, 0.01, 0))
+        right_off, _, live = self.tick(lb=1, y=1, rb_generation=2, right_x=1, right_y=1)
+        self.assertTrue(live)
+        self.assertGreater(right_off.epoch, full.epoch)
+        self.assertEqual(right_off.body, (0.35, 0, 0, 0))
+        self.assertEqual(self.tick(lb=1, y=1, rb_generation=2, right_x=0, right_y=0)[0].body,
+                         right_off.body)
+        self.tick(lb=1, y=1, rb=0, rb_generation=3, right_x=0, right_y=0)
+        left_off, _, live = self.tick(lb=1, generation=1, y=1, rb_generation=3,
+                                      right_x=1, right_y=1)
+        self.assertTrue(live)
+        self.assertGreater(left_off.epoch, right_off.epoch)
+        self.assertEqual(left_off.body, (0, 0.10, 0.01, 0))
+        self.assertEqual(self.tick(generation=2, rb_generation=3, right_x=0, right_y=1)[0].body,
+                         (0, 0, 0.01, 0))
+
+    def test_malformed_right_input_cancels_all_and_reconnect_discards_both_gates(self):
+        """启用时坏掉的右杆不能沿用旧速度，重连后两组分别等待新中立。"""
+        self.configure_runtime("1")
+        self.device_present = True
+        self.tick(rb=0, right_x=0, right_y=0)
+        self.assertEqual(self.tick(lb=1, y=1, right_x=1, right_y=1)[0].body,
+                         (0.35, 0.10, 0.01, 0))
+        stopped, sample_ns, live = self.tick(lb=1, y=1, right_x=float("nan"))
+        self.assertEqual((stopped.body, sample_ns, live), ((0, 0, 0, 0), 0, False))
+        self.assertEqual(self.device_closes, 1)
+        self.assertFalse(self.tick(lb=1, y=1, right_x=1, right_y=1, gap=app.RETRY_NS)[2])
+        self.tick(lb=1, y=1, rb=0, right_x=0, right_y=0)
+        self.assertEqual(self.tick(lb=1, y=1, right_x=-1, right_y=-1)[0].body,
+                         (0, -0.10, -0.01, 0))
 
     def test_fault_cancels_before_close_and_reconnect_rearms_from_neutral(self):
         """断线时先送取消并换代，重连的持键状态不得延续运动。"""
@@ -158,9 +217,26 @@ class RuntimeTest(unittest.TestCase):
             {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_V_LINEAR": "0.36"},
             {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_V_ANGULAR": "nan"},
             {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_V_ANGULAR": "0"},
+            {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_TORSO_ENABLED": "yes"},
+            {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_TORSO_ENABLED": ""},
+            {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_TORSO_ENABLED": "1",
+             "GALBOT_JOY_V_WAIST": "inf"},
+            {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_TORSO_ENABLED": "1",
+             "GALBOT_JOY_V_WAIST": "0.201"},
+            {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_TORSO_ENABLED": "1",
+             "GALBOT_JOY_V_TORSO": "0.021"},
+            {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_TORSO_ENABLED": "1",
+             "GALBOT_JOY_V_TORSO": "-0.01"},
         ):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 RuntimeConfig.from_env(values)
+
+        config = RuntimeConfig.from_env({"GALBOT_JOY_DEVICE_PATH": PATH})
+        self.assertFalse(config.torso_enabled)
+        self.assertEqual((config.waist_limit, config.height_limit), (0.10, 0.01))
+        self.assertEqual(config, RuntimeConfig.from_env({
+            "GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_V_WAIST": "unused",
+        }))
 
     def test_sdk_session_rejects_other_motion_even_if_packet_was_valid(self):
         """协议合法的腰部、升降、手臂和夹爪消息仍无法通过底盘入口。"""
@@ -199,3 +275,20 @@ class RuntimeTest(unittest.TestCase):
         runtime.return_value.close.assert_called_once()
         lock.assert_not_called()
         sdk_worker.assert_not_called()
+
+    def test_dry_run_logs_both_sticks_without_sdk(self):
+        """干运行展示实际映射的四路速度及退出后的零输出。"""
+        self.configure_runtime("1")
+        self.runtime._worker = None
+        self.device_present = True
+        self.runtime.tick()
+        for lb, rb, axes in ((0, 0, (0, 0, 0, 0, 0)), (1, 1, (1, 1, 0, -1, 1))):
+            self.wall += 50_000_000
+            self.now += 50_000_000
+            self.input = JoySnapshot(axes, (0, 0, 0, 0, lb, rb), 0, 0, (), 0, self.wall)
+            self.runtime.tick()
+        self.assertIn("前后 0.350 m/s，转向 0.200 rad/s，升降 0.010 m/s，腰部 -0.100 rad/s",
+                      self.messages[-1])
+        self.runtime._cancel()
+        self.assertIn("升降 0.000 m/s，腰部 0.000 rad/s", self.messages[-1])
+        self.assertFalse(self.sent)

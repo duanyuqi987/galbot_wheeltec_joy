@@ -1,5 +1,6 @@
 """用替身 SDK 和真实本地套接字验证桥接器的失效保护。"""
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import math
 import os
@@ -15,6 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import galbot_base_bridge as bridge  # noqa: E402
+from galbot_base_runtime import BaseOnlySession  # noqa: E402
 import galbot_torso_control as torso  # noqa: E402
 import galbot_teleop_protocol as protocol  # noqa: E402
 
@@ -85,6 +87,11 @@ class FakeRobot:
                                                  target_group_trajectory_map={}),
             GroupCommand=SimpleNamespace,
             JointCommand=SimpleNamespace,
+            TaskCommand=SimpleNamespace,
+            FrameTriad=SimpleNamespace,
+            Header=SimpleNamespace,
+            Pose=lambda position, orientation: SimpleNamespace(position=position, orientation=orientation),
+            TARGET_DATA_FRAME_POSE="frame",
             TARGET_DATA_JOINT_POSITION="position",
             TARGET_TYPE_PROVERRIDE="priority",
             TargetSampling=SimpleNamespace(TARGET_SAMPLING_S_CURVE_PROFILE="scurve"),
@@ -140,6 +147,10 @@ class FakeRobot:
         """记录原生轨迹结构的字段和CLEAR范围。"""
         tasks = target.target_task_trajectory_map
         groups = target.target_group_trajectory_map
+        task = tasks.get("leg_height")
+        if task is not None and task.target_config.target_type != 2:
+            self.calls.append(("height_task", target))
+            return self.leg_height_status
         group = groups.get("leg")
         if group is not None and group.target_config.target_type != 2:
             self.calls.append(("waist", target))
@@ -195,6 +206,21 @@ class FakeConnection:
         if isinstance(packet, Exception):
             raise packet
         return packet
+
+
+class QueuedConnection(FakeConnection):
+    """允许替身 SDK 在等待过程中注入与真实非阻塞读取等价的队列。"""
+
+    def __init__(self, packets):
+        """保留常规阻塞读取数据及可随时填入的待收包。"""
+        super().__init__(packets)
+        self.pending = deque()
+
+    def recv(self, maximum):
+        """排空动态注入的待收包，再恢复正常 FakeConnection 读取。"""
+        if self.pending:
+            return self.pending.popleft()
+        return super().recv(maximum)
 
 
 class BridgeTest(unittest.TestCase):
@@ -994,6 +1020,287 @@ class BridgeTest(unittest.TestCase):
         writes = self.exercise_arm_socket(active, [(compatible, True)], inject_at="batch",
                                           owned=True, delay_ms=60)
         self.assertEqual([op for op, *_ in writes], ["switch", "pose", "grip", "pose"])
+
+
+class StandaloneBodyTest(unittest.TestCase):
+    """以独立 SDK 子进程入口检查准备、发布、待收帧与清理的时序。"""
+
+    def setUp(self):
+        """从启用躯干、禁用机械臂的替身和可控单调时钟开始。"""
+        self.robot = FakeRobot()
+        self.now = 100
+        env = patch.dict(os.environ, {"GALBOT_JOY_ARM_BACKEND": "disabled"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def session(self, enabled=True):
+        """创建和实际子进程使用相同的受限执行会话。"""
+        return BaseOnlySession(self.robot.sdk, clock=lambda: self.now, log=lambda _: None,
+                               torso_enabled=enabled)
+
+    def serve(self, connection, enabled=True):
+        """执行握手、命令循环及显式清理，使用独立入口的队列策略。"""
+        session = self.session(enabled)
+        bridge.serve_sdk(connection, session, lambda: self.now,
+                         validate_command=session.validate_command,
+                         apply_body=session.apply_buffered_body if enabled else None)
+
+    def test_native_height_preparation_stops_previous_base_and_then_places_target(self):
+        """只升降也显式选腿高控制器，发布厂家原生 task 后才恢复本帧底盘。"""
+        self.serve(FakeConnection([
+            planar_packet(100), planar_packet(100, 0.05),
+            body_packet(100, 0.08, 0.0, 0.01, 0.12), b"",
+        ]))
+        names = [call[0] for call in self.robot.calls]
+        self.assertEqual(names, ["instance", "init", "velocity", "stop", "switch", "tf",
+                                 "height_task", "velocity", "stop", "clear", "shutdown",
+                                 "wait", "destroy"])
+        self.assertEqual(self.robot.calls[4], ("switch", "leg_height_ctrl"))
+        task = self.robot.calls[6][1].target_task_trajectory_map["leg_height"]
+        self.assertEqual((task.group_names, task.subtask_names), (["leg"], ["leg_height_task"]))
+        self.assertEqual(vars(task.target_config), dict(target_data="frame", target_type="priority",
+                                                       target_sampling="scurve"))
+        command, = task.task_commands
+        frame, = command.subtask_commands
+        self.assertEqual(command.time_from_start_s, 0.5)
+        self.assertEqual((frame.header.frame_id, frame.body_frame_id, frame.reference_frame_id),
+                         ("group_base", "head_base_link", "base_link"))
+        self.assertEqual(frame.pose.position[:2], [0.0, 0.0])
+        self.assertAlmostEqual(frame.pose.position[2], 1.415)
+        self.assertEqual(frame.pose.orientation, [0.0, 0.0, 0.0, 1.0])
+        self.assertEqual(self.robot.calls[7], ("velocity", [0.08, 0, 0], [0, 0, 0.12], 0.0))
+
+    def test_normal_axis_and_shoulder_releases_clear_only_their_active_targets(self):
+        """右杆分轴回中独立 CLEAR，RB 松开后 LB 可继续行驶。"""
+        self.serve(FakeConnection([
+            planar_packet(100), body_packet(100, 0.05, 0.1, 0.01, 0.0),
+            body_packet(100, 0.05, 0.0, 0.01, 0.0), planar_packet(100, 0.05), b"",
+        ]))
+        motion = [call for call in self.robot.calls if call[0] in ("velocity", "clear", "stop")]
+        driving = ("velocity", [0.05, 0, 0], [0, 0, 0.0], 0.0)
+        self.assertEqual(motion, [driving, ("clear", {}, {"leg": 2}), driving,
+                                  ("clear", {"leg_height": 2}, {}), driving, ("stop",)])
+
+    def test_periodic_torso_feedback_does_not_stop_continuously_held_base(self):
+        """完成首个腿高切换后，两个躯干更新周期之间底盘无需停车。"""
+        def packets():
+            """按两次 250 ms 间隔发送同时按住两肩的移动样本。"""
+            yield planar_packet(self.now)
+            yield body_packet(self.now, 0.05, 0.1, 0.01, 0.20)
+            self.now += torso.UPDATE_NS
+            yield body_packet(self.now, 0.05, 0.1, 0.01, 0.20)
+            yield b""
+
+        self.serve(FakeConnection(packets()))
+        names = [call[0] for call in self.robot.calls]
+        self.assertEqual(names, ["instance", "init", "switch", "tf", "height_task", "joints",
+                                 "waist", "velocity", "tf", "height_task", "joints", "waist",
+                                 "velocity", "stop", "clear", "shutdown", "wait", "destroy"])
+
+    def test_release_while_switching_does_not_publish_stale_height_or_stop_held_left(self):
+        """切换返回时拒绝同批松 RB 后恢复的旧高度，仍接收左杆。"""
+        connection = QueuedConnection([
+            planar_packet(100), planar_packet(100, 0.05),
+            body_packet(100, 0.05, 0.0, 0.01, 0.0), b"",
+        ])
+        switch = self.robot.switch_controller
+
+        def release(name):
+            """把松键和重新请求都安排在阻塞切换的返回前。"""
+            self.assertEqual(self.robot.calls[-1], ("stop",))
+            connection.pending.extend([planar_packet(100, 0.06),
+                                       body_packet(100, 0.06, 0.0, 0.01, 0.0)])
+            return switch(name)
+
+        self.robot.switch_controller = release
+        self.serve(connection)
+        self.assertEqual([call[0] for call in self.robot.calls], [
+            "instance", "init", "velocity", "stop", "switch", "velocity", "stop",
+            "shutdown", "wait", "destroy",
+        ])
+        self.assertEqual(self.robot.calls[5], ("velocity", [0.06, 0, 0], [0, 0, 0.0], 0.0))
+
+    def test_reversal_and_restore_during_tf_leave_no_height_target_in_buffered_batch(self):
+        """只有反向帧、没有零帧时也撤销正在准备的高度。"""
+        connection = QueuedConnection([
+            planar_packet(100), body_packet(100, 0.0, 0.0, 0.01, 0.0), b"",
+        ])
+        get_transform = self.robot.get_transform
+
+        def reverse_height(*args):
+            """在 TF 调用中注入反向再恢复原向的两帧。"""
+            connection.pending.extend([body_packet(100, 0.0, 0.0, -0.01, 0.0),
+                                       body_packet(100, 0.0, 0.0, 0.01, 0.0)])
+            return get_transform(*args)
+
+        self.robot.get_transform = reverse_height
+        self.serve(connection)
+        self.assertEqual([call[0] for call in self.robot.calls],
+                         ["instance", "init", "switch", "tf", "shutdown", "wait", "destroy"])
+
+    def test_left_release_during_tf_preserves_right_without_consuming_throttle(self):
+        """无效旧候选不更新节流，左侧撤销后缓冲的右侧双轴可立即继续。"""
+        connection = QueuedConnection([
+            planar_packet(100), body_packet(100, 0.05, 0.1, 0.01, 0.20), b"",
+        ])
+        get_transform = self.robot.get_transform
+
+        def release_left(*args):
+            """第一份反馈返回前松开左肩，右侧保持双轴动作。"""
+            if not any(call[0] == "tf" for call in self.robot.calls):
+                connection.pending.append(body_packet(100, 0, 0.1, 0.01, 0))
+            return get_transform(*args)
+
+        self.robot.get_transform = release_left
+        self.serve(connection)
+        self.assertEqual([call[0] for call in self.robot.calls], [
+            "instance", "init", "switch", "tf", "tf", "height_task", "joints", "waist",
+            "clear", "shutdown", "wait", "destroy",
+        ])
+
+    @unittest.skipUnless(sys.platform == "linux", "需要 Linux SOCK_SEQPACKET")
+    def test_real_socket_rb_release_during_transform_never_sends_target(self):
+        """原生套接字在 TF 阻塞窗口收进松 RB 帧，随后无非零 SDK 写入。"""
+        waiting = Event()
+        drained_release = Event()
+        reading_tf = Event()
+        finish_tf = Event()
+        sender, receiver = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        get_transform = self.robot.get_transform
+
+        class ObservedSocket:
+            """用真实套接字读写，标记首个真实零已经经过初始门禁。"""
+
+            def __init__(self):
+                """仅记录已开始的阻塞读取次数。"""
+                self.completed_reads = 0
+
+            def __getattr__(self, name):
+                """除接收观察点外，原样调用实际套接字操作。"""
+                return getattr(receiver, name)
+
+            def recv(self, maximum):
+                """让测试线程在 SDK 循环处理完首个零帧后再发运动。"""
+                blocking = receiver.gettimeout() != 0.0
+                if blocking:
+                    if self.completed_reads == 1:
+                        waiting.set()
+                    if self.completed_reads == 2:
+                        drained_release.set()
+                packet = receiver.recv(maximum)
+                if blocking:
+                    self.completed_reads += 1
+                return packet
+
+        def pause_transform(*args):
+            """模拟 SDK 尚在读取反馈的窗口，等待外部送入松肩帧。"""
+            reading_tf.set()
+            if not finish_tf.wait(2.0):
+                raise AssertionError("测试未释放 TF 等待")
+            return get_transform(*args)
+
+        self.robot.get_transform = pause_transform
+        with sender, receiver, ThreadPoolExecutor(max_workers=1) as executor:
+            sender.settimeout(2.0)
+            future = executor.submit(self.serve, ObservedSocket())
+            try:
+                self.assertEqual(sender.recv(len(bridge.SDK_READY) + 1), bridge.SDK_READY)
+                sender.sendall(planar_packet(100))
+                self.assertTrue(waiting.wait(2.0))
+                sender.sendall(body_packet(100, 0, 0.1, 0.01, 0))
+                self.assertTrue(reading_tf.wait(2.0))
+                sender.sendall(planar_packet(100))
+                finish_tf.set()
+                self.assertTrue(drained_release.wait(2.0))
+                sender.shutdown(socket.SHUT_WR)
+                future.result(2.0)
+            finally:
+                finish_tf.set()
+                sender.close()
+        self.assertEqual([call[0] for call in self.robot.calls],
+                         ["instance", "init", "switch", "tf", "shutdown", "wait", "destroy"])
+
+    def test_input_failure_or_eof_during_feedback_blocks_all_writes(self):
+        """接收器取消心跳和传输 EOF 都阻止等待反馈的目标及同帧底盘。"""
+        cancel = protocol.pack(0, protocol.Command(), False)
+        for pending in (cancel, b""):
+            with self.subTest(pending=pending):
+                self.robot = FakeRobot()
+                connection = QueuedConnection([
+                    planar_packet(100), body_packet(100, 0.10, 0.10, 0.01, 0.20), b"",
+                ])
+                read = self.robot.get_transform
+
+                def disconnect(*args):
+                    """在反馈读取快返回时取消当前接收器连接。"""
+                    connection.pending.append(pending)
+                    return read(*args)
+
+                self.robot.get_transform = disconnect
+                self.serve(connection)
+                self.assertEqual([call[0] for call in self.robot.calls],
+                                 ["instance", "init", "switch", "tf", "shutdown", "wait", "destroy"])
+
+    def test_new_same_direction_input_never_renews_original_deadline_after_tf(self):
+        """原采样恰满 300 ms 时禁止发布，队列里同方向新包不续期。"""
+        connection = QueuedConnection([
+            planar_packet(100), body_packet(100, 0.0, 0.0, 0.01, 0.0), b"",
+        ])
+        get_transform = self.robot.get_transform
+
+        def expire(*args):
+            """推进单调时钟到硬时限，再插入同向的真正新样本。"""
+            self.now += protocol.COMMAND_TIMEOUT_NS
+            connection.pending.append(body_packet(self.now, 0, 0, 0.01, 0))
+            return get_transform(*args)
+
+        self.robot.get_transform = expire
+        with self.assertRaisesRegex(RuntimeError, "发送前指令已超时"):
+            self.serve(connection)
+        self.assertEqual([call[0] for call in self.robot.calls],
+                         ["instance", "init", "switch", "tf", "shutdown", "wait", "destroy"])
+
+    def test_waist_canceled_during_joint_read_does_not_latch_q5(self):
+        """未发布的腰部候选不得锁存旧 q5，下一次激活重新取实测反馈。"""
+        def packets():
+            """提供一批取消后、超过腰部节流期限的新鲜命令。"""
+            yield planar_packet(100)
+            yield body_packet(100, 0, 0.1, 0, 0)
+            self.now += torso.UPDATE_NS
+            self.robot.joints["leg_joint5"] = 0.03
+            yield body_packet(self.now, 0, 0.1, 0, 0)
+            yield b""
+
+        connection = QueuedConnection(packets())
+        get_joints = self.robot.get_joint_states
+
+        def release(*args, **kwargs):
+            """首个关节反馈返回前让右杆回中。"""
+            if not any(call[0] == "joints" for call in self.robot.calls):
+                connection.pending.append(planar_packet(100))
+            return get_joints(*args, **kwargs)
+
+        self.robot.get_joint_states = release
+        self.serve(connection)
+        target, = [call[1] for call in self.robot.calls if call[0] == "waist"]
+        group = target.target_group_trajectory_map["leg"]
+        self.assertEqual(group.group_commands[0].joint_commands[1].position, 0.03)
+
+    def test_queue_rejects_selected_and_coalesced_unapproved_routes(self):
+        """即使非法帧在批次内被合法 BASE 覆盖，SDK 仍拒绝执行。"""
+        commands = (protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT),
+                    protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True, gripper=0.01))
+        for enabled, rejected in ((True, commands[0]), (True, commands[1]),
+                                  (False, protocol.Command(enabled=True, body=(0, 0, 0.01, 0)))):
+            with self.subTest(enabled=enabled, rejected=rejected):
+                self.robot = FakeRobot()
+                connection = QueuedConnection([b""])
+                connection.pending.extend([planar_packet(100), protocol.pack(100, rejected),
+                                           planar_packet(100, 0.05)])
+                with self.assertRaisesRegex(ValueError, "未授权的执行器指令"):
+                    self.serve(connection, enabled)
+                self.assertEqual([call[0] for call in self.robot.calls],
+                                 ["instance", "init", "shutdown", "wait", "destroy"])
 
 
 class TorsoTest(unittest.TestCase):
