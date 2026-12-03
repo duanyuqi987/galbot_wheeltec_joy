@@ -21,6 +21,7 @@ from galbot_torso_control import TorsoController
 WATCHDOG_PERIOD = 0.02
 SDK_DEFAULT_DIR = "/data/galbot/lib"
 SDK_STARTUP_TIMEOUT_NS = 30_000_000_000
+COMMAND_BATCH_LIMIT = 256
 
 
 class SourceClock:
@@ -50,6 +51,10 @@ class SourceClock:
 def deadline_exceeded(sample_ns, now_ns):
     """Treat missing evidence as idle and enforce the exact 300 ms boundary otherwise."""
     return sample_ns is not None and now_ns - sample_ns >= COMMAND_TIMEOUT_NS
+
+
+class ArmCommandInterrupted(Exception):
+    """Report that pending input has revoked an arm command still being prepared."""
 
 
 class SdkSession:
@@ -89,7 +94,7 @@ class SdkSession:
             raise RuntimeError("银河 SDK 发送前指令已超时或连接断开。请重启遥控入口。")
         return (COMMAND_TIMEOUT_NS - age) / 1_000_000_000
 
-    def apply(self, command, sent_ns):
+    def apply(self, command, sent_ns, check_pending=lambda: None):
         """Route ARM only after stopping body controls; BASE never sends an arm target."""
         if command.mode != MODE_ARM:
             self._arms.stop()
@@ -98,7 +103,13 @@ class SdkSession:
         self._torso.stop()
         if not self._connected():
             return False
-        self._arms.drive(command, lambda: self._require_current(sent_ns))
+
+        def verify_current():
+            """Check queued cancellations before revalidating the original source deadline."""
+            check_pending()
+            return self._require_current(sent_ns)
+
+        self._arms.drive(command, verify_current)
         return True
 
     def drive(self, command, sent_ns):
@@ -181,27 +192,68 @@ def check_sdk_watchdog(session, last_received_ns, last_motion_ns, now_ns):
         raise RuntimeError("银河 SDK 指令输入超时。请重启遥控入口。")
 
 
-def newest_command(connection, first_packet, ready_ns, previous=None):
-    """Drain a bounded IPC batch and retain cancellation and epoch boundaries."""
-    packet = first_packet
-    batch = PacketBatch(previous)
+def queued_packets(connection, capacity):
+    """Read complete ready packets, failing closed when the pending queue exceeds its bound."""
+    packets = []
     connection.setblocking(False)
     try:
-        for _ in range(256):
-            if not packet:
-                return None
-            sample_ns, command, live = unpack(packet)
-            if not live or sample_ns >= ready_ns:
-                batch.add(sample_ns, command, live)
+        while True:
             try:
                 packet = connection.recv(PACKET.size + 1)
             except BlockingIOError:
-                break
-        else:
-            raise RuntimeError("银河 SDK 指令队列积压过多")
+                return packets
+            if len(packets) >= capacity:
+                raise RuntimeError("银河 SDK 指令队列积压过多")
+            packets.append(packet)
+            if not packet:
+                return packets
     finally:
         connection.settimeout(WATCHDOG_PERIOD)
+
+
+def newest_command(connection, first_packet, ready_ns, previous=None, buffered=()):
+    """Process already read packets and new arrivals with the same cancellation barriers."""
+    batch = PacketBatch(previous)
+    packets = [first_packet, *buffered]
+    if packets[-1]:
+        packets.extend(queued_packets(connection, COMMAND_BATCH_LIMIT - len(packets)))
+    for packet in packets:
+        if not packet:
+            return None
+        sample_ns, command, live = unpack(packet)
+        if not live or sample_ns >= ready_ns:
+            batch.add(sample_ns, command, live)
     return batch.result()
+
+
+def check_arm_queue(connection, buffered, scan, ready_ns, original):
+    """Preserve pending packet order and refuse to finish work revoked by any later packet."""
+    packets = queued_packets(connection, COMMAND_BATCH_LIMIT - len(buffered))
+    buffered.extend(packets)
+    interrupted = False
+    for packet in packets:
+        if not packet:
+            raise ArmCommandInterrupted()
+        sample_ns, command, live = unpack(packet)
+        if live and sample_ns < ready_ns:
+            continue
+        scan.add(sample_ns, command, live)
+        if (not live or not command.enabled or command.epoch != original.epoch or
+                any(before and (not after or (before < 0) != (after < 0))
+                    for before, after in zip(original.speeds, command.speeds))):
+            interrupted = True
+    if interrupted:
+        raise ArmCommandInterrupted()
+
+
+def apply_current_motion(session, connection, command, sample_ns, ready_ns, buffered):
+    """Install the pending-packet checkpoint only for ARM operations."""
+    if command.mode != MODE_ARM:
+        return session.apply(command, sample_ns)
+    scan = PacketBatch(command)
+    return session.apply(
+        command, sample_ns, lambda: check_arm_queue(connection, buffered, scan, ready_ns, command),
+    )
 
 
 def serve_sdk(connection, session, clock=time.monotonic_ns):
@@ -210,6 +262,8 @@ def serve_sdk(connection, session, clock=time.monotonic_ns):
     last_received_ns = None
     last_motion_ns = None
     rejected_arm_epoch = None
+    buffered = []
+    skip_buffered_motion = False
     connection.settimeout(WATCHDOG_PERIOD)
     try:
         session.connect()
@@ -217,14 +271,20 @@ def serve_sdk(connection, session, clock=time.monotonic_ns):
         if connection.send(SDK_READY) != len(SDK_READY):
             raise RuntimeError("银河 SDK 就绪通知未完整发送")
         while True:
-            try:
-                packet = connection.recv(PACKET.size + 1)
-            except socket.timeout:
-                check_sdk_watchdog(session, last_received_ns, last_motion_ns, clock())
-                continue
+            if buffered:
+                packet, *remaining = buffered
+                buffered.clear()
+            else:
+                try:
+                    packet = connection.recv(PACKET.size + 1)
+                except socket.timeout:
+                    check_sdk_watchdog(session, last_received_ns, last_motion_ns, clock())
+                    continue
+                remaining = ()
             if not packet:
                 return
-            latest = newest_command(connection, packet, ready_ns, gate.last)
+            latest = newest_command(connection, packet, ready_ns, gate.last, remaining)
+            suppress_motion, skip_buffered_motion = skip_buffered_motion, False
             now_ns = clock()
             check_sdk_watchdog(session, last_received_ns, last_motion_ns, now_ns)
             if latest is None:
@@ -251,11 +311,20 @@ def serve_sdk(connection, session, clock=time.monotonic_ns):
                 rejected_arm_epoch = None
             if not gate.allow(zero_ns is not None and 0 <= now_ns - zero_ns < COMMAND_TIMEOUT_NS):
                 continue
+            # Keep genuine zero evidence for a future batch, with no movement from the batch
+            # that revoked the active command.
+            if suppress_motion:
+                continue
             last_motion_ns = sample_ns if command.moving else None
             if command.moving:
                 try:
-                    if not session.apply(command, sample_ns):
+                    if not apply_current_motion(session, connection, command, sample_ns,
+                                                ready_ns, buffered):
                         return
+                except ArmCommandInterrupted:
+                    session.stop()
+                    last_motion_ns = None
+                    skip_buffered_motion = True
                 except ArmPlanRejected as error:
                     session.stop()
                     last_motion_ns = None
