@@ -25,3 +25,10 @@
 - 目标机 Foxy 隔离域 96 的无 SDK 端到端干运行 64 场景、496 条消息通过，`ROS_SMOKE_EXIT=0`；覆盖两臂六轴正负、松 LB、夹爪、模式、0.35 比例、层切换、断流归零及回中门禁、NaN、新接收器清选臂和返回底盘。断流本身保留选臂显示，输出全零且禁用；须松键回中后恢复。
 - 原生 SDK 1.10 / G1 v2.2 只读 IK、FK、三点碰撞及双臂目标构造通过，未调用执行器。首次零位移持姿测试两次 native IK `FAULT` 均安全拒绝，未发送控制器管理或目标；持姿测试未通过，需查明后现场重验。
 - 待办：最终版目标机重建和完整测试、完整真实接收器入口检查、现场零位移持姿验收；具备条件后由 root 部署，并核对 enabled、active、SDKready 与参数及失败回退。2026-12-03 09:33 正式服务仍为 `waist-20261202`、active/enabled，接收器已重新出现；新版本尚未部署。实物抓放、负载、制动和工具 TCP 偏置仍需现场验证。
+
+## 目标机重建与故障排查（2026-12-03 09:54:39）
+
+- root 汇报：`335e273` 完整包 SHA-256 `4dc594480dd36ff55e88dcadc753f1664d8aee15e20012ebf42efe6a0405e938`；目标 `/home/galbot/galbot_joy_releases/arms-20261203` 的 46 文件校验通过，清洁 ROS 环境 colcon 构建 16.5 秒成功。目标 `build/wheeltec_joy` 中 `ctest -R '^(galbot_.*|xmllint)$'` 4/4，包含 Python 92 项、无跳过。原 schema 失败已修复；此前全量 11 项 CTest 中 5 项版权/风格未过，不能称全量通过。
+- `/dev/shm` 满额导致 Embosa 创建 SHM 段失败，原生 MPS 初始化超时。root 复核全部 539 个进程 maps/FD、双快照及年龄、锁和 inode/大小/mtime 后，仅清 1283 个无人引用的旧 fastrtps 段（26902368256 字节）；可用约 26 GiB，使用率由 100% 至 19%，保留活动段及其他共享内存对象，未重启服务。旧正式服务 PID 469856、NRestarts 1 不变。
+- 空间恢复后新客户端仍发现不到 MPS/HPU 管理端点，UDP-only 探针未恢复。`service_motion_plan` 11711 状态仍发布；WBC 订阅 09:35 在回收前已停止。`hpu_task_command` 单组件重启确有发生，但新客户端 servers 仍为 0。不能盲杀连接 WBC 目标和控制器的 MPS。root 已询问现场静止、无悬挂物且有人看护，确认后才计划短暂停遥控并重启 `discovery_server.service`；双臂版暂不部署，旧正式服务保持 enabled/active。
+- 完整真实 USB 干运行首测为外部观察器 QoS 不匹配：传感器 best-effort 与可靠订阅不兼容，ready 未使用 transient_local；产品 guard 已绑定、输入就绪。观察器已修正，重跑待结果。现场持姿、实物动作和发布后核验仍待完成。
