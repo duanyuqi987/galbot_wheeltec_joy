@@ -12,7 +12,7 @@ import galbot_base_bridge as bridge
 import galbot_base_runtime as app
 from galbot_base_runtime import BaseOnlySession, BaseOnlyWorker, Runtime, RuntimeConfig
 from galbot_joy_device_guard import JoySnapshot
-from galbot_teleop_protocol import ARM_LEFT, MODE_ARM, Command
+from galbot_teleop_protocol import ARM_LEFT, MODE_ARM, MODE_HEAD, Command, verify_order
 
 PATH = "/dev/input/by-id/usb-Flydigi_Dune_Fox-event-joystick"
 
@@ -219,6 +219,9 @@ class RuntimeTest(unittest.TestCase):
             {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_V_ANGULAR": "0"},
             {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_TORSO_ENABLED": "yes"},
             {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_TORSO_ENABLED": ""},
+            {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_HEAD_ENABLED": "yes"},
+            {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_ARM_BACKEND": ""},
+            {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_ARM_BACKEND": "mock"},
             {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_TORSO_ENABLED": "1",
              "GALBOT_JOY_V_WAIST": "inf"},
             {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_TORSO_ENABLED": "1",
@@ -233,6 +236,8 @@ class RuntimeTest(unittest.TestCase):
 
         config = RuntimeConfig.from_env({"GALBOT_JOY_DEVICE_PATH": PATH})
         self.assertFalse(config.torso_enabled)
+        self.assertFalse(config.head_enabled)
+        self.assertEqual(config.arm_backend, "disabled")
         self.assertEqual((config.waist_limit, config.height_limit), (0.10, 0.01))
         self.assertEqual(config, RuntimeConfig.from_env({
             "GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_V_WAIST": "unused",
@@ -246,6 +251,7 @@ class RuntimeTest(unittest.TestCase):
             Command(1, enabled=True, body=(0.1, 0, 0.01, 0)),
             Command(1, MODE_ARM, ARM_LEFT, True, linear=(0.01, 0, 0)),
             Command(1, MODE_ARM, ARM_LEFT, True, gripper=0.01),
+            Command(1, MODE_HEAD, enabled=True, head=(0.1, 0)),
         ):
             with self.subTest(command=command), self.assertRaises(ValueError):
                 session.apply(command, self.now)
@@ -254,17 +260,56 @@ class RuntimeTest(unittest.TestCase):
         """子进程必须执行当前底盘字节码，且不可继承打开双臂的设置。"""
         entry = Path("galbot_base_runtime.pyc").resolve()
         with patch.object(bridge, "sdk_environment", return_value={
-            "GALBOT_JOY_ARM_BACKEND": "ik_pvt",
+            "GALBOT_JOY_ARM_BACKEND": "ik_pvt", "GALBOT_JOY_HEAD_ENABLED": "1",
         }), patch.object(bridge.SdkWorker, "_start") as start:
             worker = BaseOnlyWorker(worker_path=entry)
         start.assert_called_once()
         self.assertEqual(worker._worker_path, entry)
         self.assertEqual(worker._env["GALBOT_JOY_ARM_BACKEND"], "disabled")
+        self.assertEqual(worker._env["GALBOT_JOY_HEAD_ENABLED"], "0")
+        self.assertEqual(worker._close_timeout, 3.0)
+
+    def test_sdk_child_enables_only_the_requested_groups(self):
+        """头部、手臂和躯干开关通过同一子进程环境独立传入。"""
+        with patch.object(bridge, "sdk_environment", return_value={}), \
+                patch.object(bridge.SdkWorker, "_start"):
+            worker = BaseOnlyWorker(arm_backend="disabled", head_enabled=True, torso_enabled=True)
+        self.assertEqual(worker._env, {
+            "GALBOT_JOY_ARM_BACKEND": "disabled", "GALBOT_JOY_HEAD_ENABLED": "1",
+            "GALBOT_JOY_TORSO_ENABLED": "1",
+        })
+        self.assertEqual(worker._close_timeout, 15.0)
+
+    def test_sdk_optional_actions_forward_check_to_parent_and_skip_body(self):
+        """即使启用原生躯干，ARM 与 HEAD 仍使用自身的队列撤销回调。"""
+        arm = Command(1, MODE_ARM, ARM_LEFT, True, gripper=0.01)
+        head = Command(2, MODE_HEAD, enabled=True, head=(0.12, -0.08))
+
+        def check_pending():
+            """代表子进程队列确认点，未执行真实 SDK。"""
+            return None
+
+        for arm_backend, head_enabled, allowed, denied in (
+            ("ik_pvt", False, arm, head), ("disabled", True, head, arm),
+        ):
+            with self.subTest(arm=arm_backend, head=head_enabled), \
+                    patch.object(bridge.SdkSession, "apply", return_value=True) as parent:
+                session = BaseOnlySession(
+                    lambda: self.fail("unexpected SDK"), torso_enabled=True,
+                    arm_backend=arm_backend, head_enabled=head_enabled,
+                )
+                self.assertTrue(session.apply(allowed, self.now, check_pending))
+                parent.assert_called_once_with(allowed, self.now, check_pending)
+                with self.assertRaises(ValueError):
+                    session.apply(denied, self.now, check_pending)
 
     def test_dry_run_main_does_not_open_sdk_or_take_live_lock(self):
         """正常的干运行 CLI 只创建不含 SDK 的入口，并能响应停止。"""
         handlers = {}
-        with patch.dict(os.environ, {"GALBOT_JOY_DEVICE_PATH": PATH}), \
+        with patch.dict(os.environ, {
+            "GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_ARM_BACKEND": "ik_pvt",
+            "GALBOT_JOY_HEAD_ENABLED": "1",
+        }), \
                 patch.object(app.signal, "signal", side_effect=handlers.__setitem__), \
                 patch.object(app.time, "sleep", side_effect=lambda _: handlers[signal.SIGINT](0, None)), \
                 patch.object(app, "Runtime") as runtime, patch.object(app, "lock_control") as lock, \
@@ -292,3 +337,33 @@ class RuntimeTest(unittest.TestCase):
         self.runtime._cancel()
         self.assertIn("升降 0.000 m/s，腰部 0.000 rad/s", self.messages[-1])
         self.assertFalse(self.sent)
+
+    def test_head_cancel_keeps_scope_and_dry_run_logs_head_rates(self):
+        """头部关闭路径保持合法路由，干运行同时展现模式、速率及停止。"""
+        config = RuntimeConfig.from_env({"GALBOT_JOY_DEVICE_PATH": PATH,
+                                         "GALBOT_JOY_HEAD_ENABLED": "1"})
+        runtime = Runtime(config, self, receiver_factory=self.open_receiver,
+                          clock=lambda: self.now, wall_clock=lambda: self.wall,
+                          log=self.messages.append)
+        self.device_present = True
+        for y_generation, rb, hat in ((0, 0, (0, 0)), (1, 0, (0, 0)),
+                                      (1, 1, (0, 0)), (1, 1, (1, -1))):
+            self.wall += 50_000_000
+            self.now += 50_000_000
+            self.input = JoySnapshot((0, 0, 1, 0, 0, 1, *hat), (0, 0, 0, 0, 0, rb),
+                                     0, 0, (0, 0, 0, y_generation), 8 if y_generation else 0,
+                                     self.wall)
+            runtime.tick()
+        active, _, live = self.sent[-1]
+        self.assertTrue(live)
+        self.assertEqual((active.mode, active.head), (MODE_HEAD, (0.12, -0.08)))
+        self.assertTrue(any("模式为头部，" in line for line in self.messages))
+        runtime.close()
+        stopped, sample_ns, live = self.sent[-1]
+        verify_order(active, stopped)
+        self.assertEqual((stopped.mode, stopped.moving, sample_ns, live), (MODE_HEAD, False, 0, False))
+        runtime._worker = None
+        runtime._send(active, self.now)
+        self.assertEqual(self.messages[-1], "干运行 头部偏航 0.120 rad/s，俯仰 -0.080 rad/s")
+        runtime._cancel()
+        self.assertEqual(self.messages[-1], "干运行 头部偏航 0.000 rad/s，俯仰 0.000 rad/s")

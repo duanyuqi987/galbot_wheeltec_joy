@@ -1,6 +1,9 @@
-# 银河底盘独立运行环境。使用本机配套的 SDK。
+# 银河 G1 独立遥控环境。使用本机配套的 SDK。
 GALBOT_SDK_DIR=/data/galbot/lib
+
+# 独立控制机械臂和头部。Y 切换操作场景；仅开启头部时在该场景单独按 RB。
 GALBOT_JOY_ARM_BACKEND=disabled
+GALBOT_JOY_HEAD_ENABLED=0
 
 # 安装时将 REPLACE_ME 替换为本机飞智接收器实际的 by-id 标识。
 GALBOT_JOY_DEVICE_PATH=/dev/input/by-id/usb-Flydigi_Flydigi_Dune_Fox_REPLACE_ME-event-joystick

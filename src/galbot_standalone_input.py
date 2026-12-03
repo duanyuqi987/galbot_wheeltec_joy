@@ -1,0 +1,217 @@
+"""无 ROS 入口的模式、双臂与头部输入门禁。"""
+
+import math
+from typing import NamedTuple
+
+from galbot_joy_device_guard import (
+    A_BUTTON, B_BUTTON, FACE_BUTTONS, HAT_AXES, LB_BUTTON, RB_BUTTON, STICK_AXES,
+    TRIGGER_AXES, TRIGGER_DEADZONE, X_BUTTON, Y_BUTTON,
+)
+from galbot_teleop_protocol import (
+    ARM_LEFT, ARM_NONE, ARM_RIGHT, HEAD_LIMITS, MODE_ARM, MODE_BASE, MODE_HEAD,
+    Command,
+)
+
+DEADZONE = 0.12
+FACE_MASK = sum(1 << button for button in FACE_BUTTONS)
+
+
+def scale(axis, limit):
+    """将死区外的输入映射到对应速度上限，保留轴的符号。"""
+    magnitude = max(0.0, abs(axis) - DEADZONE)
+    return math.copysign(limit * (magnitude / (1.0 - DEADZONE)), axis)
+
+
+def trigger(axis):
+    """飞智扳机释放为 +1，转换为去除死区后的 0 至 1 压力。"""
+    return max(0.0, (1.0 - axis) / 2.0 - TRIGGER_DEADZONE) / (1.0 - TRIGGER_DEADZONE)
+
+
+def bounded(vector, limit):
+    """限制三轴合成速率，保留推杆的方向和比例。"""
+    factor = limit / max(1.0, math.hypot(*vector))
+    return tuple(value * factor for value in vector)
+
+
+class Controls(NamedTuple):
+    """光标轴和肩键已经过校验、归一化并消除死区。"""
+
+    sticks: tuple
+    triggers: tuple
+    hat: tuple
+    lb: bool
+    rb: bool
+
+    @classmethod
+    def from_snapshot(cls, joy, head_enabled):
+        """按飞智固定映射解析快照，拒绝缺轴、非法键和非离散十字键。"""
+        if (len(joy.axes) <= TRIGGER_AXES[-1] or len(joy.buttons) <= RB_BUTTON or
+                not all(math.isfinite(axis) and -1.0 <= axis <= 1.0 for axis in joy.axes) or
+                not all(type(button) is int and button in (0, 1) for button in joy.buttons)):
+            raise ValueError("飞智接收器的轴或按钮值无效")
+        hat = tuple(joy.axes[index] for index in HAT_AXES if index < len(joy.axes))
+        if (len(hat) == 1 or (head_enabled and not hat) or
+                any(value not in (-1.0, 0.0, 1.0) for value in hat)):
+            raise ValueError("飞智接收器的十字键状态无效")
+        return cls(
+            tuple(scale(joy.axes[index], 1.0) for index in STICK_AXES),
+            tuple(trigger(joy.axes[index]) for index in TRIGGER_AXES), hat,
+            bool(joy.buttons[LB_BUTTON]), bool(joy.buttons[RB_BUTTON]),
+        )
+
+    @property
+    def sticks_triggers_centered(self):
+        """摇杆与扳机均处于各自死区时允许保留头部作用域。"""
+        return not (any(self.sticks) or any(self.triggers))
+
+    @property
+    def centered(self):
+        """进入新操作层之前需要摇杆、扳机和可用十字键均回中。"""
+        return self.sticks_triggers_centered and not any(self.hat)
+
+    @property
+    def neutral(self):
+        """面键和释放后的重新使能都要求双肩松开与回中。"""
+        return self.centered and not (self.lb or self.rb)
+
+
+class ManipulatorInput:
+    """解读已验证硬件的边沿与摇杆，生成互斥的 ARM、HEAD 指令。"""
+
+    def __init__(self, *, arm_enabled, head_enabled):
+        """每次物理连接从 BASE、未选臂、普通档和无授权开始。"""
+        self._arm_enabled = arm_enabled
+        self._head_enabled = head_enabled
+        self.mode = MODE_BASE
+        self.arm = ARM_NONE
+        self.precision = False
+        self._generations = None
+        self._seen_neutral = False
+        self._was_neutral = False
+        self._arm_ready = False
+        self._rotation = False
+        self._layer_pending = False
+        self._head_active = False
+        self._head_locked = False
+
+    def consume(self, joy):
+        """返回当前组选路和速度，以及是否必须在新 epoch 先发送零帧。"""
+        inputs = Controls.from_snapshot(joy, self._head_enabled)
+        lb_released, rb_released, presses = self._edges(joy)
+        was_neutral, seen_neutral = self._was_neutral, self._seen_neutral
+        self._was_neutral = inputs.neutral
+        self._seen_neutral = seen_neutral or inputs.neutral
+        if (seen_neutral and inputs.neutral and not (self._head_active or self._head_locked)
+                and self._face_press(presses)):
+            self._arm_ready = self.arm != ARM_NONE
+            self._rotation = self._layer_pending = False
+            return self._idle(), True
+        if self.mode == MODE_BASE:
+            return Command(), False
+        if self._head_active:
+            return self._head(inputs, lb_released or rb_released)
+        if self._head_locked:
+            if inputs.neutral:
+                self._head_locked = False
+                self._arm_ready = self.arm != ARM_NONE
+            return self._idle(), lb_released or rb_released
+        if self._head_enabled and inputs.rb and not inputs.lb:
+            return self._enter_head(was_neutral and inputs.centered and
+                                    not (lb_released or rb_released))
+        return self._arm(inputs, lb_released, rb_released)
+
+    def _edges(self, joy):
+        """消耗原始代次，每个快照只认一个有资格的单次面键按下沿。"""
+        generations = (joy.lb_generation, joy.rb_generation, *joy.press_generations)
+        mask = joy.eligible_mask
+        if (len(generations) != 2 + len(FACE_BUTTONS) or
+                any(type(value) is not int or value < 0 for value in generations) or
+                type(mask) is not int or not 0 <= mask <= FACE_MASK):
+            raise ValueError("飞智接收器的按钮代次或按下资格异常")
+        previous, self._generations = self._generations, generations
+        if previous is None:
+            return False, False, 0
+        lb, rb, *face = (new - old for new, old in zip(generations, previous))
+        if min(lb, rb, *face) < 0:
+            raise RuntimeError("接收器按钮代次倒退")
+        presses = sum(1 << button for button, count in zip(FACE_BUTTONS, face) if count)
+        if sum(face) != 1 or presses & mask != presses:
+            presses = 0
+        return bool(lb), bool(rb), presses
+
+    def _face_press(self, presses):
+        """切换模式或更新选臂与档位，只有发生实际变更才返回边界。"""
+        if presses == 1 << Y_BUTTON:
+            self.mode = MODE_ARM if self.mode == MODE_BASE else MODE_BASE
+            self.arm = ARM_NONE
+            self.precision = False
+            return True
+        if self.mode != MODE_ARM or not self._arm_enabled:
+            return False
+        if presses == 1 << A_BUTTON:
+            self.precision = not self.precision
+            return True
+        if presses in (1 << X_BUTTON, 1 << B_BUTTON):
+            requested = ARM_LEFT if presses == 1 << X_BUTTON else ARM_RIGHT
+            self.arm = ARM_NONE if self.arm == requested else requested
+            return True
+        return False
+
+    def _idle(self):
+        """保持 ARM 选路，但仅启用 HEAD 时待命使用无授权执行器的 BASE 零帧。"""
+        if self.mode == MODE_ARM and self._arm_enabled:
+            return Command(mode=MODE_ARM, arm=self.arm, precision=self.precision,
+                           rotation_mode=self._rotation)
+        return Command()
+
+    def _enter_head(self, qualified):
+        """RB 从完全中立单独按下才进入 HEAD。其他 RB 持按需重新松开回中。"""
+        self._arm_ready = self._rotation = self._layer_pending = False
+        self._head_active = qualified
+        self._head_locked = not qualified
+        return (Command(mode=MODE_HEAD) if qualified else self._idle()), True
+
+    def _head(self, inputs, shoulder_released):
+        """头部只输出十字键偏航/俯仰，冲突或松肩立刻退出作用域。"""
+        if shoulder_released or inputs.lb or not inputs.rb or not inputs.sticks_triggers_centered:
+            self._head_active = False
+            self._head_locked = not inputs.neutral
+            self._arm_ready = inputs.neutral and self.arm != ARM_NONE
+            return self._idle(), True
+        rates = tuple(axis * limit for axis, limit in zip(inputs.hat, HEAD_LIMITS))
+        return Command(mode=MODE_HEAD, enabled=any(rates), head=rates), False
+
+    def _arm(self, inputs, lb_released, rb_released):
+        """LB 从中立取得资格，肩键代次和姿态层变化先清零再重新授权。"""
+        if self.arm == ARM_NONE:
+            return self._idle(), lb_released or rb_released
+        rotation = inputs.lb and inputs.rb
+        layer_changed = rotation != self._rotation or (rotation and rb_released)
+        self._rotation = rotation
+        if not inputs.lb or lb_released:
+            self._arm_ready = inputs.neutral
+            self._layer_pending = False
+        elif layer_changed:
+            self._layer_pending = True
+        elif self._layer_pending and inputs.centered:
+            # 当前帧只提供新的零证据，下一帧才可动作。
+            self._layer_pending = False
+            return self._idle(), False
+        boundary = layer_changed or lb_released or rb_released
+        if boundary or not inputs.lb or not self._arm_ready or self._layer_pending:
+            return self._idle(), boundary
+        return self._arm_motion(inputs), False
+
+    def _arm_motion(self, inputs):
+        """沿用单臂 XYZ/RPY 映射与速率范数，双扳机冲突时停止夹爪。"""
+        left_x, left_y, right_x, right_y = inputs.sticks
+        lt, rt = inputs.triggers
+        fine = self.precision
+        motion = (
+            {"angular": bounded((right_x, left_y, left_x), math.radians(1.0 if fine else 5.0))}
+            if self._rotation else
+            {"linear": bounded((left_y, left_x, right_y), 0.005 if fine else 0.02)}
+        )
+        gripper_rate = (lt - rt) * (0.005 if fine else 0.01) if not (lt and rt) else 0.0
+        return Command(mode=MODE_ARM, arm=self.arm, enabled=True, precision=fine,
+                       rotation_mode=self._rotation, gripper=gripper_rate, **motion)

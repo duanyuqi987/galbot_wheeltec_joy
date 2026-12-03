@@ -1,8 +1,9 @@
 #!/usr/bin/python3
-"""无 ROS 的飞智手柄底盘和可选躯干入口。"""
+"""无 ROS 的银河 G1 飞智手柄入口。"""
 
 import argparse
 from contextlib import ExitStack
+from dataclasses import replace
 from functools import partial
 import math
 import os
@@ -21,20 +22,22 @@ from galbot_base_bridge import (
     serve_sdk, stop_on_signal,
 )
 from galbot_joy_device_guard import BoundReceiver, LB_BUTTON, RB_BUTTON, STICK_AXES, joystick_path
+from galbot_standalone_input import DEADZONE, ManipulatorInput, scale
 from galbot_teleop_protocol import (
-    ARM_NONE, BODY_LIMITS, COMMAND_TIMEOUT_NS, MODE_BASE, Command, PacketBatch, unpack,
+    ARM_LEFT, ARM_NONE, ARM_RIGHT, BODY_LIMITS, COMMAND_TIMEOUT_NS, MODE_ARM, MODE_BASE,
+    MODE_HEAD, Command, PacketBatch, unpack, validate,
 )
 from galbot_torso_control import TorsoController
 
 LOCK_PATH = "/run/galbot-joy/control.lock"
-DEADZONE = 0.12
 RETRY_NS = 250_000_000
 TICK_SECONDS = 0.05
+SCOPED_CLOSE_TIMEOUT_SECONDS = 15.0
 INPUT_ERRORS = (OSError, RuntimeError, ValueError, IndexError)
 
 
 class RuntimeConfig(NamedTuple):
-    """经过校验的接收器、底盘和可选躯干上限。"""
+    """经过校验的接收器、速度与可选执行器配置。"""
 
     device_path: Path
     device_name: str
@@ -43,6 +46,8 @@ class RuntimeConfig(NamedTuple):
     torso_enabled: bool
     waist_limit: float
     height_limit: float
+    arm_backend: str = "disabled"
+    head_enabled: bool = False
 
     @classmethod
     def from_env(cls, env):
@@ -59,7 +64,8 @@ class RuntimeConfig(NamedTuple):
         if enabled:
             waist = positive_limit(env, "GALBOT_JOY_V_WAIST", waist, BODY_LIMITS[1])
             height = positive_limit(env, "GALBOT_JOY_V_TORSO", height, BODY_LIMITS[2])
-        return cls(path, name, linear, angular, enabled, waist, height)
+        return cls(path, name, linear, angular, enabled, waist, height,
+                   arm_backend(env), head_enabled(env))
 
 
 def torso_enabled(env):
@@ -68,6 +74,22 @@ def torso_enabled(env):
     if value not in ("0", "1"):
         raise ValueError("GALBOT_JOY_TORSO_ENABLED 只允许 0 或 1")
     return value == "1"
+
+
+def head_enabled(env):
+    """父入口和 SDK 子进程只接受显式的头部启用标志。"""
+    value = env.get("GALBOT_JOY_HEAD_ENABLED", "0")
+    if value not in ("0", "1"):
+        raise ValueError("GALBOT_JOY_HEAD_ENABLED 只允许 0 或 1")
+    return value == "1"
+
+
+def arm_backend(env):
+    """未经配置不加载手臂后端，拒绝无法识别的配置值。"""
+    value = env.get("GALBOT_JOY_ARM_BACKEND", "disabled")
+    if value not in ("disabled", "ik_pvt"):
+        raise ValueError("GALBOT_JOY_ARM_BACKEND 只允许 disabled 或 ik_pvt")
+    return value
 
 
 def positive_limit(env, key, default, upper):
@@ -79,12 +101,6 @@ def positive_limit(env, key, default, upper):
     if not 0.0 < value <= upper:
         raise ValueError(f"{key} 必须为正数且不超过 {upper}")
     return value
-
-
-def scale(axis, limit):
-    """把死区外的摇杆轴等比例映射到带符号的速度。"""
-    magnitude = max(0.0, abs(axis) - DEADZONE)
-    return math.copysign(limit * (magnitude / (1.0 - DEADZONE)), axis)
 
 
 class ShoulderInput:
@@ -112,8 +128,8 @@ class ShoulderInput:
         return (rates if pressed and self.ready else (0.0, 0.0)), released
 
 
-class BaseInput:
-    """在同一个原始时效下独立处理左右肩键和摇杆。"""
+class StandaloneInput:
+    """为底盘、躯干、手臂和头部共享原始采样时效与控制代次。"""
 
     def __init__(self, config):
         """新进程从未获使能的代次开始。"""
@@ -125,12 +141,22 @@ class BaseInput:
         """断线或坏帧后建立新代次并丢弃旧的采样与按键资格。"""
         self.epoch += 1
         self.sample_ns = None
+        self._source = SourceClock()
+        self._reset_shoulders()
+        self.command = Command(self.epoch)
+        config = self._config
+        allow_arm = config.arm_backend == "ik_pvt"
+        self._manipulator = (ManipulatorInput(arm_enabled=allow_arm,
+                                              head_enabled=config.head_enabled)
+                             if allow_arm or config.head_enabled else None)
+
+    def _reset_shoulders(self):
+        """重新建立 BASE 的左右肩独立使能。"""
         self.left = ShoulderInput()
         self.right = ShoulderInput()
-        self._source = SourceClock()
 
-    def consume(self, joy, now_ns, wall_ns):
-        """仅用新鲜快照更新授权，同批松开再按也必须重新归中。"""
+    def _fresh_sample(self, joy, now_ns, wall_ns):
+        """换算未过期且未用过的原始时间，拒绝在接收时续期。"""
         if type(joy.stamp_ns) is not int:
             raise ValueError("手柄快照时间戳格式异常")
         ns_per_second = 1_000_000_000
@@ -140,6 +166,35 @@ class BaseInput:
         if sample_ns is None or sample_ns == self.sample_ns:
             raise RuntimeError("接收器采样超时或时间异常")
         self.sample_ns = sample_ns
+        return sample_ns
+
+    @property
+    def route(self):
+        """报告用户选择的操作模式及当前实际使用的控制层。"""
+        if self._manipulator is None:
+            return MODE_BASE, ARM_NONE, False, False
+        if self.command.mode == MODE_HEAD:
+            return MODE_HEAD, ARM_NONE, False, False
+        state = self._manipulator
+        return state.mode, state.arm, self.command.rotation_mode, state.precision
+
+    def consume(self, joy, now_ns, wall_ns):
+        """任何重新选路先发新代次的零帧，只有 BASE 才读取底盘肩键。"""
+        sample_ns = self._fresh_sample(joy, now_ns, wall_ns)
+        if self._manipulator is not None:
+            previous_mode = self._manipulator.mode
+            command, boundary = self._manipulator.consume(joy)
+            if boundary:
+                self.epoch += 1
+            if self._manipulator.mode != previous_mode:
+                self._reset_shoulders()
+            if self._manipulator.mode != MODE_BASE:
+                self.command = replace(command, epoch=self.epoch)
+                return self.command, sample_ns
+        return self._consume_base(joy, sample_ns)
+
+    def _consume_base(self, joy, sample_ns):
+        """分别更新底盘和躯干，松开一侧不撤销另一侧的合法速度。"""
         left_x, left_y, right_x, right_y = STICK_AXES
         config = self._config
         (yaw, x), left_released = self.left.consume(
@@ -156,9 +211,11 @@ class BaseInput:
         if left_released or right_released:
             self.epoch += 1
         if not (self.left.ready or self.right.ready):
-            return Command(self.epoch), None
+            self.command = Command(self.epoch)
+            return self.command, None
         body = (x, waist, height, yaw)
-        return Command(self.epoch, enabled=any(body), body=body), sample_ns
+        self.command = Command(self.epoch, enabled=any(body), body=body)
+        return self.command, sample_ns
 
 
 class BodyCommandInterrupted(Exception):
@@ -168,26 +225,31 @@ class BodyCommandInterrupted(Exception):
 class BaseOnlySession(SdkSession):
     """在独立 SDK 进程拒绝此入口未授权的任何执行器。"""
 
-    def __init__(self, *args, torso_enabled=False, **kwargs):
-        """仅在明确开启时，采用支持准备后检查的原生躯干目标。"""
+    def __init__(self, *args, torso_enabled=False, arm_backend="disabled", head_enabled=False,
+                 **kwargs):
+        """按执行器分别授权，仅启用躯干时采用原生升降目标。"""
         self._torso_enabled = torso_enabled
+        self._arm_enabled = arm_backend == "ik_pvt"
         super().__init__(*args, torso_factory=partial(TorsoController, native_height=torso_enabled),
-                         **kwargs)
+                         head_enabled=head_enabled, **kwargs)
 
     def validate_command(self, command):
-        """从接收队列到实际执行前，拒绝非 BASE、手臂、夹爪及未开启躯干。"""
-        if (command.mode != MODE_BASE or command.arm != ARM_NONE or command.rotation_mode or
-                any(command.speeds[4:]) or
+        """拒绝本子进程未授权的手臂、夹爪、头部或躯干指令。"""
+        super().validate_command(command)
+        if ((command.mode == MODE_ARM and not self._arm_enabled) or
                 (not self._torso_enabled and any(command.body[1:3]))):
             raise ValueError("独立遥控入口拒绝未授权的执行器指令")
 
     def apply(self, command, sent_ns, check_pending=lambda: None):
         """保留旧底盘入口，躯干启用时把可能阻塞的准备移到新运动之前。"""
         self.validate_command(command)
-        if not self._torso_enabled:
+        if command.mode != MODE_BASE or not self._torso_enabled:
             return super().apply(command, sent_ns, check_pending)
+        command = validate(command)
         if not self._connected():
             return False
+        if self.accepted_scoped is not None:
+            self.stop()
 
         def verify_current():
             """先读取待收撤销，随后检查当前指令的原始时效及连接。"""
@@ -247,22 +309,37 @@ class BaseOnlySession(SdkSession):
 class BaseOnlyWorker(SdkWorker):
     """保留共用 IPC 生命周期，用本文件作为受限 SDK 进程入口。"""
 
+    def __init__(self, *args, arm_backend="disabled", head_enabled=False, torso_enabled=False,
+                 **kwargs):
+        """从父入口同步已校验的配置，默认不启动可选执行器。"""
+        self._feature_env = {
+            "GALBOT_JOY_ARM_BACKEND": arm_backend,
+            "GALBOT_JOY_HEAD_ENABLED": str(int(head_enabled)),
+            "GALBOT_JOY_TORSO_ENABLED": str(int(torso_enabled)),
+        }
+        if arm_backend == "ik_pvt" or head_enabled:
+            kwargs["close_timeout"] = SCOPED_CLOSE_TIMEOUT_SECONDS
+        super().__init__(*args, **kwargs)
+
     def _start(self):
-        """覆盖外部配置，禁止初始化或操作机械臂后端。"""
-        self._env["GALBOT_JOY_ARM_BACKEND"] = "disabled"
+        """在 SDK 子进程启动前应用父入口确认的执行器开关。"""
+        self._env.update(self._feature_env)
         super()._start()
 
 
 class Runtime:
     """以固定周期协调异步 SDK 握手、设备连接和各组指令。"""
 
-    def __init__(self, config, worker, receiver_factory=BoundReceiver, *,
+    def __init__(self, config, worker, receiver_factory=None, *,
                  clock=time.monotonic_ns, wall_clock=time.time_ns, log=print,
                  shutdown_requested=lambda: False):
         """注入设备和工厂以便干运行和自动回归不需要 ROS 或 SDK。"""
         self._config = config
         self._worker = worker
-        self._receiver_factory = receiver_factory
+        self._receiver_factory = receiver_factory or partial(
+            BoundReceiver, check_hat=config.arm_backend == "ik_pvt",
+            require_hat=config.head_enabled,
+        )
         self._clock = clock
         self._wall_clock = wall_clock
         self._log = log
@@ -270,26 +347,45 @@ class Runtime:
         self._resources = ExitStack()
         self._receiver = None
         self._next_attempt_ns = 0
-        self._input = BaseInput(config)
+        self._input = StandaloneInput(config)
         self._worker_ready = False
         self._wait_status = None
         self._last_dry = None
+        self._last_route = None
+
+    def _report_route(self):
+        """报告实际模式、选臂与档位。仅启用头部时用头部待命标识。"""
+        route = self._input.route
+        if route == self._last_route:
+            return
+        self._last_route = route
+        mode, arm, rotation, precision = route
+        if mode == MODE_BASE:
+            self._log("模式为底盘和躯干" if self._config.torso_enabled else "模式为底盘")
+        elif mode == MODE_HEAD:
+            self._log("模式为头部，按住 RB 并用十字键偏航或俯仰")
+        elif self._config.arm_backend == "disabled":
+            self._log("模式为头部待命，双杆、扳机和十字键回中后单独按 RB")
+        else:
+            side = {ARM_NONE: "未选臂", ARM_LEFT: "左臂", ARM_RIGHT: "右臂"}[arm]
+            speed = "精细" if precision else "普通"
+            layer = "姿态" if rotation else "平移"
+            self._log(f"模式为机械臂，{side}，{speed}档，{layer}")
 
     def _send(self, command, sample_ns):
-        """用无时间的取消心跳停车，干运行只输出速度变化。"""
+        """保留真实源时间，干运行只记录选路及速度变化。"""
+        self._report_route()
         if self._worker is not None:
             self._worker.send(command, sample_ns or 0, sample_ns is not None)
             return
-        result = command.body
+        result = (command.mode, command.speeds)
         if result != self._last_dry:
             self._last_dry = result
-            x, waist, height, yaw = result
-            self._log(f"干运行 底盘前后 {x:.3f} m/s，转向 {yaw:.3f} rad/s，"
-                      f"升降 {height:.3f} m/s，腰部 {waist:.3f} rad/s")
+            self._log(dry_motion(command))
 
     def _cancel(self):
         """取消移动并维持 SDK IPC 心跳，绝不提供新的授权。"""
-        self._send(Command(self._input.epoch), None)
+        self._send(self._input.command.stopped(), None)
 
     def _connect(self):
         """定期只打开指定接收器，失败时关闭本次所有句柄并保持待命。"""
@@ -330,7 +426,10 @@ class Runtime:
             if self._worker is not None and not self._worker.check():
                 return
             self._worker_ready = True
-            self._log("底盘控制入口已就绪，等待指定飞智接收器")
+            arm = self._config.arm_backend
+            head = "开启" if self._config.head_enabled else "关闭"
+            torso = "开启" if self._config.torso_enabled else "关闭"
+            self._log(f"遥控入口已就绪，手臂后端 {arm}，头部{head}，躯干{torso}，等待指定飞智接收器")
         if self._receiver is None:
             self._connect()
             if self._receiver is None:
@@ -342,7 +441,7 @@ class Runtime:
             if snapshot is None:
                 prior_ns = self._input.sample_ns
                 if prior_ns is None:
-                    command, sample_ns = Command(self._input.epoch), None
+                    command, sample_ns = self._input.command.stopped(), None
                 elif now_ns - prior_ns >= COMMAND_TIMEOUT_NS:
                     raise RuntimeError("未收到新鲜的接收器快照")
                 else:
@@ -352,12 +451,12 @@ class Runtime:
                 command, sample_ns = self._input.consume(snapshot, now_ns, self._wall_clock())
                 if sample_ns is not None and self._clock() - sample_ns >= COMMAND_TIMEOUT_NS:
                     raise RuntimeError("遥控指令发送前已超时")
-                if self._input.left.ready != left_ready:
+                if self._input.route[0] == MODE_BASE and self._input.left.ready != left_ready:
                     self._log(
                         "输入就绪。按住 LB 左肩键并操作左摇杆" if self._input.left.ready
                         else "安全待命。请松开 LB 并将左摇杆回中"
                     )
-                if self._input.right.ready != right_ready:
+                if self._input.route[0] == MODE_BASE and self._input.right.ready != right_ready:
                     self._log(
                         "躯干输入就绪。按住 RB 右肩键并操作右摇杆" if self._input.right.ready
                         else "躯干待命。请松开 RB 并将右摇杆回中"
@@ -393,6 +492,22 @@ def lock_control(resources):
         raise RuntimeError("已有银河遥控服务持有底盘控制锁") from error
 
 
+def dry_motion(command):
+    """格式化当前执行组速度，干运行与实际指令使用相同选路。"""
+    if command.mode == MODE_HEAD:
+        yaw, pitch = command.head
+        return f"干运行 头部偏航 {yaw:.3f} rad/s，俯仰 {pitch:.3f} rad/s"
+    if command.mode == MODE_ARM:
+        vector = command.angular if command.rotation_mode else command.linear
+        units = "rad/s" if command.rotation_mode else "m/s"
+        x, y, z = vector
+        return (f"干运行 末端三轴 {x:.4f}，{y:.4f}，{z:.4f} {units}，"
+                f"夹爪 {command.gripper:.4f} m/s")
+    x, waist, height, yaw = command.body
+    return (f"干运行 底盘前后 {x:.3f} m/s，转向 {yaw:.3f} rad/s，"
+            f"升降 {height:.3f} m/s，腰部 {waist:.3f} rad/s")
+
+
 def journal(message):
     """立即输出一次状态变化，便于 systemd 日志观察。"""
     print(message, flush=True)
@@ -400,8 +515,9 @@ def journal(message):
 
 def run_sdk_worker(fd):
     """接管继承的套接字，关闭父通道时由 SDK 明确停车。"""
-    os.environ["GALBOT_JOY_ARM_BACKEND"] = "disabled"
     enabled = torso_enabled(os.environ)
+    arm = arm_backend(os.environ)
+    head = head_enabled(os.environ)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, stop_on_signal)
     with socket.socket(fileno=fd) as connection:
@@ -410,7 +526,7 @@ def run_sdk_worker(fd):
         session = BaseOnlySession(
             load_galbot_sdk, connected=lambda: not monitor.poll(0),
             log=lambda _: journal("银河 G1 SDK 已就绪"),
-            torso_enabled=enabled,
+            torso_enabled=enabled, arm_backend=arm, head_enabled=head,
         )
         serve_sdk(connection, session, validate_command=session.validate_command,
                   apply_body=session.apply_buffered_body if enabled else None)
@@ -418,7 +534,7 @@ def run_sdk_worker(fd):
 
 def main(argv=None):
     """区分公开底盘入口与内部工作进程，终止信号统一关闭控制。"""
-    parser = argparse.ArgumentParser(description="银河 G1 飞智手柄底盘和可选躯干遥控")
+    parser = argparse.ArgumentParser(description="银河 G1 飞智手柄无 ROS 遥控")
     parser.add_argument("--dry-run", action="store_true", help="只显示速度，不连接 SDK")
     parser.add_argument("--sdk-worker", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -442,7 +558,10 @@ def main(argv=None):
             worker = None
             if not args.dry_run:
                 lock_control(resources)
-                worker = BaseOnlyWorker(worker_path=__file__)
+                worker = BaseOnlyWorker(
+                    worker_path=__file__, arm_backend=config.arm_backend,
+                    head_enabled=config.head_enabled, torso_enabled=config.torso_enabled,
+                )
                 resources.callback(worker.close)
             runtime = Runtime(config, worker, log=journal, shutdown_requested=lambda: stopping)
             resources.callback(runtime.close)
@@ -452,7 +571,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 0
     except Exception as error:
-        print(f"银河底盘入口失败。 {error}", file=sys.stderr, flush=True)
+        print(f"银河遥控入口失败。 {error}", file=sys.stderr, flush=True)
         return 1
     return 0
 

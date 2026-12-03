@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""用 CPython 3.8 在开发机离线构建无源码的银河底盘发布包。"""
+"""用 CPython 3.8 在开发机离线构建无源码的银河遥控发布包。"""
 
 import argparse
 import gzip
@@ -16,11 +16,13 @@ import tempfile
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MODULES = (
     "galbot_base_runtime",
+    "galbot_standalone_input",
     "galbot_joy_device_guard",
     "galbot_base_bridge",
     "galbot_teleop_protocol",
     "galbot_torso_control",
     "galbot_arm_control",
+    "galbot_head_control",
 )
 UNIT_FILES = {
     "systemd/galbot-joy.service": "galbot-joy-runtime.service",
