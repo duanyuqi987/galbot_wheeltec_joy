@@ -133,6 +133,22 @@ class ReceiverTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "扳机"):
             guard.JoyState(5, 6)
 
+    def test_hat_mapping_reads_actual_axis_codes(self):
+        """配置头部后必须从驱动读到完整的 ABS_HAT0X/Y 映射。"""
+        axis_map = bytearray(64)
+        axis_map[6:8] = bytes((0x10, 0x11))
+        ioctl = Mock(return_value=bytes(axis_map))
+        with patch.dict(sys.modules, {"fcntl": SimpleNamespace(ioctl=ioctl)}):
+            guard.verify_hat_mapping(37, 8, required=True)
+            ioctl.assert_called_once_with(37, 0x80406A32, bytes(64))
+            guard.verify_hat_mapping(37, 6, required=False)
+            self.assertEqual(ioctl.call_count, 1)
+            with self.assertRaisesRegex(ValueError, "缺少"):
+                guard.verify_hat_mapping(37, 6, required=True)
+            ioctl.return_value = bytes(64)
+            with self.assertRaisesRegex(ValueError, "ABS_HAT0X/Y"):
+                guard.verify_hat_mapping(37, 8, required=True)
+
     def test_joydev_overflow_requires_new_connection(self):
         """已连接时再次收到内核 INIT，视为丢过事件，不发布原状态。"""
         state = guard.JoyState(6, 6)

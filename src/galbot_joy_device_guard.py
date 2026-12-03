@@ -21,6 +21,8 @@ SHOULDERS = (LB_BUTTON, RB_BUTTON)
 FACE_BUTTONS = (A_BUTTON, B_BUTTON, X_BUTTON, Y_BUTTON)
 STICK_AXES = (0, 1, 3, 4)
 TRIGGER_AXES = (2, 5)
+HAT_AXES = (6, 7)
+HAT_INPUT_CODES = (0x10, 0x11)  # Linux ABS_HAT0X, ABS_HAT0Y
 TRIGGER_DEADZONE = 0.05
 POLL_TIMEOUT_MS = 25
 READER_TIMEOUT_NS = 150_000_000
@@ -58,16 +60,35 @@ def joydev_info(fd):
     return name.split(b"\x00", 1)[0].decode("utf-8"), axes, buttons
 
 
+def verify_hat_mapping(fd, axes, required):
+    """核对 joydev 轴 6/7 的内核映射，缺少必需的十字键或映射不符时拒绝绑定。"""
+    import fcntl
+
+    if axes <= HAT_AXES[-1]:
+        if required or axes > HAT_AXES[0]:
+            raise ValueError("接收器缺少完整的十字键轴 6/7")
+        return
+    mapping = fcntl.ioctl(fd, 0x80406A32, bytes(64))  # JSIOCGAXMAP
+    if tuple(mapping[index] for index in HAT_AXES) != HAT_INPUT_CODES:
+        raise ValueError("接收器的十字键轴 6/7 映射与 ABS_HAT0X/Y 不符")
+
+
+def hat_centered(axes):
+    """有十字键时必须严格回中。旧设备没有十字轴时允许通过。"""
+    return all(axes[index] == 0.0 for index in HAT_AXES if index < len(axes))
+
+
 class JoyState:
     """新连接收到完整初始化帧后才允许发布，沿用 SDL 坐标和比例。"""
 
-    def __init__(self, axes, buttons, deadzone=0.12):
+    def __init__(self, axes, buttons, deadzone=0.12, *, check_hat_at_press=False):
         """检查飞智固定轴键映射，使用与控制节点一致的摇杆死区。"""
         if axes <= max(TRIGGER_AXES) or buttons <= RB_BUTTON:
             raise ValueError("接收器缺少摇杆、肩键或扳机")
         if not 0.0 <= deadzone < 1.0:
             raise ValueError("摇杆死区必须在 [0, 1) 内")
         self._deadzone = deadzone
+        self._check_hat_at_press = check_hat_at_press
         self.axes = [0.0] * axes
         self.buttons = [0] * buttons
         self._initial = set()
@@ -83,6 +104,7 @@ class JoyState:
             and all(abs(self.axes[index]) <= self._deadzone for index in STICK_AXES)
             and all((1.0 - self.axes[index]) / 2 <= TRIGGER_DEADZONE
                     for index in TRIGGER_AXES)
+            and (not self._check_hat_at_press or hat_centered(self.axes))
         )
 
     def _update_button(self, index, value, initial):
@@ -258,7 +280,8 @@ def wait_for_input(poller):
 class BoundReceiver:
     """保持唯一的设备身份和当前按键，拔出后交给 systemd 重新启动。"""
 
-    def __init__(self, event_path, expected_name, resources, deadzone=0.12):
+    def __init__(self, event_path, expected_name, resources, deadzone=0.12, *,
+                 check_hat=False, require_hat=False):
         """只读打开两个 by-id 接口并验证设备名及相同的物理输入节点。"""
         self._paths = (event_path, joystick_path(event_path))
         self._fds = [self._open(path, resources) for path in self._paths]
@@ -271,11 +294,13 @@ class BoundReceiver:
         if name.replace(" ", "") != expected_name.replace(" ", ""):
             raise RuntimeError(f"收到非预期手柄 {name!r}")
         event_fd, joystick_fd = self._fds
+        if check_hat or require_hat:
+            verify_hat_mapping(joystick_fd, axes, require_hat)
         poller = select.poll()
         poller.register(event_fd, 0)
         poller.register(joystick_fd, select.POLLIN)
         self._reader = JoyReader(
-            JoyState(axes, buttons, deadzone),
+            JoyState(axes, buttons, deadzone, check_hat_at_press=check_hat or require_hat),
             lambda: wait_for_input(poller),
             lambda: os.read(joystick_fd, EVENT.size * 64),
         )
