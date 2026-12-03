@@ -61,4 +61,6 @@
 <tr><td>左端具只读</td><td>12:09–12:10 <code>wbcs_joint_cli</code> errors No errors，双臂 PVT INITIALIZED/error 0。10:31:59 至至少 12:09:48 厂家左夹爪每秒报 <code>group=left_gripper, tool_type=0xff, reason=unsupported_tool_type</code>；最近开度/速度/力矩/电流反馈全 0；左侧按键信号 <code>left_key_pressed=true</code>（右侧=false），现场物理按钮状态与原因未确认。</td><td>历史左臂 DriverEstop 至 11:04:32、DriverConstructed 至 11:04:52，本次聚合未重现，不能确认当前硬件根因。请求厂家诊断左右端具匹配、左识别及按键信号。</td></tr>
 <tr><td>配套与运行状态</td><td>厂家完整日志 3559 次发布均含 metrics，含 mode_results 的发布为 0 次；安装件与同一 release 逐字节一致。原包名含 <code>G1_PO</code>，仅请厂家核对。旧 <code>waist-20261202</code> enabled/active、PID 758706、NRestarts 1。</td><td>分别请求厂家确认评分修复、按序列号/场景匹配 GBS、校验与升级失败回退。升级 GBS 本身未证明能修左臂。本轮未命令、重启、升级或部署；工单第二版仅留 TEMP，未发送/入库，原始日志不入 Git。</td></tr>
 </tbody></table></section>
+<section><h2>2026-12-03 12:12:49 — 后续只读状态</h2>
+<p>root 于 12:11:50 后只读观察：12:10:39 固定接收器路径消失，systemd 自动拉起旧服务 PID 943044、NRestarts 2；12:11:00 SDK 就绪并在 USB 缺席时等待。实际工作区仍为 <code>waist-20261202</code>，服务 enabled/active；新鲜 3 帧厂家状态仍为 <code>WORKING_MODE</code> 且 <code>ready=False</code>。本次无服务或控制写入，SSH 已退出；此前 PID 758706 为历史观察，SDK 就绪不等于厂家模式评分就绪。</p></section>
 </body></html>

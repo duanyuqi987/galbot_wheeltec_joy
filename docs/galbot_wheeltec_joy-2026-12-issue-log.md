@@ -109,3 +109,9 @@
 | 2026-12-03 12:11:24 | 当前 WORKING 但厂家评分缺失，寻找 GBS/诊断配套 | 先询问厂家序列号和场景匹配包、签名校验与升级失败回退，不将 GBS 升级视为左臂修复 | [SDK 兼容表](https://developer.galbot.com/docs/SDK/1.10.0/g1/zh/installation_version_compatibility/) 仅确认 SDK 1.10.x 与 GBS 1.18.x 大版本；[故障排除](https://developer.galbot.com/docs/SDK/1.10.0/g1/zh/troubleshooting/) 中 launcher 重启适用于 ABNORMAL，未发现 rc68 专项配套恢复或按序列号 OTA 说明；厂家完整日志 3559 次发布均有 metrics、含 mode_results 0 次，安装件与同一 release 字节一致 | 请求厂家确认评分策略生产者、签名兼容包；原包名称含 `G1_PO` 仅供核对，不预设新包编号 |
 | 2026-12-03 12:11:24 | 左夹爪持续报 `unsupported_tool_type`，左侧按键信号 `left_key_pressed=true` | 物理按键状态未知，历史驱动状态本次聚合未重现，不能确认当前硬件根因 | 12:09–12:10 双臂 PVT INITIALIZED/error 0，关节 No errors；10:31:59 至至少 12:09:48 左夹爪每秒 `tool_type=0xff`、reason unsupported，最近开度/速度/力矩/电流全 0，右侧按键信号为 false；DriverEstop 至 11:04:32、DriverConstructed 至 11:04:52 为历史 | 请求厂家确认左右端具匹配和官方识别/按键信号诊断；诊断恢复并验收两臂松 LB/断联停住保抓握后再部署 |
 | 2026-12-03 12:11:24 | 当前旧入口及操作边界 | 仅只读核实 | `waist-20261202` enabled/active、PID 758706、NRestarts 1；未命令、重启、升级或部署 | 工单第二版仅在本机 TEMP，未发送或入库；原始日志不入 Git |
+
+### 2026-12-03 12:12:49 — 后续只读状态
+
+| 时间 | 现象及结果 | 边界 |
+|---|---|---|
+| 2026-12-03 12:12:49 | root 于 12:11:50 后只读观察：12:10:39 固定接收器路径消失，systemd 自动拉起旧服务 PID 943044、NRestarts 2；12:11:00 SDK 就绪并在 USB 缺席时等待；实际工作区 `waist-20261202`，服务 enabled/active；新鲜 3 帧厂家状态为 `WORKING_MODE` 且 `ready=False` | 无服务或控制写入，SSH 已退出；此前 PID 758706 是历史观察，SDK 就绪不等于厂家模式评分就绪 |
