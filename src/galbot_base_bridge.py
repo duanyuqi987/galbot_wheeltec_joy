@@ -360,9 +360,10 @@ def sdk_environment(sdk_dir):
 class SdkWorker:
     """在 ROS 外创建 SDK 进程。只有当前桥接器可以通过本地套接字发送速度。"""
 
-    def __init__(self, clock=time.monotonic_ns):
+    def __init__(self, clock=time.monotonic_ns, *, worker_path=None):
         """启动 SDK 子进程后立即返回，后续由 ROS 定时器检查握手。"""
         self._env = sdk_environment(os.environ.get("GALBOT_SDK_DIR", SDK_DEFAULT_DIR))
+        self._worker_path = Path(worker_path or __file__).resolve()
         self._process = None
         self._connection = None
         self._clock = clock
@@ -376,7 +377,7 @@ class SdkWorker:
         try:
             with child:
                 self._process = subprocess.Popen(
-                    ["/usr/bin/python3", str(Path(__file__).resolve()), "--sdk-worker",
+                    ["/usr/bin/python3", str(self._worker_path), "--sdk-worker",
                      str(child.fileno())],
                     env=self._env, pass_fds=(child.fileno(),), start_new_session=True,
                 )
