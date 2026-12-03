@@ -9,3 +9,8 @@ GALBOT_JOY_DEVICE_NAME="Microsoft X-Box360 pad"
 # 底盘前后速度 m/s 和偏航速度 rad/s。
 GALBOT_JOY_V_LINEAR=0.35
 GALBOT_JOY_V_ANGULAR=0.20
+
+# 显式改为 1 后开启 RB 和右杆。升降速度 m/s，腰部速度 rad/s。
+GALBOT_JOY_TORSO_ENABLED=0
+GALBOT_JOY_V_WAIST=0.10
+GALBOT_JOY_V_TORSO=0.01

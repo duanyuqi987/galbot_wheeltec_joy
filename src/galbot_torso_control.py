@@ -79,12 +79,14 @@ def measured_waist(states, wall_ns):
 class TorsoController:
     """复用 leg_height_ctrl 的高度任务和独立 4/5 关节组目标。"""
 
-    def __init__(self, robot, sdk, clock=time.monotonic_ns, wall_clock=time.time_ns):
+    def __init__(self, robot, sdk, clock=time.monotonic_ns, wall_clock=time.time_ns, *,
+                 native_height=False):
         """保存厂家对象及双时钟，SDK 预热期间不读取或操作躯干。"""
         self._robot = robot
         self._sdk = sdk
         self._clock = clock
         self._wall_clock = wall_clock
+        self._native_height = native_height
         self._next_height_ns = 0
         self._next_waist_ns = 0
         self._height_active = False
@@ -92,24 +94,28 @@ class TorsoController:
         self._waist_controller_selected = False
         self._waist_hold_q5 = None
 
-    def move(self, height_rate, waist_rate, verify_current):
+    def move(self, height_rate, waist_rate, verify_current, *, before_switch=lambda: None):
         """分别限制两条目标发送频率，同时发令时共用一份已验证的直立 TF。"""
         now = self._clock()
         height_due = height_rate and now >= self._next_height_ns
         waist_due = waist_rate and now >= self._next_waist_ns
         if not (height_due or waist_due):
             return
-        if waist_due:
-            self.prepare_waist(waist_rate, verify_current)
+        if waist_due or (height_due and self._native_height):
+            self.prepare_waist(waist_rate or height_rate, verify_current, before_switch)
+        if self._native_height:
+            verify_current()
         transform = self._robot.get_transform("base_link", "head_base_link", 0, TF_TIMEOUT_MS)
         height = measured_height(transform, self._wall_clock())
         if height_due:
             self._move_height(height, height_rate, verify_current)
         if waist_due:
+            if self._native_height:
+                verify_current()
             self._move_waist(waist_rate, verify_current)
 
     def prepare_waist(self, rate, verify_current, before_switch=lambda: None):
-        """首次转腰先处理其他活动运动，再切模式并重新检查时效。"""
+        """确保原生目标使用腿高控制器，切换前后检查时效。"""
         if not rate or self._waist_controller_selected:
             return
         verify_current()
@@ -118,19 +124,25 @@ class TorsoController:
         status = self._robot.switch_controller("leg_height_ctrl")
         if status != self._sdk.ControlStatus.SUCCESS:
             raise RuntimeError(f"银河 SDK 腰部控制器切换失败 {status!r}")
-        verify_current()
         self._waist_controller_selected = True
+        verify_current()
 
     def _move_height(self, height, rate, verify_current):
         """只发送高度任务目标，出软限的方向清除此前的高度任务。"""
-        self._next_height_ns = self._clock() + UPDATE_NS
-        target = target_height(height, rate)
-        if target is None:
+        next_ns = self._clock() + UPDATE_NS
+        position = target_height(height, rate)
+        if position is None:
+            self._next_height_ns = next_ns
             self.stop(waist=False)
             return
+        target = self._height_target(position) if self._native_height else None
         verify_current()
+        self._next_height_ns = next_ns
         self._height_active = True
-        status = self._robot.set_leg_height(target, duration=DURATION, is_blocking=False)
+        if target is None:
+            status = self._robot.set_leg_height(position, duration=DURATION, is_blocking=False)
+        else:
+            status = self._robot.publish_target(target)
         if status != self._sdk.ControlStatus.SUCCESS:
             raise RuntimeError(f"银河 SDK 躯干高度发送失败 {status!r}")
 
@@ -138,19 +150,50 @@ class TorsoController:
         """从新鲜 q4 生成小步目标，保持本次转腰激活时锁存的 q5。"""
         states = self._robot.get_joint_states(joint_names=list(WAIST_JOINTS))
         q4, q5 = measured_waist(states, self._wall_clock())
-        self._next_waist_ns = self._clock() + UPDATE_NS
+        next_ns = self._clock() + UPDATE_NS
         angle = bounded_target(q4, rate, -MAX_WAIST_ANGLE, MAX_WAIST_ANGLE, MAX_WAIST_STEP)
         if angle is None:
+            self._next_waist_ns = next_ns
             self.stop(height=False)
             return
-        if self._waist_hold_q5 is None:
-            self._waist_hold_q5 = q5
-        target = self._waist_target(angle, self._waist_hold_q5)
+        held_q5 = q5 if self._waist_hold_q5 is None else self._waist_hold_q5
+        target = self._waist_target(angle, held_q5)
         verify_current()
+        self._next_waist_ns = next_ns
+        self._waist_hold_q5 = held_q5
         self._waist_active = True
         status = self._robot.publish_target(target)
         if status != self._sdk.ControlStatus.SUCCESS:
             raise RuntimeError(f"银河 SDK 腰部目标发送失败 {status!r}")
+
+    def _height_target(self, height):
+        """构造厂家三关节升降任务，避免高度快捷 API 在发送前隐式切换控制器。"""
+        sdk = self._sdk
+        config = sdk.TargetConfig()
+        config.target_data = sdk.TARGET_DATA_FRAME_POSE
+        config.target_type = sdk.TARGET_TYPE_PROVERRIDE
+        config.target_sampling = sdk.TargetSampling.TARGET_SAMPLING_S_CURVE_PROFILE
+
+        frame = sdk.FrameTriad()
+        header = sdk.Header()
+        header.frame_id = "group_base"
+        frame.header = header
+        frame.body_frame_id = "head_base_link"
+        frame.reference_frame_id = "base_link"
+        frame.pose = sdk.Pose([0.0, 0.0, height], [0.0, 0.0, 0.0, 1.0])
+
+        command = sdk.TaskCommand()
+        command.time_from_start_s = DURATION
+        command.subtask_commands = [frame]
+        task = sdk.TargetTaskTrajectory()
+        task.group_names = ["leg"]
+        task.subtask_names = ["leg_height_task"]
+        task.target_config = config
+        task.task_commands = [command]
+
+        target = sdk.SingoriXTarget()
+        target.target_task_trajectory_map = {"leg_height": task}
+        return target
 
     def _waist_target(self, q4, q5):
         """构造只针对 leg_joint4 和 leg_joint5 的厂家原生组位置目标。"""
