@@ -1,0 +1,26 @@
+[Unit]
+Description=Galbot G1 base teleoperation without ROS
+Wants=network-online.target galbot_daemon.service galbot_svc_hpu_comm.service
+After=network-online.target galbot_daemon.service galbot_svc_hpu_comm.service launcher.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=galbot
+SupplementaryGroups=input
+Environment=GALBOT_SDK_DIR=/data/galbot/lib GALBOT_JOY_ARM_BACKEND=disabled
+EnvironmentFile=/etc/default/galbot-joy
+RuntimeDirectory=galbot-joy
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
+ExecStart=/usr/bin/python3 -E -s -B -u /opt/galbot-joy/current/lib/galbot_base_runtime.pyc
+KillMode=control-group
+KillSignal=SIGINT
+TimeoutStopSec=15
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
