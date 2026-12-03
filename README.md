@@ -1,6 +1,6 @@
 # 银河 G1 手柄遥控
 
-目标机器人仅需底盘时，优先使用[无 ROS 底盘运行包](#无-ros-底盘运行包优先用于目标机器人)。下方双臂按键说明适用于另一套 ROS 遥控入口，不适用于该底盘包。
+目标机器人使用[无 ROS 运行包](#无-ros-底盘运行包优先用于目标机器人)控制底盘，并可在更新包中按需启用躯干。下方双臂按键说明适用于另一套 ROS 遥控入口，不适用于该运行包。
 
 ## 日常使用
 
@@ -60,7 +60,16 @@ LB、RB 是位于 LT、RT 扳机上方的左、右肩键。开机进入底盘模
 
 ## 无 ROS 底盘运行包：优先用于目标机器人
 
-另一台 G1 的底盘入口使用开发端生成的 CPython 3.8 字节码包。目标机器人无需 ROS 或本项目源码，仅安装包中的 `.pyc`、systemd 配置、版本及校验清单，并使用机器原有配套 SDK。字节码并非加密或保密机制。本入口仅控制底盘前后与转向，禁用机械臂后端，不提供腰部、升降、双臂或夹爪操作。旧版 ROS 源码工作区流程见下一节，适用于开发和调试。
+另一台 G1 使用开发端生成的 CPython 3.8 字节码包。目标机器人无需 ROS 或本项目源码，仅安装包中的 `.pyc`、systemd 配置、版本及校验清单，并使用机器原有配套 SDK。字节码并非加密或保密机制。默认控制底盘前后与转向；包含躯干功能的更新包可明确启用腰部旋转与升降，机械臂和夹爪后端始终禁用。既有底盘包不具备躯干功能，仅设置新环境变量不能给旧包增加功能；须先安装包含该功能且已验收的更新包。旧版 ROS 源码工作区流程见下一节，适用于开发和调试。
+
+| 操作 | 手柄输入 | 默认请求速度 |
+| --- | --- | --- |
+| 前进、后退 | 按住 LB，左摇杆前后 | 最高 0.35 m/s，随推杆幅度变化 |
+| 底盘转向 | 按住 LB，左摇杆左右 | 最高 0.20 rad/s |
+| 躯干升降（需启用） | 按住 RB，右摇杆上下 | 0.01 m/s |
+| 腰部旋转（需启用） | 按住 RB，右摇杆左右 | 0.10 rad/s |
+
+启动或重连后，左右两组各自先松开对应肩键并将对应摇杆回中，再按肩键操作。两组可同时使用；松开 LB 只停止底盘，松开 RB 只清除腰部和升降目标，摇杆对应方向回中也停止该方向。升降使用厂家三电机联动并保持上身直立，连杆运动可能带来少量水平位移。[厂家腿部高度接口说明](https://developer.galbot.com/docs/SDK/1.10.0/g1/zh/api_python_reference/#设置腿部高度set_leg_height)。腰部旋向、升降、分组停车和实际制动仍需现场验证。
 
 当前底盘入口在设备节点消失或读线程失效时撤销使能。若接收器仍在线并冻结了旧值，仅凭设备节点存活和摇杆事件静默无法判断无线是否失联。这样的场景需要验证所用接收器是否在失联时主动归零或撤下输入设备。 [Linux 摇杆设备文档](https://www.kernel.org/doc/html/v5.4/input/joydev/joystick-api.html)
 
@@ -123,7 +132,17 @@ sudo systemd-analyze verify /etc/systemd/system/galbot-joy.service
 
 将 `GALBOT_JOY_DEVICE_PATH` 中的 `REPLACE_ME` 改成本机实际 by-id 标识，核对 `GALBOT_JOY_DEVICE_NAME` 与设备名称；确认 `GALBOT_SDK_DIR=/data/galbot/lib` 对应该机器配套 SDK，`GALBOT_JOY_ARM_BACKEND=disabled`。`GALBOT_JOY_V_LINEAR`、`GALBOT_JOY_V_ANGULAR` 默认分别为 0.35 m/s、0.20 rad/s，可在允许范围内降低。不要把另一台设备的 by-id 或 SDK 目录直接当作本机事实。
 
-确认现场安全、接收器配对，松开 LB 并将左摇杆回中后，按原服务状态启动；需开机自启时启用：
+在支持躯干的更新包中，`GALBOT_JOY_TORSO_ENABLED` 缺省为 `0`（关闭），只接受 `0` 或 `1`。确认配置与现场条件后，要启用 RB 右杆操作，在 `/etc/default/galbot-joy` 添加或修改：
+
+```bash
+GALBOT_JOY_TORSO_ENABLED=1
+GALBOT_JOY_V_WAIST=0.10
+GALBOT_JOY_V_TORSO=0.01
+```
+
+腰部与升降请求速度单位分别为 rad/s 和 m/s，可在允许范围内降低。修改配置后重启服务才生效；如需仅保留底盘，将 `GALBOT_JOY_TORSO_ENABLED` 设为 `0` 并重启。升级时若保留了既有环境文件，也须明确检查该设置。
+
+确认现场安全、接收器配对，松开 LB、RB 并将左右摇杆回中后，按原服务状态启动；需开机自启时启用：
 
 ```bash
 sudo systemctl enable galbot-joy.service
@@ -133,18 +152,32 @@ journalctl -u galbot-joy.service -n 100 --no-pager
 journalctl -u galbot-joy.service -f
 ```
 
-检查日志中的 SDK 就绪、接收器连接和输入就绪；没有接收器时服务持续等待。按住 LB 操作左摇杆前后或左右，松开 LB 停止；重新连接后须重新松 LB 并回中。无 SDK 干运行可在停用真实入口并记录其原状态后执行。下面将路径替换为本机实际 by-id；命令以 `galbot` 用户及 `input` 组运行，以读取所属 `input` 组的设备节点。结束或中断后按原状态重新启动真实入口：
+检查日志中的 SDK 就绪、接收器连接和输入就绪；没有接收器时服务持续等待。重新连接后两组分别重新松肩并回中。无 SDK 干运行前需临时停真实入口。下面示例用于支持躯干的更新包，将路径替换为本机实际 by-id；命令以 `galbot` 用户及 `input` 组运行，并在退出时恢复原先运行的服务：
 
 ```bash
-sudo -u galbot -g input env \
-  GALBOT_JOY_DEVICE_PATH=/dev/input/by-id/REPLACE_WITH_ACTUAL_EVENT_JOYSTICK \
-  GALBOT_JOY_DEVICE_NAME="Microsoft X-Box360 pad" \
-  /usr/bin/python3 -E -s -B -u /opt/galbot-joy/current/lib/galbot_base_runtime.pyc --dry-run
+(
+  was_active=0
+  if systemctl is-active --quiet galbot-joy.service; then was_active=1; fi
+  restore_service() {
+    if [ "$was_active" -eq 1 ]; then
+      sudo systemctl start galbot-joy.service || echo '服务恢复失败，请检查服务状态' >&2
+    fi
+  }
+  trap restore_service EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if [ "$was_active" -eq 1 ]; then sudo systemctl stop galbot-joy.service || exit 1; fi
+  sudo -u galbot -g input env \
+    GALBOT_JOY_DEVICE_PATH=/dev/input/by-id/REPLACE_WITH_ACTUAL_EVENT_JOYSTICK \
+    GALBOT_JOY_DEVICE_NAME="Microsoft X-Box360 pad" \
+    GALBOT_JOY_TORSO_ENABLED=1 GALBOT_JOY_V_WAIST=0.10 GALBOT_JOY_V_TORSO=0.01 \
+    /usr/bin/python3 -E -s -B -u /opt/galbot-joy/current/lib/galbot_base_runtime.pyc --dry-run
+)
 ```
 
-干运行只输出速度，不加载 SDK，不验证实物运动。
+干运行显示底盘、腰部和升降请求，不加载 SDK、不驱动实物。若只验证底盘，将示例中的 `GALBOT_JOY_TORSO_ENABLED` 改为 `0`；检查两组操作和松肩后的输出，并确认服务恢复原状态；若终端或主机异常中断使清理未执行，手动检查并在原先运行时执行 `sudo systemctl start galbot-joy.service`。干运行不能验证实际运动、停车或制动。
 
-需要回退时先 `sudo systemctl stop galbot-joy.service`，将 `current` 恢复到已记录的旧版本指向，恢复备份的旧 unit 和环境配置，执行 `sudo systemctl daemon-reload`；按安装前的 enabled/active 状态恢复并检查日志。若安装前没有服务，停用新服务并保留包供排查。手动 `stop` 不会自动恢复，须明确 `start`。实际底盘运动、断联停车和制动距离必须在现场验收，SDK 或系统卡死及断电时软件无法保证物理停车。
+需要回退时先 `sudo systemctl stop galbot-joy.service`，将 `current` 恢复到已记录的旧版本指向，恢复备份的旧 unit 和环境配置，执行 `sudo systemctl daemon-reload`；按安装前的 enabled/active 状态恢复并检查日志。回退后以旧包和旧配置的实际能力为准；旧底盘包不支持躯干，即使环境中仍有 `GALBOT_JOY_TORSO_ENABLED=1` 也不会新增该功能。若安装前没有服务，停用新服务并保留包供排查。手动 `stop` 不会自动恢复，须明确 `start`。实际底盘运动、断联停车和制动距离必须在现场验收，SDK 或系统卡死及断电时软件无法保证物理停车。
 
 ## ROS 源码开发与调试
 
