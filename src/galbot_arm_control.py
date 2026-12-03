@@ -219,6 +219,8 @@ class IkPvtBackend:
         self._active = ARM_NONE
         self._needs_hold = ARM_NONE
         self._held = set()
+        self._pending_cleanup = set()
+        self._hold_failure = None
         self._opening = {}
 
     def _check(self, status, operation):
@@ -358,8 +360,10 @@ class IkPvtBackend:
 
     def send_pose(self, arm, current, linear, angular, verify_current):
         """Plan and validate an arm-only target before controller ownership and native output."""
+        if self._pending_cleanup:
+            raise RuntimeError("手臂故障清理未完成")
         if self._needs_hold not in (ARM_NONE, arm):
-            raise RuntimeError("切换手臂前必须停止旧控制器并撤销旧目标")
+            raise RuntimeError("切换手臂前必须保持旧控制组的实测位置")
         target_pose = pose_target(current.pose, linear, angular)
         for pose in (current.pose, target_pose):
             xyz = (value - torso for value, torso in zip(pose[:3], current.torso_xyz))
@@ -387,20 +391,26 @@ class IkPvtBackend:
         self._check(self._robot.publish_target(target), "手臂关节目标发送")
         verify_current()
 
-    def _stop_and_clear(self, side):
-        """Attempt controller queue stop and group CLEAR separately; report actual outcomes."""
+    def _retry_pose_cleanup(self, side):
+        """Independently attempt unfinished stop and CLEAR operations for the failed group."""
         errors = []
-        try:
-            self._check(self._robot.stop_controller(side), f"{side} 控制器停止")
-        except Exception as error:
-            errors.append(str(error))
-        try:
-            status = self._robot.publish_target(pvt_clear_target(self._sdk, side))
-            self._check(status, f"{side} 关节组目标清除")
-        except Exception as error:
-            errors.append(str(error))
-            return False, errors
-        return True, errors
+        if "stop" in self._pending_cleanup:
+            try:
+                self._check(self._robot.stop_controller(side), f"{side} 控制器停止")
+                self._pending_cleanup.remove("stop")
+            except Exception as error:
+                errors.append(str(error))
+        if "clear" in self._pending_cleanup:
+            try:
+                status = self._robot.publish_target(pvt_clear_target(self._sdk, side))
+                self._check(status, f"{side} 关节组目标清除")
+                self._pending_cleanup.remove("clear")
+            except Exception as error:
+                errors.append(str(error))
+        if errors:
+            raise RuntimeError("。 ".join([self._hold_failure, *errors]))
+        self._needs_hold = ARM_NONE
+        self._hold_failure = None
 
     def _selected_joints(self, arm):
         """Read freshly measured positions for the exact arm allowed to receive a hold."""
@@ -411,30 +421,28 @@ class IkPvtBackend:
         return tuple(positions[name] for name in names)
 
     def _hold_current_joints(self, arm, side):
-        """Restart the cleared owned PVT scope and publish its measured zero-velocity hold."""
-        self._selected_joints(arm)
-        self._check(self._robot.start_controller(side), f"{side} 保持控制器启动")
+        """Replace the owned PVT group's queue with a fresh measured zero-velocity hold."""
         positions = self._selected_joints(arm)
         target = pvt_joint_target(self._sdk, side, positions)
         self._check(self._robot.publish_target(target), f"{side} 实测关节保持发送")
 
     def hold_pose(self, arm):
-        """Stop owned pose motion and retain a measured joint hold, alongside cleanup errors."""
+        """Hold the owned controller in place or finish its scoped fallback after a failure."""
         if self._needs_hold != arm:
             return
         side = SIDE_NAMES[arm]
-        cleared, errors = self._stop_and_clear(side)
-        if cleared:
-            try:
-                self._hold_current_joints(arm, side)
-            except Exception as error:
-                errors.append(str(error))
-                _, retry_errors = self._stop_and_clear(side)
-                errors.extend(retry_errors)
-        if errors:
-            raise RuntimeError("。 ".join(errors))
-        self._held.add(arm)
+        if self._pending_cleanup:
+            self._retry_pose_cleanup(side)
+            return
         self._active = ARM_NONE
+        try:
+            self._hold_current_joints(arm, side)
+        except Exception as error:
+            self._hold_failure = str(error)
+            self._pending_cleanup.update(("stop", "clear"))
+            self._retry_pose_cleanup(side)
+            raise
+        self._held.add(arm)
         self._needs_hold = ARM_NONE
 
     def _gripper_feedback(self, arm):

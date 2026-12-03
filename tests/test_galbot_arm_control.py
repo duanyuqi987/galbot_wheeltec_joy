@@ -373,28 +373,46 @@ class IkPvtBackendTest(unittest.TestCase):
                                  [(samples[name] + goal) * 0.5
                                   for name, goal in zip(group.joint_names, q)])
                 self.driver.stop()
-                self.assertEqual(self.robot.writes[-4], ("stop", side))
-                clear = self.robot.writes[-3][1].target_group_trajectory_map
-                self.assertEqual(list(clear), [side])
-                self.assertEqual(clear[side].target_config.target_type, 2)
-                self.assertEqual(self.robot.writes[-2], ("start", side))
-                hold = self.robot.writes[-1][1].target_group_trajectory_map[side]
+                op, target = self.robot.writes[-1]
+                self.assertEqual(op, "pose")
+                groups = target.target_group_trajectory_map
+                self.assertEqual(tuple(groups), (side,))
+                hold = groups[side]
+                self.assertEqual(hold.target_config.target_type, self.sdk.TARGET_TYPE_PROVERRIDE)
                 held_joints = hold.group_commands[0].joint_commands
                 self.assertEqual([joint.position for joint in held_joints],
                                  [samples[name] for name in group.joint_names])
                 self.assertEqual([joint.velocity for joint in held_joints], [0] * 7)
 
-    def test_resume_clears_prior_task_then_starts_same_group(self):
-        """A released arm restarts only after its previous target received scoped cleanup."""
+    def test_release_with_native_restart_fault_keeps_both_arms_available(self):
+        """Replace stale goals with measured holds without touching the faulting restart API."""
+        self.robot.fail = {"start"}
         self.move(protocol.ARM_LEFT)
+        for index, measured in enumerate((0.002, 0.003)):
+            self.robot.position = measured
+            self.driver.stop()
+            self.driver.stop()
+            groups = self.robot.writes[-1][1].target_group_trajectory_map
+            self.assertEqual(tuple(groups), ("left_arm",))
+            hold = groups["left_arm"]
+            self.assertEqual(hold.target_config.target_type, self.sdk.TARGET_TYPE_PROVERRIDE)
+            self.assertEqual(self.robot.joint_names[-1], hold.joint_names)
+            joints = hold.group_commands[0].joint_commands
+            self.assertEqual([(joint.position, joint.velocity) for joint in joints],
+                             [(measured, 0.0)] * 7)
+            if index == 0:
+                self.move(protocol.ARM_LEFT)
+        self.move(protocol.ARM_RIGHT)
         self.driver.stop()
-        self.move(protocol.ARM_LEFT)
+        self.driver.stop()
         self.assertEqual([event[0] for event in self.robot.writes],
-                         ["switch", "pose", "stop", "clear", "start", "pose", "pose"])
-        self.assertEqual(self.robot.writes[-3], ("start", "left_arm"))
+                         ["switch", "pose", "pose", "pose", "pose", "switch", "pose", "pose"])
+        self.assertEqual(self.robot.writes[-3], ("switch", "right_arm_pvt_ctrl"))
+        self.assertEqual(tuple(self.robot.writes[-1][1].target_group_trajectory_map),
+                         ("right_arm",))
 
     def test_management_deadline_expires_before_target_publish(self):
-        """A switch that consumes the source-time budget can only lead to hold and CLEAR."""
+        """A switch that consumes the source-time budget can only lead to measured hold."""
         self.robot.switch_hook = lambda: setattr(self, "now", protocol.COMMAND_TIMEOUT_NS)
 
         def verify_current():
@@ -407,8 +425,7 @@ class IkPvtBackendTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "expired"):
             self.driver.drive(cmd, verify_current)
         self.driver.stop()
-        self.assertEqual([event[0] for event in self.robot.writes],
-                         ["switch", "stop", "clear", "start", "pose"])
+        self.assertEqual([event[0] for event in self.robot.writes], ["switch", "pose"])
 
     def test_bad_feedback_stops_before_switch_and_rejected_target_is_never_sent(self):
         """Old, out-of-bound, or implausible feedback is rejected without commands."""
@@ -487,8 +504,7 @@ class IkPvtBackendTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "非选中关节"):
             self.move(protocol.ARM_LEFT)
         self.driver.stop()
-        self.assertEqual([entry[0] for entry in self.robot.writes],
-                         ["switch", "stop", "clear", "start", "pose"])
+        self.assertEqual([entry[0] for entry in self.robot.writes], ["switch", "pose"])
 
     def test_path_origin_cannot_cross_the_checked_endpoint_before_publish(self):
         """A fresh joint within 0.02 rad of the goal can still lie outside the checked path."""
@@ -529,32 +545,56 @@ class IkPvtBackendTest(unittest.TestCase):
             self.move(protocol.ARM_LEFT)
         self.assertEqual(self.robot.writes, [("switch", "left_arm_pvt_ctrl")])
 
-    def test_stop_and_clear_are_attempted_even_when_other_operation_fails(self):
-        """Attempt both cleanups, and never restart a controller after a failed group CLEAR."""
-        self.move(protocol.ARM_RIGHT)
-        for action, expected in (("stop", ["stop", "clear", "start", "pose"]),
-                                 ("clear", ["stop", "clear"])):
-            with self.subTest(action=action):
+    def test_fallback_retries_only_the_failed_operations_and_preserves_original_error(self):
+        """Attempt stop and CLEAR independently, then retry only their unfinished subset."""
+        for failed in (("stop",), ("clear",), ("stop", "clear")):
+            with self.subTest(failed=failed):
+                self.move(protocol.ARM_RIGHT)
                 self.robot.writes.clear()
-                self.robot.fail = {action}
-                with self.assertRaises(RuntimeError):
+                self.robot.fail = {"pose", *failed}
+                with self.assertRaisesRegex(RuntimeError, "实测关节保持"):
                     self.driver.stop()
-                self.assertEqual([event[0] for event in self.robot.writes], expected)
-        self.robot.fail.clear()
-        self.robot.writes.clear()
-        self.driver.stop()
-        self.assertEqual([event[0] for event in self.robot.writes],
-                         ["stop", "clear", "start", "pose"])
+                self.assertEqual([op for op, *_ in self.robot.writes],
+                                 ["pose", "stop", "clear"])
+                self.assertEqual(self.robot.writes[1], ("stop", "right_arm"))
+                clear = self.robot.writes[2][1].target_group_trajectory_map
+                self.assertEqual(tuple(clear), ("right_arm",))
+                self.robot.writes.clear()
+                self.robot.fail = set(failed)
+                with self.assertRaisesRegex(RuntimeError, "实测关节保持"):
+                    self.driver.stop()
+                self.assertEqual([op for op, *_ in self.robot.writes], list(failed))
+                self.robot.writes.clear()
+                self.robot.fail.clear()
+                self.driver.stop()
+                self.driver.stop()
+                self.assertEqual([op for op, *_ in self.robot.writes], list(failed))
 
-    def test_failed_hold_write_retries_stop_and_clear(self):
-        """A failed setpoint acceptance cannot leave a restarted arm without cleanup."""
+    def test_failed_hold_write_falls_back_once_without_resending_on_close(self):
+        """A rejected hold triggers only scoped fallback, and close does not send motion."""
         self.move(protocol.ARM_RIGHT)
         self.robot.writes.clear()
         self.robot.fail = {"pose"}
         with self.assertRaisesRegex(RuntimeError, "实测关节保持"):
             self.driver.stop()
-        self.assertEqual([event[0] for event in self.robot.writes],
-                         ["stop", "clear", "start", "pose", "stop", "clear"])
+        self.robot.fail.clear()
+        self.driver.stop()
+        self.assertEqual([op for op, *_ in self.robot.writes], ["pose", "stop", "clear"])
+
+    def test_stale_hold_feedback_falls_back_without_publishing_a_hold(self):
+        """Never reuse old feedback or issue a motion after fallback has stopped the group."""
+        self.move(protocol.ARM_LEFT)
+        self.robot.writes.clear()
+        self.robot.joint_age = protocol.COMMAND_TIMEOUT_NS
+        with self.assertRaisesRegex(RuntimeError, "反馈时间戳异常或过期"):
+            self.driver.stop()
+        self.robot.joint_age = 0
+        self.driver.stop()
+        self.assertEqual([op for op, *_ in self.robot.writes], ["stop", "clear"])
+        self.assertEqual(self.robot.writes[0], ("stop", "left_arm"))
+        clear = self.robot.writes[1][1].target_group_trajectory_map
+        self.assertEqual(tuple(clear), ("left_arm",))
+        self.assertEqual(clear["left_arm"].target_config.target_type, self.sdk.TARGET_TYPE_CLEAR)
 
     def test_read_only_prepare_never_touches_a_controller_or_tool(self):
         """Motion client startup finishes before command readiness and issues zero writes."""
@@ -602,11 +642,11 @@ class IkPvtBackendTest(unittest.TestCase):
     def test_gripper_freeze_is_attempted_if_arm_hold_fails(self):
         """A pose cleanup error cannot bypass cancellation of an outstanding jaw opening."""
         self.move(protocol.ARM_LEFT, gripper=0.01)
-        self.robot.fail = {"stop"}
+        self.robot.fail = {"pose"}
         with self.assertRaises(RuntimeError):
             self.driver.stop()
-        self.assertEqual([event[0] for event in self.robot.writes[-5:]],
-                         ["stop", "clear", "start", "pose", "grip"])
+        self.assertEqual([event[0] for event in self.robot.writes[-4:]],
+                         ["pose", "stop", "clear", "grip"])
         self.assertEqual(self.robot.writes[-1][1:3], ("left_gripper", 0.05))
 
 

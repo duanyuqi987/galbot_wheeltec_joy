@@ -914,12 +914,10 @@ class BridgeTest(unittest.TestCase):
         writes, recovered = self.exercise_arm_socket(active,
             [(active, True), (release, True), (pressed, True)], owned=True, recover=pressed)
         self.assertEqual([op for op, *_ in writes],
-                         ["switch", "pose", "grip", "stop", "clear", "start", "pose"])
-        self.assertEqual(writes[3], ("stop", "right_arm"))
-        self.assertEqual(writes[5], ("start", "right_arm"))
-        for index in (4, 6):
-            self.assertEqual(tuple(writes[index][1].target_group_trajectory_map), ("right_arm",))
-        hold = writes[6][1].target_group_trajectory_map["right_arm"]
+                         ["switch", "pose", "grip", "pose"])
+        groups = writes[-1][1].target_group_trajectory_map
+        self.assertEqual(tuple(groups), ("right_arm",))
+        hold = groups["right_arm"]
         self.assertTrue(all(joint.velocity == 0.0 and joint.position == 0.0
                             for joint in hold.group_commands[0].joint_commands))
         self.assertEqual([op for op, *_ in recovered[len(writes):]], ["pose", "grip"])
@@ -942,9 +940,10 @@ class BridgeTest(unittest.TestCase):
                                   linear=(0.005, 0, 0))
         updates = [(active, True), (active.stopped(), True)]
         writes = self.exercise_arm_socket(active, updates, inject_at="switch")
-        self.assertEqual([op for op, *_ in writes], ["switch", "stop", "clear", "start", "pose"])
-        self.assertEqual(writes[1], ("stop", "left_arm"))
-        hold = writes[-1][1].target_group_trajectory_map["left_arm"]
+        self.assertEqual([op for op, *_ in writes], ["switch", "pose"])
+        groups = writes[-1][1].target_group_trajectory_map
+        self.assertEqual(tuple(groups), ("left_arm",))
+        hold = groups["left_arm"]
         self.assertTrue(all(joint.position == 0.0 for joint in hold.group_commands[0].joint_commands))
 
     @unittest.skipUnless(sys.platform == "linux", "需要 Linux SOCK_SEQPACKET")
@@ -986,10 +985,10 @@ class BridgeTest(unittest.TestCase):
                     inject_at="batch", owned=True, delay_ms=60, recover=reversed_x,
                 )
                 self.assertEqual([op for op, *_ in writes],
-                                 ["switch", "pose", "grip", "stop", "clear", "start", "pose"])
-                self.assertEqual(writes[3], ("stop", "left_arm"))
-                self.assertEqual(tuple(writes[4][1].target_group_trajectory_map), ("left_arm",))
-                hold = writes[-1][1].target_group_trajectory_map["left_arm"]
+                                 ["switch", "pose", "grip", "pose"])
+                groups = writes[-1][1].target_group_trajectory_map
+                self.assertEqual(tuple(groups), ("left_arm",))
+                hold = groups["left_arm"]
                 self.assertTrue(all(joint.position == 0.0
                                     for joint in hold.group_commands[0].joint_commands))
                 self.assertEqual([op for op, *_ in recovered[len(writes):]], ["pose", "grip"])
@@ -1006,7 +1005,7 @@ class BridgeTest(unittest.TestCase):
             owned=True, delay_ms=60,
         )
         self.assertEqual([op for op, *_ in writes],
-                         ["switch", "pose", "grip", "stop", "clear", "start", "pose", "grip"])
+                         ["switch", "pose", "grip", "pose", "grip"])
         self.assertGreater(writes[2][2], 0.05)
         self.assertEqual(writes[-1], ("grip", "left_gripper", 0.05, 0.005, 5.0, False))
 
