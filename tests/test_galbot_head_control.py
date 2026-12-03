@@ -10,6 +10,7 @@ import unittest
 from test_galbot_base_bridge import FakeConnection, FakeRobot
 import galbot_base_bridge as bridge
 import galbot_head_control as head
+import galbot_joint_trajectory as motion
 import galbot_teleop_protocol as protocol
 
 
@@ -26,7 +27,8 @@ class HeadRobot(FakeRobot):
         self.joints.update(zip(head.HEAD_JOINTS, (0.25, 0.19)))
         self.on_switch = lambda: None
         self.on_feedback = lambda: None
-        self.head_start_status = 0
+        self.head_hold_status = 0
+        self.execution_status = ["completed"]
 
     def get_active_controller(self, group):
         """Return the SDK's cached controller name for the exact head scope."""
@@ -47,16 +49,26 @@ class HeadRobot(FakeRobot):
         return super().get_joint_states(joint_names)
 
     def start_controller(self, group):
-        """Record a restart of the cleared head group before measured hold."""
+        """Expose the OEM fault that originally interrupted normal scoped hold."""
         self.calls.append(("start", group))
-        return self.head_start_status
+        return 7
+
+    def set_joint_commands_batch(self, trajectory):
+        """Capture a native timed segment with its joint names and point vectors."""
+        self.calls.append(("head_trajectory", trajectory))
+        return 0
+
+    def check_trajectory_execution_status(self, groups):
+        """Record each status request with its exact scope."""
+        self.calls.append(("trajectory_status", groups))
+        return self.execution_status
 
     def publish_target(self, target):
         """Record head-only PROVERRIDE with shape intact, and route CLEAR to the shared fake."""
         group = target.target_group_trajectory_map.get(head.HEAD_GROUP)
         if group is not None and group.target_config.target_type != self.sdk().TARGET_TYPE_CLEAR:
             self.calls.append(("head", target))
-            return 0
+            return self.head_hold_status
         return super().publish_target(target)
 
 
@@ -64,6 +76,11 @@ def positions_from(target):
     """Extract the single expected head position command from a captured target."""
     return tuple(joint.position for joint in
                  target.target_group_trajectory_map["head"].group_commands[0].joint_commands)
+
+
+def trajectory_positions(trajectory, index=-1):
+    """Extract the ordered head joint angles at one sampled point."""
+    return tuple(joint.position for joint in trajectory.points[index].joint_command_vec)
 
 
 def wire(command, stamp=BASE_STAMP, live=True):
@@ -124,8 +141,17 @@ class NativeHeadTest(unittest.TestCase):
                                  arm_factory=arm_factory, head_enabled=head_enabled)
 
     def targets(self):
-        """Return emitted head position targets without management or CLEAR frames."""
+        """Return measured head hold targets without movement batches or CLEAR frames."""
         return [target for op, *args in self.robot.calls if op == "head" for target in args]
+
+    def trajectories(self):
+        """Return only the head's native motion batches."""
+        return [target for op, *args in self.robot.calls if op == "head_trajectory" for target in args]
+
+    def commanded_positions(self):
+        """Record chronological segment endpoints and measured holds."""
+        readers = {"head": positions_from, "head_trajectory": trajectory_positions}
+        return [readers[op](args[0]) for op, *args in self.robot.calls if op in readers]
 
     def test_read_only_prepare_and_head_position_target_shape(self):
         """READY is read-only and the first live step rebases after the explicit group switch."""
@@ -134,6 +160,15 @@ class NativeHeadTest(unittest.TestCase):
         self.robot.on_switch = lambda: self.robot.joints.update(zip(head.HEAD_JOINTS, (0.3, 0.2)))
         self.controller.drive(HEAD_MOVE, lambda: None)
         self.controller.drive(HEAD_MOVE, lambda: None)
+        trajectory, = self.trajectories()
+        self.assertEqual(trajectory.joint_names, list(head.HEAD_JOINTS))
+        self.assertEqual(trajectory.joint_groups, [])
+        self.assertEqual(len(trajectory.points), 25)
+        self.assertEqual(trajectory_positions(trajectory, 0), (0.3, 0.2))
+        self.assertEqual(trajectory_positions(trajectory), (0.306, 0.196))
+        self.robot.joints.update(zip(head.HEAD_JOINTS, (0.301, 0.197)))
+        self.controller.stop()
+        self.controller.stop()
         target, = self.targets()
         self.assertEqual(list(target.target_group_trajectory_map), ["head"])
         self.assertEqual(target.target_task_trajectory_map, {})
@@ -141,26 +176,20 @@ class NativeHeadTest(unittest.TestCase):
         self.assertEqual(group.joint_names, list(head.HEAD_JOINTS))
         self.assertEqual(group.target_config.target_type, self.sdk.TARGET_TYPE_PROVERRIDE)
         self.assertEqual(group.target_config.target_data, self.sdk.TARGET_DATA_JOINT_POSITION)
-        self.assertEqual(group.target_config.target_sampling, "scurve")
+        self.assertEqual(group.target_config.target_sampling, "direct")
         command, = group.group_commands
-        self.assertEqual(command.time_from_start_s, head.TARGET_DURATION)
+        self.assertEqual(command.time_from_start_s, 0.0)
         self.assertEqual([joint.velocity for joint in command.joint_commands], [0.0, 0.0])
-        self.assertEqual(positions_from(target), (0.306, 0.196))
-        self.robot.joints.update(zip(head.HEAD_JOINTS, (0.301, 0.197)))
-        self.controller.stop()
-        self.controller.stop()
-        self.assertEqual([positions_from(item) for item in self.targets()],
-                         [(0.306, 0.196), (0.301, 0.197)])
+        self.assertEqual(positions_from(target), (0.301, 0.197))
         self.assertEqual([item for item in self.robot.calls if item[0] in
                           ("switch", "fallback", "start", "clear")],
-                         [("switch", "head_pvt_ctrl"), ("fallback", "head"),
-                          ("clear", {}, {"head": 2}), ("start", "head")])
+                         [("switch", "head_pvt_ctrl")])
 
     def test_soft_limit_step_is_clamped_and_hard_limit_violation_prevents_activation(self):
         """A target cannot cross soft limits, and impossible feedback cannot obtain ownership."""
         self.robot.joints.update(zip(head.HEAD_JOINTS, (1.398, -0.178)))
         self.controller.drive(HEAD_MOVE, lambda: None)
-        self.assertEqual(positions_from(self.targets()[0]), (1.40, -0.18))
+        self.assertEqual(trajectory_positions(self.trajectories()[0]), (1.40, -0.18))
         self.controller.stop()
         self.robot.calls.clear()
         self.robot.joints[head.HEAD_JOINTS[0]] = 1.5209
@@ -172,10 +201,10 @@ class NativeHeadTest(unittest.TestCase):
         """Outside a soft limit, never snap to it or force the other axis to remain still."""
         self.robot.joints.update(zip(head.HEAD_JOINTS, (1.45, 0.19)))
         self.controller.drive(HEAD_MOVE, lambda: None)
-        self.assertEqual(positions_from(self.targets()[0]), (1.45, 0.186))
-        self.now += head.UPDATE_NS
+        self.assertEqual(trajectory_positions(self.trajectories()[0]), (1.45, 0.186))
+        self.now += motion.TRAJECTORY_NS
         self.controller.drive(replace(HEAD_MOVE, head=(-0.12, 0.0)), lambda: None)
-        self.assertEqual(positions_from(self.targets()[1]), (1.444, 0.19))
+        self.assertEqual(trajectory_positions(self.trajectories()[1]), (1.444, 0.19))
 
     def test_invalid_feedback_or_cross_scope_command_is_rejected(self):
         """Head input and feedback must contain only the configured axes and fresh finite positions."""
@@ -198,17 +227,35 @@ class NativeHeadTest(unittest.TestCase):
                 self.controller.drive(command, lambda: None)
         self.assertEqual(self.robot.calls, [])
 
-    def test_failed_hold_reclears_only_the_owned_group(self):
-        """A failed SDK restart leaves no old head target behind and never stops another group."""
+    def test_failed_hold_falls_back_and_only_retries_unfinished_head_clear(self):
+        """A failed native hold tries scoped stop and CLEAR without starting any controller."""
         self.controller.drive(HEAD_MOVE, lambda: None)
-        self.robot.head_start_status = 7
-        with self.assertRaisesRegex(RuntimeError, "保持控制器启动失败"):
+        self.robot.head_hold_status = 7
+        self.robot.clear_status = 8
+        with self.assertRaisesRegex(RuntimeError, "实测关节保持发送失败.*关节组目标清除失败"):
             self.controller.stop()
+        self.robot.clear_status = 0
+        self.controller.stop()
+        self.controller.stop()
         self.assertEqual([item for item in self.robot.calls if item[0] in
                           ("fallback", "start", "clear")],
-                         [("fallback", "head"), ("clear", {}, {"head": 2}), ("start", "head"),
-                          ("fallback", "head"), ("clear", {}, {"head": 2})])
+                         [("fallback", "head"), ("clear", {}, {"head": 2}),
+                          ("clear", {}, {"head": 2})])
         self.assertEqual(len(self.targets()), 1)
+
+    def test_running_head_segment_does_not_resend_and_release_holds_immediately(self):
+        """A zero frame while RUNNING cancels to measured angles and permits later reuse."""
+        self.controller.drive(HEAD_MOVE, lambda: None)
+        self.now += motion.TRAJECTORY_NS
+        self.robot.execution_status = ["running"]
+        self.controller.drive(HEAD_MOVE, lambda: None)
+        self.assertEqual(len(self.trajectories()), 1)
+        self.assertIn(("trajectory_status", ["head"]), self.robot.calls)
+        self.controller.drive(HEAD_MOVE.stopped(), lambda: None)
+        self.assertEqual(self.commanded_positions(), [(0.256, 0.186), (0.25, 0.19)])
+        self.controller.drive(HEAD_MOVE, lambda: None)
+        self.assertEqual(len(self.trajectories()), 2)
+        self.assertEqual(self.robot.calls.count(("switch", head.HEAD_CONTROLLER)), 1)
 
     def test_disabled_head_rejects_even_an_idle_head_packet(self):
         """The default worker neither prepares HEAD nor allows a forged HEAD packet."""
@@ -258,8 +305,8 @@ class NativeHeadTest(unittest.TestCase):
         bridge.serve_sdk(connection, session, lambda: self.now, apply_body=apply_body)
         names = [call[0] for call in self.robot.calls]
         self.assertEqual([name for name in names if name in ("velocity", "stop", "switch", "head",
-                                                            "fallback", "arm", "arm_hold")],
-                         ["velocity", "stop", "switch", "head", "fallback", "head", "arm",
+                                                            "head_trajectory", "arm", "arm_hold")],
+                         ["velocity", "stop", "switch", "head_trajectory", "head", "arm",
                           "arm_hold", "velocity", "stop"])
 
     def _check_pending_reversal(self, pending_socket=None):
@@ -275,7 +322,8 @@ class NativeHeadTest(unittest.TestCase):
         self.robot.on_switch = lambda: setattr(self.robot, "on_feedback", inject)
         bridge.serve_sdk(connection, self.session(), lambda: self.now)
         self.assertEqual([positions_from(target) for target in self.targets()], [(0.25, 0.19)])
-        self.assertIn(("clear", {}, {"head": 2}), self.robot.calls)
+        self.assertEqual(self.trajectories(), [])
+        self.assertNotIn(("clear", {}, {"head": 2}), self.robot.calls)
 
     def test_feedback_pending_partial_reversal_has_priority(self):
         """An opposite yaw packet followed by the old command cannot send an old movement."""
@@ -298,9 +346,8 @@ class NativeHeadTest(unittest.TestCase):
                 frames = [wire(HEAD_MOVE.stopped()), wire(HEAD_MOVE),
                           (wire(HEAD_MOVE), wire(changed), wire(HEAD_MOVE)), b""]
                 bridge.serve_sdk(QueuedConnection(frames), self.session(), lambda: self.now)
-                self.assertEqual([positions_from(target) for target in self.targets()],
-                                 [(0.256, 0.186), (0.25, 0.19)])
-                self.assertEqual(self.robot.calls.count(("clear", {}, {"head": 2})), 1)
+                self.assertEqual(self.commanded_positions(), [(0.256, 0.186), (0.25, 0.19)])
+                self.assertNotIn(("clear", {}, {"head": 2}), self.robot.calls)
 
     def test_compatible_update_does_not_renew_original_sample(self):
         """Moving feedback that returns on the 300 ms boundary can only perform scoped hold."""
@@ -322,9 +369,9 @@ class NativeHeadTest(unittest.TestCase):
                   (wire(HEAD_MOVE.stopped(), live=False), wire(again.stopped()), wire(again)),
                   wire(again), wire(again.stopped()), wire(again), b""]
         bridge.serve_sdk(QueuedConnection(frames), self.session(), lambda: self.now)
-        self.assertEqual([positions_from(target) for target in self.targets()],
+        self.assertEqual(self.commanded_positions(),
                          [(0.256, 0.186), (0.25, 0.19), (0.256, 0.186), (0.25, 0.19)])
-        self.assertEqual(self.robot.calls.count(("switch", head.HEAD_CONTROLLER)), 2)
+        self.assertEqual(self.robot.calls.count(("switch", head.HEAD_CONTROLLER)), 1)
 
 
 if __name__ == "__main__":

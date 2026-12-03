@@ -21,6 +21,7 @@ MODULES = (
     "galbot_base_bridge",
     "galbot_teleop_protocol",
     "galbot_torso_control",
+    "galbot_joint_trajectory",
     "galbot_arm_control",
     "galbot_head_control",
 )

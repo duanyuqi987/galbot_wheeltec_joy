@@ -47,6 +47,7 @@ install(
 install(
   FILES
     src/galbot_torso_control.py
+    src/galbot_joint_trajectory.py
     src/galbot_arm_control.py
     src/galbot_head_control.py
     src/galbot_teleop_protocol.py

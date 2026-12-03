@@ -19,6 +19,7 @@ import galbot_base_bridge as bridge  # noqa: E402
 from galbot_base_runtime import BaseOnlySession  # noqa: E402
 import galbot_torso_control as torso  # noqa: E402
 import galbot_teleop_protocol as protocol  # noqa: E402
+from test_galbot_joint_trajectory import trajectory_sdk  # noqa: E402
 
 WALL_NS = 1_000_000_000_000
 
@@ -77,6 +78,7 @@ class FakeRobot:
     def sdk(self):
         """返回替身 SDK 模块，只公开接入使用的接口。"""
         return SimpleNamespace(
+            **trajectory_sdk(),
             GalbotRobot=SimpleNamespace(get_instance=self.get_instance),
             MachineType=SimpleNamespace(G1="G1"),
             ControlStatus=SimpleNamespace(SUCCESS=0),
@@ -94,7 +96,8 @@ class FakeRobot:
             TARGET_DATA_FRAME_POSE="frame",
             TARGET_DATA_JOINT_POSITION="position",
             TARGET_TYPE_PROVERRIDE="priority",
-            TargetSampling=SimpleNamespace(TARGET_SAMPLING_S_CURVE_PROFILE="scurve"),
+            TargetSampling=SimpleNamespace(TARGET_SAMPLING_S_CURVE_PROFILE="scurve",
+                                           TARGET_SAMPLING_DIRECT_PASS="direct"),
             TARGET_TYPE_CLEAR=2,
         )
 
@@ -758,7 +761,8 @@ class BridgeTest(unittest.TestCase):
 
 
     def exercise_arm_socket(self, command, updates, *, owned=False, recover=None,
-                            delay_ms=20, inject_at="plan", expected_error=None):
+                            delay_ms=20, inject_at="plan", expected_error=None,
+                            capture_close=False):
         """Inject real sequenced packets during an operation or before the next batch read."""
         from test_galbot_arm_control import NativeArmRobot, NativePlanner, fake_sdk
 
@@ -840,6 +844,10 @@ class BridgeTest(unittest.TestCase):
             planner.collision_hook = inject_updates
         elif inject_at == "switch":
             robot.switch_hook = inject_updates
+        elif inject_at == "submit":
+            robot.submit_hook = inject_updates
+        elif inject_at == "status":
+            robot.execution_hook = inject_updates
         session = Session(lambda: sdk, clock=lambda: now[0], log=lambda _: None,
                           wall_clock=lambda: robot.ns)
         env = {"GALBOT_JOY_ARM_BACKEND": "ik_pvt"}
@@ -857,6 +865,9 @@ class BridgeTest(unittest.TestCase):
                     now[0] += 250_000_000
                     sender.sendall(protocol.pack(now[0], command))
                 self.assertTrue(idle.wait(2))
+                if capture_close:
+                    sender.close()
+                    future.result(timeout=2)
                 writes = list(robot.writes)
                 if recover:
                     waiting_for_recovery.set()
@@ -914,13 +925,13 @@ class BridgeTest(unittest.TestCase):
         writes, recovered = self.exercise_arm_socket(active,
             [(active, True), (release, True), (pressed, True)], owned=True, recover=pressed)
         self.assertEqual([op for op, *_ in writes],
-                         ["switch", "pose", "grip", "pose"])
+                         ["switch", "trajectory", "grip", "pose"])
         groups = writes[-1][1].target_group_trajectory_map
         self.assertEqual(tuple(groups), ("right_arm",))
         hold = groups["right_arm"]
         self.assertTrue(all(joint.velocity == 0.0 and joint.position == 0.0
                             for joint in hold.group_commands[0].joint_commands))
-        self.assertEqual([op for op, *_ in recovered[len(writes):]], ["pose", "grip"])
+        self.assertEqual([op for op, *_ in recovered[len(writes):]], ["trajectory", "grip"])
 
     @unittest.skipUnless(sys.platform == "linux", "需要 Linux SOCK_SEQPACKET")
     def test_arm_pending_same_direction_does_not_abort_the_motion(self):
@@ -930,7 +941,7 @@ class BridgeTest(unittest.TestCase):
         compatible = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
                                       linear=(0.003, 0, 0), gripper=0.005)
         writes = self.exercise_arm_socket(active, [(compatible, True)], delay_ms=60)
-        self.assertEqual([op for op, *_ in writes], ["switch", "pose", "grip", "pose"])
+        self.assertEqual([op for op, *_ in writes], ["switch", "trajectory", "grip"])
 
 
     @unittest.skipUnless(sys.platform == "linux", "需要 Linux SOCK_SEQPACKET")
@@ -945,6 +956,27 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(tuple(groups), ("left_arm",))
         hold = groups["left_arm"]
         self.assertTrue(all(joint.position == 0.0 for joint in hold.group_commands[0].joint_commands))
+
+    @unittest.skipUnless(sys.platform == "linux", "需要 Linux SOCK_SEQPACKET")
+    def test_release_during_native_submit_holds_without_sending_gripper_goal(self):
+        """A release queued during submission must be seen before the next native write."""
+        active = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                                  linear=(0.005, 0, 0), gripper=-0.005)
+        writes = self.exercise_arm_socket(active, [(active.stopped(), True)], inject_at="submit")
+        self.assertEqual([op for op, *_ in writes], ["switch", "trajectory", "pose"])
+        group, = writes[-1][1].target_group_trajectory_map
+        self.assertEqual(group, "left_arm")
+
+    @unittest.skipUnless(sys.platform == "linux", "需要 Linux SOCK_SEQPACKET")
+    def test_release_during_status_query_and_eof_hold_only_once(self):
+        """Even a completed status cannot release a newer segment after a queued cancel and EOF."""
+        active = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True,
+                                  linear=(0.005, 0, 0), gripper=-0.005)
+        writes = self.exercise_arm_socket(active, [(active.stopped(), True)], owned=True,
+                                         inject_at="status", capture_close=True)
+        self.assertEqual([op for op, *_ in writes], ["switch", "trajectory", "grip", "pose"])
+        group, = writes[-1][1].target_group_trajectory_map
+        self.assertEqual(group, "right_arm")
 
     @unittest.skipUnless(sys.platform == "linux", "需要 Linux SOCK_SEQPACKET")
     def test_arm_pending_gripper_stop_cannot_rearm_on_same_batch_zero(self):
@@ -985,13 +1017,13 @@ class BridgeTest(unittest.TestCase):
                     inject_at="batch", owned=True, delay_ms=60, recover=reversed_x,
                 )
                 self.assertEqual([op for op, *_ in writes],
-                                 ["switch", "pose", "grip", "pose"])
+                                 ["switch", "trajectory", "grip", "pose"])
                 groups = writes[-1][1].target_group_trajectory_map
                 self.assertEqual(tuple(groups), ("left_arm",))
                 hold = groups["left_arm"]
                 self.assertTrue(all(joint.position == 0.0
                                     for joint in hold.group_commands[0].joint_commands))
-                self.assertEqual([op for op, *_ in recovered[len(writes):]], ["pose", "grip"])
+                self.assertEqual([op for op, *_ in recovered[len(writes):]], ["trajectory", "grip"])
 
     @unittest.skipUnless(sys.platform == "linux", "需要 Linux SOCK_SEQPACKET")
     def test_arm_first_drain_gripper_release_freezes_opening_and_stops_owned_pose(self):
@@ -1005,7 +1037,7 @@ class BridgeTest(unittest.TestCase):
             owned=True, delay_ms=60,
         )
         self.assertEqual([op for op, *_ in writes],
-                         ["switch", "pose", "grip", "pose", "grip"])
+                         ["switch", "trajectory", "grip", "pose", "grip"])
         self.assertGreater(writes[2][2], 0.05)
         self.assertEqual(writes[-1], ("grip", "left_gripper", 0.05, 0.005, 5.0, False))
 
@@ -1017,8 +1049,8 @@ class BridgeTest(unittest.TestCase):
         compatible = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
                                       linear=(0.002, 0.003, 0), gripper=-0.005)
         writes = self.exercise_arm_socket(active, [(compatible, True)], inject_at="batch",
-                                          owned=True, delay_ms=60)
-        self.assertEqual([op for op, *_ in writes], ["switch", "pose", "grip", "pose"])
+                                          owned=True, delay_ms=220)
+        self.assertEqual([op for op, *_ in writes], ["switch", "trajectory", "grip", "trajectory"])
 
 
 class StandaloneBodyTest(unittest.TestCase):

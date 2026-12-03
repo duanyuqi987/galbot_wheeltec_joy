@@ -8,7 +8,9 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import galbot_arm_control as arms  # noqa: E402
+import galbot_joint_trajectory as motion  # noqa: E402
 import galbot_teleop_protocol as protocol  # noqa: E402
+from test_galbot_joint_trajectory import trajectory_sdk  # noqa: E402
 
 
 class FakeBackend:
@@ -19,6 +21,10 @@ class FakeBackend:
         self.events = []
         self.pose = (0.4, 0.2, 0.8, 0.0, 0.0, 0.0, 1.0)
         self.fail_send = False
+
+    def ready(self, arm, verify_current):
+        """Allow an arm step without simulating an SDK trajectory in flight."""
+        return True
 
     def read_pose(self, arm, verify_current):
         """Verify authorization and return a snapshot from the selected arm."""
@@ -179,6 +185,10 @@ class NativeArmRobot:
         self.gripper = SimpleNamespace(timestamp_ns=self.ns, width=0.05, is_moving=False)
         self.fail = set()
         self.switch_hook = lambda: None
+        self.submit_hook = lambda: None
+        self.execution_hook = lambda: None
+        self.execution_checks = []
+        self.execution_status = ["completed"]
 
     def switch_controller(self, controller):
         """Trace a scoped switch and allow a slow-management clock simulation."""
@@ -190,6 +200,18 @@ class NativeArmRobot:
         """Trace a restart for exactly the selected arm."""
         self.writes.append(("start", group))
         return "fault" if "start" in self.fail else "ok"
+
+    def set_joint_commands_batch(self, trajectory):
+        """Capture the native batch and permit injected changes during its submission."""
+        self.writes.append(("trajectory", trajectory))
+        self.submit_hook()
+        return "fault" if "trajectory" in self.fail else "ok"
+
+    def check_trajectory_execution_status(self, groups):
+        """Trace the SDK's exact list of requested groups and return its trajectory state."""
+        self.execution_checks.append(groups)
+        self.execution_hook()
+        return self.execution_status
 
     def stop_controller(self, group):
         """Trace the MCU hold separately from task cancellation."""
@@ -298,13 +320,13 @@ def fake_sdk(planner):
     names = ("GroupCommand", "JointCommand", "TargetConfig", "TargetGroupTrajectory",
              "RobotStates", "SingoriXTarget")
     types = {name: SimpleNamespace for name in names}
-    return SimpleNamespace(**types, ControlStatus=SimpleNamespace(SUCCESS="ok"),
+    return SimpleNamespace(**types, **trajectory_sdk(), ControlStatus=SimpleNamespace(SUCCESS="ok"),
                            MotionStatus=SimpleNamespace(SUCCESS="ok", FAULT="fault"),
                            GalbotMotion=SimpleNamespace(get_instance=lambda _: planner),
                            MachineType=SimpleNamespace(G1=0), Parameter=FakeParameter,
                            TARGET_TYPE_CLEAR=2, TARGET_TYPE_PROVERRIDE=14,
                            TARGET_DATA_JOINT_POSITION=1,
-                           TargetSampling=SimpleNamespace(TARGET_SAMPLING_S_CURVE_PROFILE=5))
+                           TargetSampling=SimpleNamespace(TARGET_SAMPLING_DIRECT_PASS=1))
 
 
 class IkPvtBackendTest(unittest.TestCase):
@@ -315,8 +337,9 @@ class IkPvtBackendTest(unittest.TestCase):
         self.robot = NativeArmRobot()
         self.planner = NativePlanner()
         self.sdk = fake_sdk(self.planner)
-        self.backend = arms.IkPvtBackend(self.robot, self.sdk, lambda: self.robot.ns)
         self.now = 0
+        self.backend = arms.IkPvtBackend(self.robot, self.sdk, lambda: self.robot.ns,
+                                         clock=lambda: self.now)
         self.driver = arms.ArmController(
             self.robot, self.sdk, lambda: self.now, backend_factory=lambda *_: self.backend
         )
@@ -338,18 +361,18 @@ class IkPvtBackendTest(unittest.TestCase):
                 self.robot.writes.clear()
                 self.move(arm)
                 self.assertEqual(self.robot.writes[0], ("switch", f"{side}_pvt_ctrl"))
-                _, native = self.robot.writes[1]
-                group = native.target_group_trajectory_map[side]
-                self.assertEqual(list(native.target_group_trajectory_map), [side])
-                self.assertFalse(hasattr(native, "target_task_trajectory_map"))
-                self.assertEqual(group.joint_names, [f"{side}_joint{i}" for i in range(1, 8)])
-                self.assertEqual(group.target_config.target_type, 14)
-                self.assertEqual(group.target_config.target_data, 1)
-                self.assertEqual(group.target_config.target_sampling, 5)
-                cmd, = group.group_commands
-                self.assertEqual(cmd.time_from_start_s, arms.POSE_DURATION)
-                q = [joint.position for joint in cmd.joint_commands]
-                self.assertEqual(q, [samples[name] + 0.005 for name in group.joint_names])
+                op, native = self.robot.writes[1]
+                self.assertEqual(op, "trajectory")
+                self.assertEqual(native.joint_names, [f"{side}_joint{i}" for i in range(1, 8)])
+                self.assertEqual(native.joint_groups, [])
+                self.assertEqual(len(native.points), 25)
+                first, last = native.points[0], native.points[-1]
+                self.assertEqual((first.time_from_start_second, last.time_from_start_second),
+                                 (0.008, 0.200))
+                self.assertEqual([joint.position for joint in first.joint_command_vec],
+                                 [samples[name] for name in native.joint_names])
+                q = [joint.position for joint in last.joint_command_vec]
+                self.assertEqual(q, [samples[name] + 0.005 for name in native.joint_names])
                 self.assertEqual(self.robot.joint_names[-1], list(arms.WHOLE_BODY_NAMES))
                 _, chains, tool_frame, ref, initial, enabled, params = self.planner.calls[-3]
                 self.assertEqual((chains, tool_frame, ref), ([side], "EndEffector", "base_link"))
@@ -365,13 +388,13 @@ class IkPvtBackendTest(unittest.TestCase):
                 for state in path:
                     self.assertEqual(state.base_state, list(arms.BASE_IDENTITY))
                     for index, name in enumerate(arms.WHOLE_BODY_NAMES):
-                        if name not in group.joint_names:
+                        if name not in native.joint_names:
                             self.assertEqual(state.whole_body_joint[index], samples[name])
                 part = arms.ARM_SLICES[arm]
                 self.assertEqual(path[2].whole_body_joint[part], q)
                 self.assertEqual(path[1].whole_body_joint[part],
                                  [(samples[name] + goal) * 0.5
-                                  for name, goal in zip(group.joint_names, q)])
+                                  for name, goal in zip(native.joint_names, q)])
                 self.driver.stop()
                 op, target = self.robot.writes[-1]
                 self.assertEqual(op, "pose")
@@ -379,9 +402,12 @@ class IkPvtBackendTest(unittest.TestCase):
                 self.assertEqual(tuple(groups), (side,))
                 hold = groups[side]
                 self.assertEqual(hold.target_config.target_type, self.sdk.TARGET_TYPE_PROVERRIDE)
+                self.assertEqual(hold.target_config.target_sampling,
+                                 self.sdk.TargetSampling.TARGET_SAMPLING_DIRECT_PASS)
+                self.assertEqual(hold.group_commands[0].time_from_start_s, 0.0)
                 held_joints = hold.group_commands[0].joint_commands
                 self.assertEqual([joint.position for joint in held_joints],
-                                 [samples[name] for name in group.joint_names])
+                                 [samples[name] for name in native.joint_names])
                 self.assertEqual([joint.velocity for joint in held_joints], [0] * 7)
 
     def test_release_with_native_restart_fault_keeps_both_arms_available(self):
@@ -406,10 +432,60 @@ class IkPvtBackendTest(unittest.TestCase):
         self.driver.stop()
         self.driver.stop()
         self.assertEqual([event[0] for event in self.robot.writes],
-                         ["switch", "pose", "pose", "pose", "pose", "switch", "pose", "pose"])
+                         ["switch", "trajectory", "pose", "trajectory", "pose",
+                          "switch", "trajectory", "pose"])
         self.assertEqual(self.robot.writes[-3], ("switch", "right_arm_pvt_ctrl"))
         self.assertEqual(tuple(self.robot.writes[-1][1].target_group_trajectory_map),
                          ("right_arm",))
+
+    def test_in_flight_status_is_scoped_and_later_steps_replan(self):
+        """Wait after submission returns, then resume only upon completion with new feedback."""
+        self.robot.submit_hook = lambda: setattr(self, "now", self.now + 30_000_000)
+        self.move(protocol.ARM_LEFT)
+        planner_entries = len(self.planner.calls)
+        self.robot.execution_status = ["running"]
+        self.now = 229_999_999
+        self.move(protocol.ARM_LEFT)
+        self.assertEqual(self.robot.execution_checks, [])
+        self.assertEqual(len(self.planner.calls), planner_entries)
+        self.now += 1
+        self.move(protocol.ARM_LEFT)
+        self.assertEqual(self.robot.execution_checks, [["left_arm"]])
+        self.assertEqual(len(self.planner.calls), planner_entries)
+        self.robot.execution_status = ["completed"]
+        self.robot.position = 0.004
+        self.now += motion.STATUS_GRACE_NS
+        self.move(protocol.ARM_LEFT)
+        self.assertEqual([op for op, *_ in self.robot.writes],
+                         ["switch", "trajectory", "trajectory"])
+        new = self.robot.writes[-1][1].points[0]
+        self.assertEqual([joint.position for joint in new.joint_command_vec], [0.004] * 7)
+
+    def test_noncompleted_abnormal_statuses_require_stop_without_another_segment(self):
+        """Fail closed on a running timeout, malformed return, or rejected native state."""
+        for statuses, message in ((["running"], "执行超时"), (["fault"], "状态异常"),
+                                  (None, "状态异常"), ([], "状态异常"),
+                                  (["completed", "completed"], "状态异常")):
+            with self.subTest(statuses=statuses):
+                self.move(protocol.ARM_RIGHT)
+                self.robot.writes.clear()
+                self.robot.execution_status = statuses
+                self.now += motion.TRAJECTORY_NS + motion.STATUS_GRACE_NS
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.move(protocol.ARM_RIGHT)
+                self.driver.stop()
+                self.assertEqual([op for op, *_ in self.robot.writes], ["pose"])
+                self.assertEqual(tuple(self.robot.writes[0][1].target_group_trajectory_map),
+                                 ("right_arm",))
+
+    def test_rejected_native_batch_reports_failure_and_holds_owned_arm(self):
+        """A rejected submission never progresses to closing the gripper or a new segment."""
+        self.robot.fail = {"trajectory"}
+        with self.assertRaisesRegex(RuntimeError, "关节轨迹发送失败"):
+            self.move(protocol.ARM_RIGHT, gripper=-0.01)
+        self.driver.stop()
+        self.assertEqual([op for op, *_ in self.robot.writes],
+                         ["switch", "trajectory", "pose"])
 
     def test_management_deadline_expires_before_target_publish(self):
         """A switch that consumes the source-time budget can only lead to measured hold."""
