@@ -54,4 +54,11 @@
 <tr><td>USB 与旧服务</td><td>11:44:06 dev16 断开，11:44:20 dev17 以同一 <code>045e:028e</code> 重枚举。11:45:08 dev17 再掉线，11:45:13 先出现 <code>04b4:2412</code>，11:45:14 再出现 <code>045e:028e</code>。旧服务 11:45:13 系统自动拉起 PID 758706、NRestarts 1，11:45:16 固定 by-id 绑定、11:45:26 SDKready；读取 Joy 4 条、8 轴 11 键、间隔 44 ms 以内，发布/订阅各 1，仍 enabled。</td><td>第一轮物理关手柄或拔 USB 无法判定；实际底盘动作未验。</td></tr>
 <tr><td>厂家模式状态</td><td>连续重读 3 条 XCU 工作模式状态仍 <code>ready=False</code>；未发新模式请求或臂控制。</td><td>双臂新版未部署；等待厂家正式配套修复及实物验收。工单保留 TEMP；原始现场日志和采样不入 Git。</td></tr>
 </tbody></table></section>
+<section><h2>2026-12-03 12:11:24 — 官方配套查询与左端具只读观察</h2>
+<p>按用户要求先查官方恢复和配套；本次追加当天入口、月度问题台账及本记录。厂家诊断恢复后，两臂松 LB/断联停住并保持抓握验收完成，才考虑部署。</p>
+<table><thead><tr><th>对象</th><th>证据</th><th>边界与后续</th></tr></thead><tbody>
+<tr><td>官方资料</td><td><a href="https://developer.galbot.com/docs/g1/2.2.4/zh/g1/">G1 手册</a>提供维护与售后支持，未提供 OTA 包；<a href="https://developer.galbot.com/docs/SDK/1.10.0/g1/zh/download/">SDK 下载页</a>指向<a href="https://github.com/GalaxyGeneralRobotics/GalbotSDK">官方 GitHub</a>。root 查询 latest 为 SDK V1.10.0（2026-09-22），无上传固件资产。<a href="https://developer.galbot.com/docs/SDK/1.10.0/g1/zh/installation_version_compatibility/">兼容表</a>仅显示 SDK 1.10.x 与 GBS 1.18.x 大版本对应。</td><td><a href="https://developer.galbot.com/docs/SDK/1.10.0/g1/zh/troubleshooting/">故障排除</a>中的 launcher 重启适用于 ABNORMAL；当前 WORKING 但评分缺失，未找到 rc68 专项诊断配套包、公开专项恢复或按序列号 OTA 说明。SDK 版本不等于最新 GBS。</td></tr>
+<tr><td>左端具只读</td><td>12:09–12:10 <code>wbcs_joint_cli</code> errors No errors，双臂 PVT INITIALIZED/error 0。10:31:59 至至少 12:09:48 厂家左夹爪每秒报 <code>group=left_gripper, tool_type=0xff, reason=unsupported_tool_type</code>；最近开度/速度/力矩/电流反馈全 0；左侧按键信号 <code>left_key_pressed=true</code>（右侧=false），现场物理按钮状态与原因未确认。</td><td>历史左臂 DriverEstop 至 11:04:32、DriverConstructed 至 11:04:52，本次聚合未重现，不能确认当前硬件根因。请求厂家诊断左右端具匹配、左识别及按键信号。</td></tr>
+<tr><td>配套与运行状态</td><td>厂家完整日志 3559 次发布均含 metrics，含 mode_results 的发布为 0 次；安装件与同一 release 逐字节一致。原包名含 <code>G1_PO</code>，仅请厂家核对。旧 <code>waist-20261202</code> enabled/active、PID 758706、NRestarts 1。</td><td>分别请求厂家确认评分修复、按序列号/场景匹配 GBS、校验与升级失败回退。升级 GBS 本身未证明能修左臂。本轮未命令、重启、升级或部署；工单第二版仅留 TEMP，未发送/入库，原始日志不入 Git。</td></tr>
+</tbody></table></section>
 </body></html>
