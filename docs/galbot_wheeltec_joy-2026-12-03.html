@@ -68,4 +68,9 @@
 <p>源码集成 <code>26c4d5c3</code>，开发树 112 项中 100 通过、12 项 Linux 专属跳过，git diff --check 通过。阶段包 SHA-256 <code>fa3adc0d0a851d09fa3dc5d83999676816caea043938c77a7a2e22765729f2b6</code>；后续修改后以最终包及摘要为准。</p>
 <p>涉及 <code>scripts/build_galbot_runtime.py</code>、<code>systemd/galbot-joy-runtime.*</code>、<code>src/galbot_base_runtime.py</code>、README、日入口和月台账。原因是目标无 ROS 且不放项目源码；由开发端 CPython 3.8 打包字节码、运行配置与清单，复用目标配套 SDK，仅开放底盘前后及转向。</p>
 <p>目标安全干运行、实际底盘动作、断连停车、开机自启和制动距离待后续验证；本阶段不宣称实物通过。</p></section>
+<section><h2>2026-12-03 16:32:25 — 新机底盘运行包部署</h2>
+<p>在开发端 CPython 3.8.10 生成版本 <code>26c4d5c3</code>，独立重打包摘要一致。仅通过 SSH 传送 6 个 <code>.pyc</code>、2 个运行配置及版本、校验清单。包及已安装目录的 9 项内部摘要全部匹配，外包 SHA-256 为 <code>fa3adc0d0a851d09fa3dc5d83999676816caea043938c77a7a2e22765729f2b6</code>；目标工作目录无项目源码。使用厂家原有 SDK、固定 Dune Fox 接收器身份和 <code>input</code> 附加组。发布路径为 <code>/opt/galbot-joy/current</code>，实际版本 <code>chassis-26c4d5c3</code>。</p>
+<p>16:24:28 目标干运行识别实设备且输出中立。隔离底盘 SDK 入口从 16:24:35 启动，无接收器待命，45 秒后正常退出。16:26:54–16:26:57 临时解绑后恢复该接收器的 xpad 接口，干运行同一 PID 记录撤销、等待和再次接入。之后 USB 总线实际记录此设备消失，物理原因未确认。</p>
+<p>16:31:16 正式 <code>galbot-joy.service</code> 开启自启并启动，16:31:21 SDK 与底盘入口就绪。16:31:54 服务仍 <code>enabled/active</code>、重启数 0，等待接收器。范围为前后最高 0.35 m/s 和转向最高 0.20 rad/s。未由远端发送非零运动；实际行驶、无线关机停车及整机冷启动待现场验证。仅更新新机底盘，另一台主机未改。</p>
+</section>
 </body></html>
