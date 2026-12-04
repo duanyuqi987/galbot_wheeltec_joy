@@ -130,23 +130,59 @@ def measured_leg(states, wall_ns, *, require_still=False):
     return tuple(positions[name] for name in LEG_JOINTS) if still else None
 
 
-def leg_attitude(transform, wall_ns):
-    """返回未受腰部关节影响的 leg_link4 上向量相对底盘的前倾角与横滚。"""
+def _leg_up_axis(transform, wall_ns, label):
+    """验证腿段变换，返回该段局部 +Z 在底盘坐标系中的单位向量。"""
     pose, stamp_ns = transform
     if (not fresh_feedback(stamp_ns, wall_ns) or wall_ns - stamp_ns >= LEAN_FEEDBACK_NS or
             len(pose) != 7 or not all(math.isfinite(value) for value in pose)):
-        raise RuntimeError("腿部姿态 TF 异常或已过期")
+        raise RuntimeError(f"{label} TF 异常或已过期")
     x, y, z, w = pose[3:]
     norm = math.hypot(x, y, z, w)
     if not 0.99 <= norm <= 1.01:
-        raise RuntimeError("腿部姿态 TF 四元数未归一化")
+        raise RuntimeError(f"{label} TF 四元数未归一化")
     x, y, z, w = (value / norm for value in (x, y, z, w))
-    up_x = 2.0 * (x * z + w * y)
-    up_y = 2.0 * (y * z - w * x)
-    up_z = 1.0 - 2.0 * (x * x + y * y)
+    return (2.0 * (x * z + w * y), 2.0 * (y * z - w * x),
+            1.0 - 2.0 * (x * x + y * y))
+
+
+def leg_attitude(transform, wall_ns):
+    """返回未受腰部关节影响的 leg_link4 上向量相对底盘的前倾角与横滚。"""
+    up_x, up_y, up_z = _leg_up_axis(transform, wall_ns, "腿部姿态")
     if up_z <= 0:
         raise RuntimeError("实测腿部姿态超出俯仰允许范围")
     return math.atan2(up_x, up_z), math.atan2(up_y, math.hypot(up_x, up_z))
+
+
+def _lower_lean_height_allowed(head, pivot, axis, delta):
+    """按下轴旋转验整段头高，在软件边界外只放行趋内的有限步。"""
+    arm = tuple(value - center for value, center in zip(head, pivot))
+    current = head[2]
+    parallel = sum(a * b for a, b in zip(axis, arm))
+    cosine_z = arm[2] - axis[2] * parallel
+    sine_z = axis[0] * arm[1] - axis[1] * arm[0]
+
+    def height(angle):
+        """计算绕实测枢纽旋转后头高的 Rodrigues 公式 Z 分量。"""
+        return current + cosine_z * (math.cos(angle) - 1.0) + sine_z * math.sin(angle)
+
+    target = height(delta)
+    heights = [current, target]
+    # 有限单步不足半周，最近的驻点是区间里唯一可能的内部极值。
+    extreme = math.remainder(math.atan2(sine_z, cosine_z), math.pi)
+    if min(0.0, delta) < extreme < max(0.0, delta):
+        heights.append(height(extreme))
+    if not all(map(math.isfinite, heights)):
+        return False
+    minimum, maximum = min(heights), max(heights)
+    if not SDK_MIN_HEIGHT <= minimum <= maximum <= SDK_MAX_HEIGHT:
+        return False
+    lower = SDK_MIN_HEIGHT + LOWER_LEAN_HEIGHT_MARGIN_M
+    upper = SDK_MAX_HEIGHT - LOWER_LEAN_HEIGHT_MARGIN_M
+    if current < lower:
+        return target > current and minimum >= current and maximum <= upper
+    if current > upper:
+        return target < current and maximum <= current and minimum >= lower
+    return lower <= minimum <= maximum <= upper
 
 
 def lean_goal(positions, pitch, roll, rate, *, lower=False):
@@ -224,6 +260,16 @@ class TorsoController:
         transform = self._leg_transform("leg_link4", verify_current)
         return leg_attitude(transform, self._wall_clock())
 
+    def _lower_lean_height_safe(self, delta, verify_current):
+        """在两个新鲜 TF 上校验已核准下轴步幅的头高包络。"""
+        head = self._leg_transform("head_base_link", verify_current)
+        pivot = self._leg_transform("leg_link2", verify_current)
+        wall_ns = self._wall_clock()
+        _height_feedback(head, wall_ns, LEAN_FEEDBACK_NS)
+        axis = _leg_up_axis(pivot, wall_ns, "下轴枢纽")
+        # 校准模型中 leg_link2 原点是 leg_joint2 枢纽，其局部 +Z 即关节旋转轴。
+        return _lower_lean_height_allowed(head[0][:3], pivot[0][:3], axis, delta)
+
     def _safe_height_pose(self, verify_current, *, require_still=False):
         """要求在厂家 1:3:2 曲线和近直立内，实际切换时额外检查五轴近静止。"""
         positions = self._leg_positions(verify_current, require_still=require_still)
@@ -248,12 +294,9 @@ class TorsoController:
             """在每次实测五轴位置上计算已选轴的俯仰单步。"""
             pitch, roll = self._leg_attitude(verify_current)
             candidate = lean_goal(positions, pitch, roll, rate, lower=lower)
-            if lower and candidate != positions:
-                transform = self._leg_transform("head_base_link", verify_current)
-                height, _ = _height_feedback(transform, self._wall_clock(), LEAN_FEEDBACK_NS)
-                if not (SDK_MIN_HEIGHT + LOWER_LEAN_HEIGHT_MARGIN_M <= height <=
-                        SDK_MAX_HEIGHT - LOWER_LEAN_HEIGHT_MARGIN_M):
-                    return positions
+            if (lower and candidate != positions and
+                    not self._lower_lean_height_safe(candidate[1] - positions[1], verify_current)):
+                return positions
             return candidate
 
         self._move_pvt("lower_lean" if lower else "lean", goal, verify_current)

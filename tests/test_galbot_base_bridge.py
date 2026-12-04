@@ -2109,6 +2109,7 @@ class LeanRobot(FakeRobot):
         self.active = torso.HEIGHT_CONTROLLER
         self.pitch = self.roll = 0.0
         self.joint_velocities = dict.fromkeys(torso.LEG_JOINTS, 0.0)
+        self.lower_pivot = [0.0, 0.0, 0.55, math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)]
 
     def get_active_controller(self, group):
         """提供与真 SDK 相同的按组控制器查询。"""
@@ -2124,6 +2125,9 @@ class LeanRobot(FakeRobot):
 
     def get_transform(self, parent, child, query_stamp, timeout_ms):
         """使用实际观测的腿参考帧返回俯仰和滚转四元数。"""
+        if child == "leg_link2":
+            self.calls.append(("tf", parent, child, query_stamp, timeout_ms))
+            return self.lower_pivot, self.now()
         if child != "leg_link4":
             return super().get_transform(parent, child, query_stamp, timeout_ms)
         self.calls.append(("tf", parent, child, query_stamp, timeout_ms))
@@ -2263,26 +2267,91 @@ class NativeLeanTest(unittest.TestCase):
                 self.assertLess(sign * (restored[2] - angles[2]), 0.0)
                 self.assertEqual(restored[:2] + restored[3:], angles[:2] + angles[3:])
 
-    def test_lower_lean_holds_at_either_height_edge_without_limiting_upper_lean(self):
-        """只有下轴需要额外高度余量，已持有的腿组在近硬边时覆盖为保持。"""
-        for height in (torso.SDK_MIN_HEIGHT + 0.003, torso.SDK_MAX_HEIGHT - 0.003):
+    def test_lower_lean_holds_outward_at_either_height_edge_without_limiting_upper_lean(self):
+        """下轴不能继续向高度边界移动，上轴保持原高度路径。"""
+        for height, outward in ((torso.SDK_MIN_HEIGHT + 0.003, 0.02),
+                                 (torso.SDK_MAX_HEIGHT - 0.003, -0.02)):
             with self.subTest(height=height):
                 self.robot = LeanRobot()
                 self.robot.now = lambda: WALL_NS + self.now
                 self.robot.pose[2] = height
                 driver = self.controller()
-                driver.lean(0.02, lambda: None, lower=True)
+                driver.lean(outward, lambda: None, lower=True)
                 self.assertEqual(self.calls("switch") + self.calls("leg_pvt"), [])
                 self.robot.pose[2] = 1.41
-                driver.lean(0.02, lambda: None, lower=True)
+                driver.lean(outward, lambda: None, lower=True)
                 self.robot.pose[2] = height
                 self.now += 150_000_000
-                driver.lean(0.02, lambda: None, lower=True)
+                driver.lean(outward, lambda: None, lower=True)
                 self.assertEqual(len(self.calls("leg_pvt")), 1)
                 self.assertEqual(len(self.calls("leg_hold")), 1)
                 driver.lean(0.04, lambda: None)
                 self.assertEqual(len(self.calls("leg_pvt")), 2)
                 self.assertEqual(self.calls("switch"), [torso.PVT_CONTROLLER])
+
+    def test_lower_lean_cannot_enter_height_margin_but_recovers_on_either_side(self):
+        """已在软边以内时挡向外跨边，软边外的正反向回退仍按同轴发送。"""
+        for hard_edge, outward in ((torso.SDK_MIN_HEIGHT, 0.02), (torso.SDK_MAX_HEIGHT, -0.02)):
+            with self.subTest(hard_edge=hard_edge):
+                self.robot = LeanRobot()
+                self.robot.now = lambda: WALL_NS + self.now
+                driver = self.controller()
+                inward_sign = math.copysign(1.0, outward)
+                soft_edge = hard_edge + inward_sign * 0.004
+                self.robot.pose[2] = soft_edge + inward_sign * 0.00004
+                driver.lean(outward, lambda: None, lower=True)
+                self.assertEqual(self.calls("switch") + self.calls("leg_pvt"), [])
+                self.robot.pose[2] = hard_edge - inward_sign * 0.00001
+                driver.lean(-outward, lambda: None, lower=True)
+                self.assertEqual(self.calls("switch") + self.calls("leg_pvt"), [])
+                self.robot.pose[2] = soft_edge - inward_sign * 0.000038
+                self.robot.joints["leg_joint2"] -= inward_sign * 0.04
+                driver.lean(-outward, lambda: None, lower=True)
+                trajectory, = self.calls("leg_pvt")
+                end = trajectory.points[-1].joint_command_vec[1].position
+                self.assertAlmostEqual(end - self.robot.joints["leg_joint2"], outward * torso.TRAVEL_SECONDS)
+
+    def test_lower_lean_refuses_a_height_excursion_between_legal_endpoints(self):
+        """原点和端点等高时，单步中间的轴旋转极值也必须留在允许范围。"""
+        driver = self.controller()
+        pitch_delta = 0.02 * torso.TRAVEL_SECONDS
+        self.robot.pose[2] = 1.536 - 0.00000001
+        vertical = self.robot.pose[2] - self.robot.lower_pivot[2]
+        self.robot.pose[0] = vertical * math.tan(pitch_delta / 2)
+        driver.lean(-0.02, lambda: None, lower=True)
+        self.assertEqual(self.calls("switch") + self.calls("leg_pvt"), [])
+
+    def test_lower_lean_refuses_invalid_pivot_and_revocation_during_its_read(self):
+        """轴枢纽 TF 无效或回读时撤销时，初次检查不会取得控制权。"""
+        for failure in ("stale", "invalid", "release"):
+            with self.subTest(failure=failure):
+                self.robot = LeanRobot()
+                self.robot.now = lambda: WALL_NS + self.now
+                transform = self.robot.get_transform
+                canceled = False
+
+                def pivot_feedback(*args):
+                    """只干预下轴枢纽读回，保留新鲜腿部和头部反馈。"""
+                    nonlocal canceled
+                    pose, stamp = transform(*args)
+                    if args[1] != "leg_link2":
+                        return pose, stamp
+                    if failure == "stale":
+                        return pose, stamp - torso.LEAN_FEEDBACK_NS
+                    if failure == "invalid":
+                        return pose[:3] + [0.0] * 4, stamp
+                    canceled = True
+                    return pose, stamp
+
+                def verify_current():
+                    """模拟枢纽查询挂起期间已收到撤销。"""
+                    if canceled:
+                        raise RuntimeError("release")
+
+                self.robot.get_transform = pivot_feedback
+                with self.assertRaisesRegex(RuntimeError, "过期|四元数|release"):
+                    self.controller().lean(0.02, verify_current, lower=True)
+                self.assertEqual(self.calls("switch") + self.calls("leg_pvt") + self.calls("leg_hold"), [])
 
     def test_lower_lean_requires_a_fresh_independent_head_height(self):
         """旧的头高 TF 即使和有效腿部姿态同批返回也不能授权下轴切换。"""
