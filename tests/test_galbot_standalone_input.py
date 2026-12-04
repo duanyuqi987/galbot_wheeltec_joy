@@ -73,7 +73,7 @@ class StandaloneInputTest(unittest.TestCase):
             tuple(self.raw.axes), tuple(self.raw.buttons),
             self.raw.release_generation[LB_BUTTON], self.raw.release_generation[RB_BUTTON],
             tuple(self.raw.press_generation[button] for button in FACE_BUTTONS),
-            self.raw.eligible_mask, self.wall - age,
+            self.raw.eligible_mask, self.wall - age, self.raw.lb_pressed_with_trigger,
         )
         command, sample = self.runtime_input.consume(joy, self.now, self.wall)
         if sample is not None:
@@ -179,6 +179,67 @@ class StandaloneInputTest(unittest.TestCase):
         self.assertGreater(released.epoch, opened.epoch)
         self.assertFalse(released.moving)
         self.assertFalse(self.step(shoulder(LB_BUTTON, 1)).moving)
+
+    def test_trigger_first_grip_only_and_switch_trigger_without_releasing_lb(self):
+        """复现先扣 LT，再按住 LB，松 LT 后同次持肩改扣 RT 的现场顺序。"""
+        self.enter_arm(B_BUTTON)
+        self.assertFalse(self.step(stick(2, -1)).moving)
+        for _ in range(6):
+            self.assertFalse(self.step().moving)
+        opened = self.step(shoulder(LB_BUTTON, 1))
+        self.assertEqual((opened.arm, opened.gripper), (ARM_RIGHT, 0.020))
+        self.assertEqual(opened.linear + opened.angular, (0,) * 6)
+        self.assertFalse(self.step(stick(2, 1)).moving)
+        closed = self.step(stick(5, -1))
+        self.assertEqual((closed.epoch, closed.gripper), (opened.epoch, -0.020))
+        self.assertFalse(self.step(stick(2, -1)).moving)
+        self.assertEqual(self.step(stick(2, 1)).gripper, -0.020)
+        self.assertFalse(self.step(stick(1, 1)).moving)
+        self.assertEqual(self.step(stick(1, 0)).gripper, -0.020)
+
+        self.assertFalse(self.step(shoulder(LB_BUTTON, 0)).moving)
+        self.assertFalse(self.step(shoulder(LB_BUTTON, 1)).moving)
+        self.step(shoulder(LB_BUTTON, 0), stick(5, 1))
+        self.assertEqual(self.step(shoulder(LB_BUTTON, 1), stick(1, 1)).linear[0], 0.030)
+
+    def test_centered_held_lb_recovers_only_the_gripper_after_a_preloaded_repress(self):
+        """贴合实录末段：带 LT 松/重按 LB 后，保持 LB 回中，再换 RT 合拢。"""
+        self.enter_arm(B_BUTTON)
+        self.step(stick(2, -1))
+        self.assertEqual(self.step(shoulder(LB_BUTTON, 1)).gripper, 0.020)
+        self.assertFalse(self.step(shoulder(LB_BUTTON, 0)).moving)
+        self.assertFalse(self.step(shoulder(LB_BUTTON, 1)).moving)
+        held = self.step(stick(2, 1))
+        self.assertFalse(held.moving)
+        for _ in range(89):
+            self.assertFalse(self.step().moving)
+        closed = self.step(stick(5, -1))
+        self.assertEqual((closed.epoch, closed.arm, closed.gripper),
+                         (held.epoch, ARM_RIGHT, -0.020))
+        self.assertEqual(closed.linear + closed.angular, (0,) * 6)
+        self.assertFalse(self.step(stick(5, 1), stick(1, 1)).moving)
+
+    def test_trigger_before_lb_in_one_raw_batch_does_not_authorize_tcp(self):
+        """同批发生的物理按下顺序仍决定只夹爪授权。"""
+        self.enter_arm()
+        opened = self.step(stick(2, -1), shoulder(LB_BUTTON, 1))
+        self.assertEqual(opened.gripper, 0.020)
+        self.assertFalse(self.step(stick(2, 1), stick(1, 1)).moving)
+
+    def test_trigger_first_does_not_retain_grip_permission_through_non_neutral_axes(self):
+        """离开摇杆或十字键中立或重连后，不续用此前的夹爪资格。"""
+        for axis in (1, HAT_AXES[0]):
+            with self.subTest(axis=axis):
+                self.configure()
+                self.enter_arm()
+                self.step(stick(2, -1), stick(axis, 1))
+                self.step(stick(axis, 0))
+                self.assertFalse(self.step(shoulder(LB_BUTTON, 1)).moving)
+                self.runtime_input.reset()
+                self.previous = None
+                reconnect = self.step()
+                self.assertEqual(reconnect.mode, MODE_BASE)
+                self.assertFalse(reconnect.moving)
 
     def test_head_scope_precedence_and_arm_rearm(self):
         """头部没有选臂信息，LB 冲突后必须松双肩回中才重开 ARM。"""

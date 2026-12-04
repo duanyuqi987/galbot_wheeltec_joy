@@ -95,6 +95,12 @@ class JoyState:
         self.release_generation = {button: 0 for button in SHOULDERS}
         self.press_generation = {button: 0 for button in FACE_BUTTONS}
         self.eligible_mask = 0
+        self.lb_pressed_with_trigger = False
+
+    def _trigger_held(self):
+        """返回当前至少一个扳机已经超过压力死区。"""
+        return any((1.0 - self.axes[index]) / 2 > TRIGGER_DEADZONE
+                   for index in TRIGGER_AXES)
 
     def _neutral_at_press(self):
         """检查按下面键这一刻的肩键、摇杆与扳机状态。"""
@@ -102,8 +108,7 @@ class JoyState:
             self.complete
             and not any(self.buttons[index] for index in SHOULDERS)
             and all(abs(self.axes[index]) <= self._deadzone for index in STICK_AXES)
-            and all((1.0 - self.axes[index]) / 2 <= TRIGGER_DEADZONE
-                    for index in TRIGGER_AXES)
+            and not self._trigger_held()
             and (not self._check_hat_at_press or hat_centered(self.axes))
         )
 
@@ -111,6 +116,8 @@ class JoyState:
         """保留真实的肩键释放和面键按下，初始化与重复值不产生新沿。"""
         previous = self.buttons[index]
         if not initial and previous != value:
+            if index == LB_BUTTON:
+                self.lb_pressed_with_trigger = bool(value and self._trigger_held())
             if index in self.release_generation and not value:
                 self.release_generation[index] += 1
             if index in self.press_generation and value:
@@ -153,6 +160,7 @@ class JoySnapshot(NamedTuple):
     press_generations: tuple
     eligible_mask: int
     stamp_ns: int
+    lb_pressed_with_trigger: bool = False
 
     def frame_id(self, receiver_id):
         """序列化接收器、两肩键释放、四面键按下和最新按下的中立资格。"""
@@ -265,6 +273,7 @@ class JoyReader:
                 tuple(self._state.press_generation[button] for button in FACE_BUTTONS),
                 self._state.eligible_mask,
                 self._stamp_ns,
+                self._state.lb_pressed_with_trigger,
             )
 
 
