@@ -221,6 +221,29 @@ class StandaloneInputTest(unittest.TestCase):
         self.assertGreater(new.point_id, point.point_id)
         self.assertEqual(new.linear, (0.0, 0.0, -0.030))
 
+    def test_arm_point_can_switch_layer_with_lb_held_after_centering(self):
+        """正常回中后加按或松开 RB 都撤销旧点，并允许同次 LB 下再次点拨。"""
+        self.configure(arm_points=True)
+        self.enter_arm()
+        linear = self.step(shoulder(LB_BUTTON, 1), stick(1, -1))
+        self.assertGreater(linear.point_id, 0)
+        self.step(stick(1, 0))
+        to_rotation = self.step(shoulder(RB_BUTTON, 1))
+        self.assertEqual((to_rotation.point_id, to_rotation.moving), (0, False))
+        self.assertGreater(to_rotation.epoch, linear.epoch)
+        self.assertFalse(self.step().moving)
+        angular = self.step(stick(3, 1))
+        self.assertGreater(angular.point_id, linear.point_id)
+        self.assertGreater(angular.angular[0], 0)
+        self.step(stick(3, 0))
+        to_translation = self.step(shoulder(RB_BUTTON, 0))
+        self.assertEqual((to_translation.point_id, to_translation.moving), (0, False))
+        self.assertGreater(to_translation.epoch, angular.epoch)
+        self.assertFalse(self.step().moving)
+        next_linear = self.step(stick(1, 1))
+        self.assertGreater(next_linear.point_id, angular.point_id)
+        self.assertGreater(next_linear.linear[0], 0)
+
     def test_arm_point_layer_conflict_and_hidden_shoulder_release_need_full_neutral(self):
         """零帧不能假装松肩，点按途中换层和采样内松开重按都要物理回中。"""
         self.configure(arm_points=True)

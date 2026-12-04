@@ -252,13 +252,16 @@ class ManipulatorInput:
         if inputs.lb and lb_pressed_with_trigger:
             self._arm_ready = False
         rotation = inputs.lb and inputs.rb
-        layer_changed = rotation != self._rotation or (rotation and rb_released)
+        visible_layer_change = rotation != self._rotation
+        layer_changed = visible_layer_change or (rotation and rb_released)
         self._rotation = rotation
         boundary = layer_changed or lb_released or rb_released
         if self._arm_points and (self._arm_ready or self._point_id):
             conflicted = inputs.lb and any(inputs.hat)
             mixed_layer = layer_changed and inputs.lb and not inputs.centered
-            if conflicted or mixed_layer or (boundary and self._point_id and not inputs.neutral):
+            centered_layer_change = visible_layer_change and inputs.lb and inputs.centered and not lb_released
+            point_interrupted = boundary and self._point_id and not (inputs.neutral or centered_layer_change)
+            if conflicted or mixed_layer or point_interrupted:
                 self._arm_ready = False
                 self._clear_point()
                 self._layer_pending = False
