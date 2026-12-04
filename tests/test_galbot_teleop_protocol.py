@@ -115,6 +115,18 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(protocol.unpack(protocol.pack(0, cmd.stopped(), False)),
                          (0, cmd.stopped(), False))
 
+    def test_physical_neutral_is_exclusive_to_live_standalone_arm_zero(self):
+        """Forged physical release cannot enter ROS, cancel-only, or moving packets."""
+        neutral = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, physical_neutral=True)
+        self.assertEqual(protocol.unpack(protocol.pack(123, neutral)), (123, neutral, True))
+        self.assertFalse(neutral.stopped().physical_neutral)
+        for cmd, live in ((neutral, False), (replace(neutral, enabled=True), True),
+                          (replace(neutral, mode=protocol.MODE_BASE, arm=protocol.ARM_NONE), True)):
+            with self.subTest(command=cmd, live=live), self.assertRaises(ValueError):
+                protocol.unpack(protocol.pack(123 if live else 0, cmd, live))
+        with self.assertRaises(ValueError):
+            protocol.validate_ros_source(neutral)
+
     def test_duplicate_stamp_never_renews_sample(self):
         """Compute remaining age from the first read of the original Joy sample."""
         clock = bridge.SourceClock()
@@ -206,11 +218,11 @@ class ProtocolTest(unittest.TestCase):
     def test_head_wire_isolated_and_old_packets_rejected(self):
         """HEAD appends two bounded axes to the existing shape with a new handshake."""
         head = protocol.Command(12, protocol.MODE_HEAD, enabled=True, head=(0.12, -0.08))
-        self.assertEqual(protocol.PACKET.format, "!QQ6B14d")
+        self.assertEqual(protocol.PACKET.format, "!QQ7B14d")
         self.assertNotEqual(protocol.SDK_READY, b"galbot-teleop-ready/arms-1")
         self.assertEqual(protocol.unpack(protocol.pack(100, head)), (100, head, True))
         self.assertEqual(head.stopped().head, (0.0, 0.0))
-        for old_size in (8, 24):
+        for old_size in (1, 9, 25):
             with self.subTest(removed=old_size), self.assertRaises(struct.error):
                 protocol.unpack(protocol.pack(100, head)[:-old_size])
         invalid = (

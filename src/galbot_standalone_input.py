@@ -142,10 +142,12 @@ class ManipulatorInput:
         self._layer_pending = False
         self._head_active = False
         self._head_locked = False
+        self.physical_neutral = False
 
     def consume(self, joy):
         """返回当前组选路和速度，以及是否必须在新 epoch 先发送零帧。"""
         inputs = Controls.from_snapshot(joy, self._head_enabled)
+        self.physical_neutral = inputs.neutral
         lb_released, rb_released, presses = self._edges(joy)
         was_neutral, seen_neutral = self._was_neutral, self._seen_neutral
         self._was_neutral = inputs.neutral

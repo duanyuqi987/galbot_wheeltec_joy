@@ -1,10 +1,12 @@
 """Exercise small Cartesian steps and the motion/grasp state independently of ROS."""
 
 import math
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import galbot_arm_control as arms  # noqa: E402
@@ -1665,6 +1667,169 @@ class IkPvtBackendTest(unittest.TestCase):
         self.driver.stop()
         expected = ("grip", "right_gripper", 0.10, 0.01, arms.GRIPPER_EFFORT, False)
         self.assertEqual(self.robot.writes, [expected, expected])
+
+
+class LinearCalibratedModel:
+    """A deterministic selected-arm model with fixed body and affine base-X kinematics."""
+
+    def __init__(self):
+        """Record local solve seeds and waypoint evaluations independently of SDK calls."""
+        self.solves = []
+        self.evaluations = []
+        self.unsolved = False
+        self.joint_override = None
+
+    def pose(self, side, whole_body, joints):
+        """Evaluate a verified angle vector without moving or consulting the opposite arm."""
+        self.evaluations.append((side, whole_body, joints))
+        return (0.4 + 0.25 * joints[0], 0.2, 1.0, 0, 0, 0, 1)
+
+    def solve(self, side, whole_body, desired, limits, max_step, verify_current):
+        """Record bounded local variables and return a deterministic candidate or no solution."""
+        verify_current()
+        self.solves.append((side, whole_body, desired, limits, max_step))
+        part = arms.ARM_SLICES[protocol.ARM_LEFT if side == "left_arm" else protocol.ARM_RIGHT]
+        if self.unsolved:
+            return None
+        if self.joint_override is not None:
+            return self.joint_override
+        return ((desired[0] - 0.4) / 0.25, *whole_body[part][1:])
+
+
+class CalibratedArmTest(unittest.TestCase):
+    """The configured planner uses local IK/FK and independent fixed-count SDK verification."""
+
+    def setUp(self):
+        """Run production arm control with physical-feedback and vendor-planner doubles."""
+        self.robot = NativeArmRobot()
+        self.planner = NativePlanner()
+        self.model = LinearCalibratedModel()
+        self.native_scale = 0.25
+        self.native_bias = 0.0
+        self.sdk = fake_sdk(self.planner)
+        self.now = 0
+        self.planner.forward_kinematics_by_state = self.native_fk
+        self.planner.fail.add("ik")
+        with patch.dict(os.environ, {"GALBOT_JOY_ARM_BACKEND": "ik_pvt"}), patch.object(
+                arms, "_load_calibrated_model", return_value=self.model) as loader:
+            self.driver = arms.ArmController(self.robot, self.sdk, lambda: self.now,
+                                             lambda: self.robot.ns)
+        loader.assert_called_once()
+
+    def native_fk(self, frame, state, reference, params):
+        """Independently compute or perturb exactly the two manufacturer check poses."""
+        self.planner.calls.append(("fk", frame, state, reference, params))
+        index = 7 if frame.startswith("left") else 14
+        xyz = (0.4 + self.native_scale * state.whole_body_joint[index] + self.native_bias, 0.2, 1.0)
+        return "ok", (*xyz, 0, 0, 0, 1)
+
+    def move(self, arm=protocol.ARM_LEFT, rate=0.02):
+        """Feed a new live request after each 50 ms control period."""
+        self.now += 50_000_000
+        self.driver.drive(protocol.Command(1, protocol.MODE_ARM, arm, True,
+                                           linear=(rate, 0, 0)), lambda: None)
+
+    def test_native_ik_fault_is_unused_and_both_arms_keep_exact_joint_scope(self):
+        """Manufacturer FK and collisions check the same local path without solving it."""
+        for arm, side in arms.SIDE_NAMES.items():
+            with self.subTest(side=side):
+                self.robot.writes.clear()
+                self.planner.calls.clear()
+                self.model.solves.clear()
+                self.model.evaluations.clear()
+                self.move(arm, 0.02 if arm == protocol.ARM_LEFT else -0.02)
+                self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+                trajectory = self.robot.writes[1][1]
+                part = arms.ARM_SLICES[arm]
+                self.assertEqual(trajectory.joint_names, list(arms.WHOLE_BODY_NAMES[part]))
+                self.assertEqual(self.robot.writes[0], ("switch", side + "_pvt_ctrl"))
+                self.assertEqual([op for op, *_ in self.planner.calls if op != "init"],
+                                 ["fk", "fk", "collision"])
+                _, _, _, limits, max_step = self.model.solves[0]
+                self.assertEqual((limits, max_step), (arms.ARM_LIMITS[arm], arms.MAX_JOINT_STEP_RAD))
+                self.assertGreaterEqual(len(self.model.evaluations), len(trajectory.points))
+                states = self.planner.calls[-1][1]
+                for state in states:
+                    self.assertEqual(state.whole_body_joint[:part.start] +
+                                     state.whole_body_joint[part.stop:], [0.0] * 14)
+                positions = [point.joint_command_vec[0].position for point in trajectory.points]
+                self.assertAlmostEqual(positions[-1], states[-1].whole_body_joint[part.start])
+                self.assertLessEqual(max(abs(q) for q in positions), arms.MAX_JOINT_STEP_RAD)
+                self.assertLessEqual(max(abs(b-a)*0.25 for a,b in zip(positions, positions[1:])),
+                                     0.02 * motion.POINT_SPACING_S + 1e-12)
+                self.driver.stop()
+                self.assertEqual(tuple(self.robot.writes[-1][1].target_group_trajectory_map), (side,))
+
+    def test_unsolved_or_inconsistent_frame_can_recover_on_same_held_lb(self):
+        """No local solution or mismatching native and local anchors authorizes movement."""
+        self.model.unsolved = True
+        self.move()
+        self.model.unsolved = False
+        self.native_bias = 0.001
+        self.move()
+        self.assertEqual(self.robot.writes, [])
+        self.native_bias = 0.0
+        self.move()
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+
+    def test_fresh_read_after_native_collision_detects_late_arm_drift(self):
+        """A native RPC cannot certify a path after the physical start moved under it."""
+        def move_feedback():
+            """Shift the actual selected wrist 0.25 mm while collision evaluation is in flight."""
+            self.robot.pose = (0.40025, *self.robot.pose[1:])
+            self.robot.joint_hook = lambda name: 0.001 if name == "left_arm_joint1" else 0.0
+
+        self.planner.collision_hook = move_feedback
+        self.move()
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch"])
+        self.planner.collision_hook = lambda: None
+        self.move()
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+        trajectory = self.robot.writes[1][1]
+        self.assertEqual(trajectory.points[0].joint_command_vec[0].position, 0.001)
+
+    def test_independent_native_endpoint_timing_rejects_hidden_fine_rate_excess(self):
+        """Valid absolute FK and joint steps do not excuse excess actual endpoint speed."""
+        self.native_scale = 0.5
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "厂家端点.*方向和速度"):
+            self.move(rate=0.005)
+        self.assertEqual(self.robot.writes, [])
+
+    def test_stale_feedback_drops_only_current_calibrated_frame(self):
+        """Old SDK transform or joint timestamps may safely recover on the next live input."""
+        self.robot.transform_age = 300_000_000
+        self.move()
+        self.robot.transform_age = 0
+        self.robot.joint_age = 300_000_000
+        self.move()
+        self.assertEqual(self.robot.writes, [])
+        self.robot.joint_age = 0
+        self.move()
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+
+    def test_measured_hard_limit_uses_only_the_owned_stop_and_clear(self):
+        """An invalid physical joint is never used as a hold target or sent to the other arm."""
+        self.move()
+        self.now += 150_000_000
+        self.robot.joint_hook = lambda name: 3.10 if name == "left_arm_joint1" else 0.0
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "实测角度超出许可范围"):
+            self.move()
+        self.driver.stop()
+        self.assertEqual([op for op, *_ in self.robot.writes],
+                         ["switch", "trajectory", "stop", "clear"])
+        self.assertEqual(self.robot.writes[-2], ("stop", "left_arm"))
+        self.assertEqual(tuple(self.robot.writes[-1][1].target_group_trajectory_map), ("left_arm",))
+
+    def test_native_collision_and_calibrated_joint_hard_limit_reject_before_switch(self):
+        """A local solution cannot bypass physical joint bounds or vendor collisions."""
+        self.planner.collision_result = [False, True, False]
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "存在模型碰撞"):
+            self.move()
+        self.planner.collision_result = [False, False, False]
+        self.model.joint_override = (3.10, 0, 0, 0, 0, 0, 0)
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "关节硬限"):
+            self.move()
+        self.assertEqual(self.robot.writes, [])
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import math
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import galbot_base_bridge as bridge  # noqa: E402
 from galbot_base_runtime import BaseOnlySession  # noqa: E402
 import galbot_torso_control as torso  # noqa: E402
 import galbot_teleop_protocol as protocol  # noqa: E402
+from galbot_arm_control import ArmController, IkPvtBackend  # noqa: E402
 from test_galbot_joint_trajectory import trajectory_sdk  # noqa: E402
 
 WALL_NS = 1_000_000_000_000
@@ -55,6 +57,12 @@ def body_packet(stamp, x, waist, torso, yaw):
 def planar_packet(stamp, x=0.0, yaw=0.0):
     """包装前进和转向 IPC 包。"""
     return body_packet(stamp, x, 0.0, 0.0, yaw)
+
+
+def legacy_arm_factory(robot, sdk, clock, wall_clock):
+    """Keep SDK-IK fault and hold tests on their explicit legacy planner fixture."""
+    backend = IkPvtBackend(robot, sdk, wall_clock, clock=clock)
+    return ArmController(robot, sdk, clock, wall_clock, backend_factory=lambda *_: backend)
 
 
 class FakeRobot:
@@ -485,7 +493,7 @@ class BridgeTest(unittest.TestCase):
             return packet
 
         conn = SimpleNamespace(recv=recv, setblocking=lambda _: None, settimeout=lambda _: None)
-        sample_ns, command, zero_ns, live, crossed, revoked = bridge.newest_command(
+        sample_ns, command, zero_ns, live, crossed, revoked, _, _ = bridge.newest_command(
             conn, before, 0,
         )
         self.assertFalse(revoked)
@@ -552,7 +560,8 @@ class BridgeTest(unittest.TestCase):
                 session = bridge.SdkSession(lambda: sdk, clock=lambda: now[0], log=lambda _: None)
                 connection = OrderedConnection([planar_packet(now[0], 0.05), b""])
                 env = {"GALBOT_JOY_ARM_BACKEND": "ik_pvt", "GALBOT_JOY_GRIPPER_EFFORT": "5"}
-                with patch.dict(os.environ, env):
+                with patch.dict(os.environ, env), patch(
+                        "galbot_arm_control._load_calibrated_model", return_value=object()):
                     if planner_succeeds:
                         bridge.serve_sdk(connection, session, lambda: now[0])
                         self.assertEqual(connection.sent, [bridge.SDK_READY])
@@ -639,7 +648,7 @@ class BridgeTest(unittest.TestCase):
             yield b""
 
         session = bridge.SdkSession(lambda: sdk, clock=lambda: now[0], log=lambda _: None,
-                                    wall_clock=lambda: robot.ns)
+                                    wall_clock=lambda: robot.ns, arm_factory=legacy_arm_factory)
         with patch.dict(os.environ, {"GALBOT_JOY_ARM_BACKEND": "ik_pvt"}):
             bridge.serve_sdk(FakeConnection(packets()), session, lambda: now[0])
         self.assertEqual([op for op, *_ in robot.writes], ["switch", "trajectory", "pose"])
@@ -679,7 +688,7 @@ class BridgeTest(unittest.TestCase):
                     yield b""
 
                 session = bridge.SdkSession(lambda: sdk, clock=lambda: now[0], log=lambda _: None,
-                                            wall_clock=lambda: robot.ns)
+                                            wall_clock=lambda: robot.ns, arm_factory=legacy_arm_factory)
                 with patch.dict(os.environ, {"GALBOT_JOY_ARM_BACKEND": "ik_pvt"}):
                     bridge.serve_sdk(FakeConnection(packets()), session, lambda: now[0])
                 self.assertEqual([op for op, *_ in robot.writes], ["switch", "trajectory", "pose"])
@@ -724,7 +733,7 @@ class BridgeTest(unittest.TestCase):
 
         planner.collision_hook = drift
         session = bridge.SdkSession(lambda: sdk, clock=lambda: now[0], log=lambda _: None,
-                                    wall_clock=lambda: robot.ns)
+                                    wall_clock=lambda: robot.ns, arm_factory=legacy_arm_factory)
         with patch.dict(os.environ, {"GALBOT_JOY_ARM_BACKEND": "ik_pvt"}):
             bridge.serve_sdk(FakeConnection(packets()), session, lambda: now[0])
         self.assertEqual([op for op, *_ in robot.writes], ["switch", "pose", "trajectory", "pose"])
@@ -879,6 +888,176 @@ class BridgeTest(unittest.TestCase):
             bridge.serve_sdk(connection, session, lambda: now[0])
         self.assertEqual(writes, [("move", 1_000_000), ("move", 51_000_000),
                                   ("hold", 351_000_000)])
+    def test_live_expired_arm_does_not_restart_and_requires_a_fresh_release(self):
+        """覆盖读取旧包、SDK准备中超期，排队非零既不能调用SDK也不能恢复许可。"""
+        for expiry_at in ("received", "planner"):
+            for arm in (protocol.ARM_LEFT, protocol.ARM_RIGHT):
+                with self.subTest(expiry_at=expiry_at, arm=arm):
+                    fake = FakeRobot()
+                    writes = []
+                    now = [1_000_000]
+                    expired_stamp = [None]
+                    move = protocol.Command(1, protocol.MODE_ARM, arm, True,
+                                            linear=(0.01, 0, 0), gripper=-0.005)
+
+                    class Arms:
+                        """模拟已有持物，和规划内等待期间收到更新的输入。"""
+
+                        def __init__(self):
+                            """保留所属臂与实际写入记录。"""
+                            self.owned = False
+
+                        def prepare(self):
+                            """启动不写入控制器。"""
+
+                        def drive(self, command, verify_current):
+                            """只有验证前后仍有新鲜来源的命令才能写入。"""
+                            verify_current()
+                            if expiry_at == "planner" and expired_stamp[0] == now[0]:
+                                now[0] += protocol.COMMAND_TIMEOUT_NS
+                                connection.pending.append(protocol.pack(now[0], command))
+                                verify_current()
+                            self.owned = True
+                            writes.append(("move", command.arm, now[0]))
+
+                        def stop(self):
+                            """仅模拟所属臂保持，夹爪保留当前抓握。"""
+                            if self.owned:
+                                writes.append(("hold", arm, now[0]))
+                            self.owned = False
+
+                    def frames():
+                        """提供实际发令、超期、余下非零、真实回中和新移动的序列。"""
+                        yield protocol.pack(now[0], replace(move.stopped(), physical_neutral=True))
+                        now[0] += 50_000_000
+                        yield protocol.pack(now[0], move)
+                        now[0] += 50_000_000
+                        expired_stamp[0] = now[0]
+                        if expiry_at == "received":
+                            now[0] += protocol.COMMAND_TIMEOUT_NS
+                        yield protocol.pack(expired_stamp[0], move)
+                        now[0] += 50_000_000
+                        yield protocol.pack(now[0], move)
+                        now[0] += 50_000_000
+                        yield protocol.pack(now[0], replace(move.stopped(), physical_neutral=True))
+                        now[0] += 50_000_000
+                        yield protocol.pack(now[0], move)
+                        yield protocol.pack(now[0], protocol.Command(2))
+                        now[0] += 50_000_000
+                        with_body = protocol.Command(2, enabled=True, body=(0.10, 0, 0, 0))
+                        yield protocol.pack(now[0], with_body)
+                        yield b""
+
+                    connection = QueuedConnection(frames())
+                    session = bridge.SdkSession(fake.sdk, clock=lambda: now[0],
+                                                arm_factory=lambda *_: Arms())
+                    bridge.serve_sdk(connection, session, lambda: now[0], arm_expiry_local=True)
+                    self.assertEqual(connection.sent, [protocol.SDK_READY])
+                    self.assertEqual(writes, [("move", arm, 51_000_000), ("hold", arm, 401_000_000),
+                                              ("move", arm, 551_000_000), ("hold", arm, 551_000_000)])
+                    self.assertIn(("velocity", [0.10, 0, 0], [0, 0, 0], 0.0), fake.calls)
+
+    def test_arm_expiry_requires_physical_neutral_across_layers_and_grip_holds(self):
+        """Replay Linux joystick events through the standalone source and private IPC gate."""
+        from galbot_base_runtime import RuntimeConfig, StandaloneInput
+        from galbot_joy_device_guard import (
+            AXIS, B_BUTTON, BUTTON, FACE_BUTTONS, INITIAL, LB_BUTTON, RB_BUTTON,
+            X_BUTTON, Y_BUTTON, JoySnapshot, JoyState,
+        )
+        from test_galbot_standalone_input import PATH, raw_event, shoulder, stick, tap
+
+        for side, button in ((protocol.ARM_LEFT, X_BUTTON), (protocol.ARM_RIGHT, B_BUTTON)):
+            for gesture in ("layer", "gripper"):
+                with self.subTest(side=side, gesture=gesture):
+                    now = [1_000_000_000]
+                    writes = []
+                    raw = JoyState(8, 6, check_hat_at_press=True)
+                    axes = (0, 0, -32767, 0, 0, -32767, 0, 0)
+                    raw.ingest(b"".join(raw_event(AXIS | INITIAL, i, v) for i, v in enumerate(axes))
+                               + b"".join(raw_event(BUTTON | INITIAL, i, 0) for i in range(6)))
+                    config = RuntimeConfig.from_env({"GALBOT_JOY_DEVICE_PATH": PATH,
+                                                    "GALBOT_JOY_ARM_BACKEND": "ik_pvt"})
+                    source = StandaloneInput(config)
+
+                    def sample(*events):
+                        """Decode original evdev-order events and marshal the actual source frame."""
+                        raw.ingest(b"".join(events))
+                        now[0] += 50_000_000
+                        wall = WALL_NS + now[0]
+                        joy = JoySnapshot(tuple(raw.axes), tuple(raw.buttons),
+                                          raw.release_generation[LB_BUTTON],
+                                          raw.release_generation[RB_BUTTON],
+                                          tuple(raw.press_generation[face] for face in FACE_BUTTONS),
+                                          raw.eligible_mask, wall, raw.lb_pressed_with_trigger)
+                        command, stamp = source.consume(joy, now[0], wall)
+                        return protocol.pack(stamp or 0, command, stamp is not None)
+
+                    class Arms:
+                        """Trace only actions authorized by the real child packet gate."""
+
+                        def __init__(self):
+                            """Start without a controller owned."""
+                            self.active = False
+
+                        def prepare(self):
+                            """No physical initialization."""
+
+                        def drive(self, command, verify_current):
+                            """Pass the production queue/source checks before recording."""
+                            verify_current()
+                            self.active = True
+                            writes.append(("move", command.arm))
+
+                        def stop(self):
+                            """Record the scoped hold exactly once."""
+                            if self.active:
+                                writes.append(("hold", side))
+                            self.active = False
+
+                    def frames():
+                        """Try a held-LB fake zero, then coalesce real release with a new nonzero."""
+                        yield sample()
+                        yield sample(tap(Y_BUTTON))
+                        yield sample(tap(button))
+                        if gesture == "layer":
+                            yield sample(shoulder(LB_BUTTON, 1), stick(1, 1))
+                        else:
+                            yield sample(stick(2, -1))
+                            yield sample(shoulder(LB_BUTTON, 1))
+                        delayed = sample()
+                        now[0] += protocol.COMMAND_TIMEOUT_NS
+                        yield delayed
+                        if gesture == "layer":
+                            layer_zero = sample(shoulder(RB_BUTTON, 1))
+                            self.assertFalse(protocol.unpack(layer_zero)[1].physical_neutral)
+                            yield layer_zero
+                            yield sample(stick(1, 0))
+                            yield sample(stick(1, 1))
+                        else:
+                            grip_zero = sample(stick(1, 1))
+                            self.assertFalse(protocol.unpack(grip_zero)[1].physical_neutral)
+                            yield grip_zero
+                            yield sample(stick(1, 0))
+                        self.assertEqual(raw.release_generation[LB_BUTTON], 0)
+                        self.assertEqual(writes, [("move", side), ("hold", side)])
+                        neutral = sample(shoulder(LB_BUTTON, 0), shoulder(RB_BUTTON, 0),
+                                         stick(1, 0), stick(2, 1))
+                        self.assertTrue(protocol.unpack(neutral)[1].physical_neutral)
+                        queued_motion = sample(shoulder(LB_BUTTON, 1), stick(1, 1))
+                        connection.pending.append(queued_motion)
+                        yield neutral
+                        self.assertEqual(writes, [("move", side), ("hold", side)])
+                        yield queued_motion
+                        self.assertEqual(writes, [("move", side), ("hold", side)])
+                        yield sample()
+                        yield b""
+
+                    connection = QueuedConnection(frames())
+                    session = bridge.SdkSession(FakeRobot().sdk, clock=lambda: now[0],
+                                                arm_factory=lambda *_: Arms(), log=lambda _: None)
+                    bridge.serve_sdk(connection, session, lambda: now[0], arm_expiry_local=True)
+                    self.assertEqual(writes,
+                                     [("move", side), ("hold", side), ("move", side), ("hold", side)])
 
     def test_idle_no_usb_cancels_without_rearming_or_restarting_transport(self):
         """取消心跳多次跨过 300 ms 仍待命，只有新鲜真零授权后才运动。"""
@@ -977,7 +1156,7 @@ class BridgeTest(unittest.TestCase):
             for stamp, command in commands:
                 sender.send(body_packet(stamp, *command))
             packet = receiver.recv(bridge.PACKET.size + 1)
-            sample_ns, command, zero_ns, live, crossed, revoked = bridge.newest_command(
+            sample_ns, command, zero_ns, live, crossed, revoked, _, _ = bridge.newest_command(
                 receiver, packet, 0,
             )
             self.assertFalse(revoked)
@@ -1092,7 +1271,7 @@ class BridgeTest(unittest.TestCase):
         elif inject_at == "status":
             robot.execution_hook = inject_updates
         session = Session(lambda: sdk, clock=lambda: now[0], log=lambda _: None,
-                          wall_clock=lambda: robot.ns)
+                          wall_clock=lambda: robot.ns, arm_factory=legacy_arm_factory)
         env = {"GALBOT_JOY_ARM_BACKEND": "ik_pvt"}
         with patch.dict(os.environ, env), sender, receiver, ThreadPoolExecutor(max_workers=1) as pool:
             sender.settimeout(2)
