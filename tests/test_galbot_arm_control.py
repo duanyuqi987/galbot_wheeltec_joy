@@ -69,6 +69,30 @@ class ArmTest(unittest.TestCase):
         self.assertAlmostEqual(rotated[4], root_half * math.sin(half))
         self.assertAlmostEqual(math.hypot(*rotated[3:]), 1.0)
 
+    def test_fast_standalone_requests_stay_inside_the_physical_step_limits(self):
+        """Higher normal rates request more travel with the same TCP and joint bounds."""
+        pose = (0.4, 0.2, 0.8, 0, 0, 0, 1)
+        translated = protocol.validate(protocol.Command(
+            mode=protocol.MODE_ARM, arm=protocol.ARM_LEFT, enabled=True, linear=(0.03, 0, 0),
+        ))
+        rotated = protocol.validate(protocol.Command(
+            mode=protocol.MODE_ARM, arm=protocol.ARM_LEFT, enabled=True,
+            rotation_mode=True, angular=(math.radians(7), 0, 0),
+        ))
+        xyz = arms.pose_target(pose, translated.linear, translated.angular)
+        rpy = arms.pose_target(pose, rotated.linear, rotated.angular)
+        distance = math.hypot(*(a - b for a, b in zip(xyz[:3], pose[:3])))
+        angle = math.degrees(2.0 * math.atan2(math.hypot(*rpy[3:6]), rpy[6]))
+        self.assertAlmostEqual(distance, 0.0018)
+        self.assertAlmostEqual(angle, 0.45)
+        self.assertLessEqual(distance, 0.002)
+        self.assertLessEqual(angle, 0.5)
+        arms.verify_actual_pose_step(xyz, pose)
+        arms.verify_actual_pose_step(rpy, pose)
+        with self.assertRaises(arms.ArmPlanRejected):
+            arms.check_candidate_joints({"left_arm": [0.0201] + [0] * 6},
+                                        translated.arm, (0,) * 7)
+
     def test_actual_step_accepts_exact_limit_and_quaternion_sign_flip(self):
         """The hard Cartesian limit tolerates roundoff and equivalent quaternion signs."""
         before = (0.4, 0.1, 1.0, 0, 0, 0, 1)

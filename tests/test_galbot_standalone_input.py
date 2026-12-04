@@ -116,7 +116,7 @@ class StandaloneInputTest(unittest.TestCase):
         self.enter_arm()
         moving = self.step(shoulder(LB_BUTTON, 1), stick(0, -1), stick(1, 1),
                            stick(4, 1), stick(2, -1))
-        self.assertAlmostEqual(math.hypot(*moving.linear), 0.02)
+        self.assertAlmostEqual(math.hypot(*moving.linear), 0.03)
         self.assertEqual(tuple(math.copysign(1, value) for value in moving.linear), (1, -1, 1))
         self.assertEqual(moving.gripper, 0.02)
         self.assertEqual(moving.body + moving.angular + moving.head, (0,) * 9)
@@ -131,7 +131,7 @@ class StandaloneInputTest(unittest.TestCase):
         self.assertFalse(self.step(stick(5, 1)).moving)
         rotation = self.step(stick(0, 1), stick(1, -1), stick(3, 1))
         self.assertEqual(rotation.linear, (0, 0, 0))
-        self.assertAlmostEqual(math.hypot(*rotation.angular), math.radians(5))
+        self.assertAlmostEqual(math.hypot(*rotation.angular), math.radians(7))
         self.assertEqual(tuple(math.copysign(1, value) for value in rotation.angular), (1, -1, 1))
 
         settled = self.step(shoulder(LB_BUTTON, 0), shoulder(RB_BUTTON, 0),
@@ -141,6 +141,28 @@ class StandaloneInputTest(unittest.TestCase):
         self.assertGreater(fine.epoch, settled.epoch)
         moving = self.step(shoulder(LB_BUTTON, 1), stick(1, 1), stick(2, -1))
         self.assertEqual((moving.linear, moving.gripper), ((0.005, 0, 0), 0.005))
+
+    def test_arm_normal_rates_scale_proportionally_outside_the_deadzone(self):
+        """普通档平移和旋转保持死区外的线性比例，精细旋转仍为 1 度每秒。"""
+        self.enter_arm(B_BUTTON)
+        self.step(shoulder(LB_BUTTON, 1))
+        self.assertFalse(self.step(raw_event(AXIS, 1, -3_000)).moving)
+        half = raw_event(AXIS, 1, -16_384)
+        scale = (16_384 / 32_767 - 0.12) / (1 - 0.12)
+        linear = self.step(half)
+        self.assertAlmostEqual(linear.linear[0], 0.03 * scale)
+        self.assertEqual(linear.linear[1:], (0.0, 0.0))
+        self.assertFalse(self.step(shoulder(RB_BUTTON, 1)).moving)
+        self.assertFalse(self.step(stick(1, 0)).moving)
+        rotation = self.step(half)
+        self.assertAlmostEqual(rotation.angular[1], math.radians(7) * scale)
+        self.assertEqual((rotation.angular[0], rotation.angular[2]), (0.0, 0.0))
+
+        self.step(shoulder(LB_BUTTON, 0), shoulder(RB_BUTTON, 0), stick(1, 0))
+        self.assertTrue(self.step(tap(A_BUTTON)).precision)
+        self.assertFalse(self.step(shoulder(LB_BUTTON, 1), shoulder(RB_BUTTON, 1)).moving)
+        self.assertFalse(self.step().moving)
+        self.assertAlmostEqual(self.step(stick(1, 1)).angular[1], math.radians(1))
 
     def test_gripper_trigger_deadzone_proportional_input_and_release(self):
         """LT/RT 按原扳机压力缩放，松 LB 后有压力也不能继续开合。"""
@@ -178,7 +200,7 @@ class StandaloneInputTest(unittest.TestCase):
         self.assertFalse(self.step(stick(1, 0)).moving)
         self.assertFalse(self.step(stick(1, 1)).moving)
         self.step(shoulder(LB_BUTTON, 0), stick(1, 0))
-        self.assertEqual(self.step(shoulder(LB_BUTTON, 1), stick(1, 1)).linear[0], 0.02)
+        self.assertEqual(self.step(shoulder(LB_BUTTON, 1), stick(1, 1)).linear[0], 0.03)
 
     def test_fast_shoulder_releases_cannot_be_hidden_in_one_raw_read(self):
         """HEAD 和 ARM 在同批释放重按时均结束旧控制代次。"""
@@ -224,7 +246,7 @@ class StandaloneInputTest(unittest.TestCase):
         self.assertFalse(self.step(shoulder(RB_BUTTON, 1)).moving)
         self.assertEqual(self.previous.mode, MODE_ARM)
         self.step(shoulder(RB_BUTTON, 0))
-        self.assertEqual(self.step(shoulder(LB_BUTTON, 1), stick(1, 1)).linear[0], 0.02)
+        self.assertEqual(self.step(shoulder(LB_BUTTON, 1), stick(1, 1)).linear[0], 0.03)
 
     def test_stale_frame_rejected_and_reset_never_inherits_optional_scope(self):
         """源时限到期和断开重建后，旧选臂与持键不能自动开动。"""
