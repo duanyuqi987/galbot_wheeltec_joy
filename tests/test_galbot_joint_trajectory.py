@@ -42,6 +42,42 @@ class JointTrajectoryTest(unittest.TestCase):
         now[0] = 50_000_000
         self.assertTrue(scope.ready(verify))
 
+    def test_live_suffix_skips_an_eligible_seam_with_an_unsafe_prefix(self):
+        """Use a later safe seam when a real-feedback check rejects the earlier suffix."""
+        now, batches, checked_start = [0], [], []
+        sdk = SimpleNamespace(**trajectory_sdk(), JointCommand=SimpleNamespace,
+                              ControlStatus=SimpleNamespace(SUCCESS=0))
+        robot = SimpleNamespace(switch_controller=lambda _: 0,
+                                set_joint_commands_batch=lambda batch: batches.append(batch) or 0,
+                                check_trajectory_execution_status=lambda _: ["running"])
+        names = tuple(f"left_arm_joint{i}" for i in range(1, 8))
+        scope = motion.ScopedJointTrajectory(robot, sdk, lambda: now[0], "left_arm",
+                                             "left_arm_pvt_ctrl", names)
+
+        def verify():
+            """Provide a live source during the deterministic splice."""
+
+        def suffix_safe(poses):
+            """Reject the initial suffix whose first point is outside the newest envelope."""
+            checked_start.append(poses[0][0])
+            return poses[0][0] > 0.0042
+
+        start, goal = (0.0,) * 7, (0.01,) * 7
+        points = motion.joint_positions(start, goal)
+        scope.acquire(verify)
+        self.assertTrue(scope.ready(verify))
+        scope.send(start, goal, verify, checked=motion.CheckedPath(points, points))
+        now[0] = 50_000_000
+        start, goal = (0.0035,) * 7, (0.00783333333,) * 7
+        points = tuple((0.0035 + i / 3000,) * 7 for i in range(1, 14))
+        self.assertTrue(scope.ready(verify))
+        scope.send(start, goal, verify, checked=motion.CheckedPath(points, points),
+                   seam_safe=lambda *_: True, suffix_safe=suffix_safe)
+        self.assertGreaterEqual(len(checked_start), 2)
+        self.assertLessEqual(checked_start[0], 0.0042)
+        self.assertEqual(len(batches), 2)
+        self.assertEqual(batches[-1].points[0].joint_command_vec[0].position, checked_start[-1])
+
     def test_exclusive_scopes_endpoints_and_finite_position_ramp(self):
         """The OEM shape samples one group at 8 ms with measured start and no overshoot."""
         sdk = SimpleNamespace(**trajectory_sdk(), JointCommand=SimpleNamespace)

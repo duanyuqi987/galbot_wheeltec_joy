@@ -66,6 +66,10 @@ class ArmPlanRejected(RuntimeError):
     """Reject an unsafe or unsolved arm target without invalidating the body transport."""
 
 
+class _JointStepTooLarge(ArmPlanRejected):
+    """Report a finite in-range IK solution that moved too far from its seed."""
+
+
 class ArmFeedback(NamedTuple):
     """Validated whole-body joints, selected TCP, and physical torso reference."""
 
@@ -166,17 +170,30 @@ def check_candidate_joints(solution, arm, current):
     candidate = solution[side]
     if not isinstance(candidate, (list, tuple)) or len(candidate) != 7:
         raise RuntimeError("手臂逆解必须包含七个关节角度")
-    for proposed, previous, limits in zip(candidate, current, ARM_LIMITS[arm]):
-        if not limits[0] <= proposed <= limits[1] or abs(proposed - previous) > MAX_JOINT_STEP_RAD:
-            raise ArmPlanRejected("手臂逆解超过关节限位或单步范围")
+    for proposed, (lower, upper) in zip(candidate, ARM_LIMITS[arm]):
+        if isinstance(proposed, bool) or not isinstance(proposed, (int, float)):
+            raise RuntimeError("手臂逆解包含无效关节角度")
+        if not math.isfinite(proposed):
+            raise ArmPlanRejected("手臂逆解包含非有限关节角度")
+        if not lower <= proposed <= upper:
+            raise ArmPlanRejected("手臂逆解超过关节硬限")
+    if any(abs(proposed - previous) > MAX_JOINT_STEP_RAD
+           for proposed, previous in zip(candidate, current)):
+        raise _JointStepTooLarge("手臂逆解超过关节单步范围")
     return tuple(candidate)
 
 
-def verify_pose_delta(first, second, max_translation, max_rotation, error):
-    """Bound Euclidean position and shortest-angle errors between unit-quaternion poses."""
+def _within_pose_delta(first, second, max_translation, max_rotation):
+    """Compare position and shortest-angle distances for validated unit-quaternion poses."""
     distance = math.hypot(*(a - b for a, b in zip(first[:3], second[:3])))
     alignment = abs(sum(a * b for a, b in zip(first[3:], second[3:])))
-    if distance > max_translation + 1e-9 or alignment < math.cos((max_rotation + 1e-8) / 2):
+    return (distance <= max_translation + 1e-9 and
+            alignment >= math.cos((max_rotation + 1e-8) / 2))
+
+
+def verify_pose_delta(first, second, max_translation, max_rotation, error):
+    """Reject a position or angle outside the caller's existing bound."""
+    if not _within_pose_delta(first, second, max_translation, max_rotation):
         raise ArmPlanRejected(error)
 
 
@@ -198,10 +215,18 @@ def verify_candidate_pose(pose, desired):
     return normalized
 
 
-def verify_actual_pose_step(candidate, current):
-    """Enforce the hard Cartesian step against a real TCP measurement."""
-    verify_pose_delta(candidate, current, MAX_POSE_DELTA, MAX_ROTATION_DELTA,
-                      "手臂候选末端相对实测位姿超过单步范围")
+def _within_hard_step(candidate, current):
+    """Check the unchanged absolute Cartesian step against the provided reference."""
+    return _within_pose_delta(candidate, current, MAX_POSE_DELTA, MAX_ROTATION_DELTA)
+
+
+def verify_actual_pose_step(candidate, current, *, phase="实际步长"):
+    """Enforce the hard Cartesian step and identify the failing reference in diagnostics."""
+    if not _within_hard_step(candidate, current):
+        translation, rotation = _tcp_delta(current, candidate)
+        raise ArmPlanRejected(f"手臂候选末端相对实测位姿超过单步范围（{phase}，"
+                              f"{math.hypot(*translation) * 1000:.3f} mm / "
+                              f"{math.degrees(math.hypot(*rotation)):.4f}°）")
 
 
 def _verify_fk_feedback(model, physical):
@@ -210,9 +235,14 @@ def _verify_fk_feedback(model, physical):
                       "手臂同关节样本的正解与实测 TF 偏差超限")
 
 
+def _in_workspace(xyz, torso_xyz):
+    """Check the measured torso-relative workspace using a physical position."""
+    return math.hypot(*(value - torso for value, torso in zip(xyz, torso_xyz))) <= MAX_TORSO_RADIUS_M
+
+
 def _require_workspace(xyz, torso_xyz):
-    """Protect the measured torso-relative workspace using a physical position."""
-    if math.hypot(*(value - torso for value, torso in zip(xyz, torso_xyz))) > MAX_TORSO_RADIUS_M:
+    """Reject physical workspace boundary violations before native output."""
+    if not _in_workspace(xyz, torso_xyz):
         raise ArmPlanRejected("手臂末端超出相对躯干的工作范围")
 
 
@@ -296,6 +326,32 @@ def _seam_pose(before, after, fraction):
     quaternion = tuple(a + (sign * b - a) * fraction for a, b in zip(before[3:], after[3:]))
     norm = math.hypot(*quaternion)
     return (*xyz, *(component / norm for component in quaternion))
+
+
+def _safe_step_fraction(model_origin, measured, endpoint):
+    """Calculate how far an intended or solved endpoint fits measured clearance."""
+    if _within_hard_step(endpoint, measured):
+        return 1.0
+    lower, upper = 0.0, 1.0
+    for _ in range(20):
+        fraction = (lower + upper) * 0.5
+        if _within_hard_step(_seam_pose(model_origin, endpoint, fraction), measured):
+            lower = fraction
+        else:
+            upper = fraction
+    return lower * POSE_REQUEST_FRACTION
+
+
+def _fit_requested_step(model_origin, measured, desired):
+    """Shorten the original intent using the available measured clearance."""
+    scale = _safe_step_fraction(model_origin, measured, desired)
+    return desired if scale == 1.0 else _seam_pose(model_origin, desired, scale)
+
+
+def _project_from_measured(point, feedback, model_origin):
+    """Project an already checked model displacement onto the physical workspace origin."""
+    return tuple(actual + target - reference
+                 for actual, target, reference in zip(feedback.pose[:3], point[:3], model_origin[:3]))
 
 
 class IkPvtBackend:
@@ -395,17 +451,46 @@ class IkPvtBackend:
         params.set_check_collision(True)
         return params
 
-    def _plan(self, arm, feedback, desired, params, verify_current):
-        """Validate the scoped IK goal and its checked joint line against the measured body."""
+    def _solve_goal(self, arm, feedback, desired, params, verify_current):
+        """Read a bounded IK goal and confirm its FK against the requested endpoint."""
         whole_body = feedback.whole_body
         current = whole_body[ARM_SLICES[arm]]
-        joints = self._solve(SIDE_NAMES[arm], arm, desired, self._robot_state(whole_body), current,
-                             params, verify_current)
+        initial = self._robot_state(whole_body)
+        solution = self._checked_query(
+            verify_current,
+            lambda: self._motion.inverse_kinematics_by_state(
+                list(desired), [SIDE_NAMES[arm]], target_frame="EndEffector", reference_frame="base_link",
+                reference_robot_states=initial, enable_collision_check=True, params=params),
+            "手臂逆解", params,
+            rejected_statuses=(self._sdk.MotionStatus.FAULT,),
+        )
+        joints = check_candidate_joints(solution, arm, current)
         pose = self._fk_at(arm, whole_body, joints, params, verify_current)
-        target = verify_candidate_pose(pose, desired)
-        verify_actual_pose_step(target, feedback.pose)
-        self._check_joint_line(arm, whole_body, joints, params, verify_current)
-        return joints, target
+        return joints, verify_candidate_pose(pose, desired)
+
+    def _plan(self, arm, feedback, model_origin, desired, rates, params, verify_current, *,
+              allow_retry=True):
+        """Allow one shorter solve for an in-range branch jump or insufficient TF clearance."""
+        retry_scale = 1.0
+        try:
+            joints, target = self._solve_goal(arm, feedback, desired, params, verify_current)
+        except _JointStepTooLarge:
+            if not allow_retry:
+                raise
+            retry_scale = 0.5
+            shortened = _seam_pose(model_origin, desired, retry_scale)
+            joints, target = self._solve_goal(arm, feedback, shortened, params, verify_current)
+        verify_actual_pose_step(target, model_origin, phase="候选端点对同快照 FK")
+        if (allow_retry and retry_scale == 1.0 and not _within_hard_step(target, feedback.pose) and
+                _tcp_intent_error(model_origin, target, rates) is None):
+            self._check_joint_line(arm, feedback.whole_body, joints, params, verify_current)
+            retry_scale = _safe_step_fraction(model_origin, feedback.pose, target)
+            shortened = _seam_pose(model_origin, desired, retry_scale)
+            joints, target = self._solve_goal(arm, feedback, shortened, params, verify_current)
+            verify_actual_pose_step(target, model_origin, phase="缩步端点对同快照 FK")
+        verify_actual_pose_step(target, feedback.pose, phase="候选端点对规划 TF")
+        self._check_joint_line(arm, feedback.whole_body, joints, params, verify_current)
+        return joints, target, retry_scale
 
     def _check_joint_line(self, arm, whole_body, goal, params, verify_current):
         """Check the exact collision sample set for either the planned or reanchored line."""
@@ -462,8 +547,8 @@ class IkPvtBackend:
     def _path_rate_ratio(path, feedback, model_origin, rates):
         """Bound every modeled waypoint and all actual adjacent 8 ms displacement samples."""
         for point in path:
-            verify_actual_pose_step(point, feedback.pose)
-            verify_actual_pose_step(point, model_origin)
+            verify_actual_pose_step(point, feedback.pose, phase="规划路点对规划 TF")
+            verify_actual_pose_step(point, model_origin, phase="规划路点对规划 FK")
             motion = _tcp_delta(model_origin, point)
             _require_workspace((actual + delta for actual, delta in zip(feedback.pose, motion[0])),
                                feedback.torso_xyz)
@@ -477,23 +562,6 @@ class IkPvtBackend:
                 raise ArmPlanRejected("手臂实际末端路点方向与请求不一致")
             peak = max(peak, _rate_ratio(first, second, rates, POINT_SPACING_S))
         return peak
-
-    def _solve(self, side, arm, desired, initial, current, params, verify_current):
-        """Retry at most once for no solution or an excessive step under the same deadline."""
-        for attempt in range(2):
-            try:
-                solution = self._checked_query(
-                    verify_current,
-                    lambda: self._motion.inverse_kinematics_by_state(
-                        list(desired), [side], target_frame="EndEffector", reference_frame="base_link",
-                        reference_robot_states=initial, enable_collision_check=True, params=params),
-                    "手臂逆解", params,
-                    rejected_statuses=(self._sdk.MotionStatus.FAULT,),
-                )
-                return check_candidate_joints(solution, arm, current)
-            except ArmPlanRejected:
-                if attempt == 1:
-                    raise
 
     def ready(self, arm, verify_current):
         """Check the selected segment before performing any new arm planning or readback."""
@@ -509,9 +577,13 @@ class IkPvtBackend:
         start = current.whole_body[ARM_SLICES[arm]]
         model_origin = self._fk_at(arm, current.whole_body, start, params, verify_current)
         _verify_fk_feedback(model_origin, current.pose)
-        target_pose = pose_target(model_origin, linear, angular)
-        joints, candidate_pose = self._plan(arm, current, target_pose, params, verify_current)
         rates = linear, angular
+        target_pose = _fit_requested_step(
+            model_origin, current.pose, pose_target(model_origin, linear, angular)
+        )
+        joints, candidate_pose, retry_scale = self._plan(
+            arm, current, model_origin, target_pose, rates, params, verify_current
+        )
         trajectory = self._trajectories[arm]
         if _unresolved_ik_step(start, joints, model_origin, candidate_pose):
             trajectory.defer(start, verify_current, start_failure=False)
@@ -528,7 +600,7 @@ class IkPvtBackend:
             self._active = arm
             verify_current()
         latest = self._check_latest_start(
-            arm, current, joints, candidate_pose, verify_current
+            arm, current, joints, candidate_pose, verify_current, check_cartesian=not replacing
         )
         measured = latest.whole_body[ARM_SLICES[arm]]
         max_drift = MAX_SELECTED_JOINT_DRIFT_RAD if replacing else MAX_REBASE_DRIFT_RAD
@@ -541,8 +613,15 @@ class IkPvtBackend:
         _verify_fk_feedback(latest_model, latest.pose)
         if not replacing:
             if latest.whole_body != current.whole_body:
-                target_pose = pose_target(latest_model, linear, angular)
-                joints, candidate_pose = self._plan(arm, latest, target_pose, params, verify_current)
+                target_pose = _fit_requested_step(
+                    latest_model, latest.pose, pose_target(latest_model, linear, angular)
+                )
+                if retry_scale < 1.0:
+                    target_pose = _seam_pose(latest_model, target_pose, retry_scale)
+                joints, candidate_pose, _ = self._plan(
+                    arm, latest, latest_model, target_pose, rates, params, verify_current,
+                    allow_retry=retry_scale == 1.0,
+                )
                 if _unresolved_ik_step(measured, joints, latest_model, candidate_pose):
                     trajectory.defer(measured, verify_current, start_failure=False)
                     return
@@ -562,12 +641,10 @@ class IkPvtBackend:
                 _defer_arm_path(trajectory, measured, verify_current)
                 return
             _verify_fk_feedback(latest_model, latest.pose)
-        for point in path.poses:
-            verify_actual_pose_step(point, latest.pose)
-            verify_actual_pose_step(point, latest_model)
-            translation, _ = _tcp_delta(latest_model, point)
-            _require_workspace((actual + delta for actual, delta in zip(latest.pose, translation)),
-                               latest.torso_xyz)
+            for point in path.poses:
+                verify_actual_pose_step(point, latest.pose, phase="起步路点对提交前 TF")
+                verify_actual_pose_step(point, latest_model, phase="起步路点对同快照 FK")
+                _require_workspace(_project_from_measured(point, latest, latest_model), latest.torso_xyz)
         if not _latest_matches_path(path, latest_model, rates):
             _defer_arm_path(trajectory, measured, verify_current)
             return
@@ -578,14 +655,23 @@ class IkPvtBackend:
             return (not _opposes_waypoint_request(reference, next_pose, rates) and
                     _rate_ratio(reference, next_pose, rates, POINT_SPACING_S) <= 1.0 + 1e-8)
 
-        trajectory.send(start, joints, verify_current,
-                        measured=measured, checked=path, seam_safe=seam_safe)
+        def suffix_safe(poses):
+            """Keep the exact submitted suffix within both latest Cartesian reference limits."""
+            return all(_within_hard_step(point, latest.pose) and
+                       _within_hard_step(point, latest_model) and
+                       _in_workspace(_project_from_measured(point, latest, latest_model), latest.torso_xyz)
+                       for point in poses)
 
-    def _check_latest_start(self, arm, current, joints, candidate_pose, verify_current):
+        trajectory.send(start, joints, verify_current,
+                        measured=measured, checked=path, seam_safe=seam_safe, suffix_safe=suffix_safe)
+
+    def _check_latest_start(self, arm, current, joints, candidate_pose, verify_current, *,
+                            check_cartesian=True):
         """Read the latest feedback and enforce hard step and nonselected-body limits."""
         side = SIDE_NAMES[arm]
         latest_pose = self._transform(f"{side}_end_effector_mount_link", verify_current)
-        verify_actual_pose_step(candidate_pose, latest_pose)
+        if check_cartesian:
+            verify_actual_pose_step(candidate_pose, latest_pose, phase="起步候选端点对最新 TF")
         latest = self._whole_body(arm, verify_current)
         arm_slice = ARM_SLICES[arm]
         for i, (old, new) in enumerate(zip(current.whole_body, latest)):
