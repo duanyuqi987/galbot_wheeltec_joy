@@ -12,8 +12,8 @@ from galbot_joy_device_guard import (
     LB_BUTTON, RB_BUTTON, X_BUTTON, Y_BUTTON, JoySnapshot, JoyState,
 )
 from galbot_teleop_protocol import (
-    ARM_LEFT, ARM_NONE, ARM_RIGHT, HEAD_LIMITS, LEAN_LIMIT, MODE_ARM, MODE_BASE, MODE_HEAD, MODE_LEAN,
-    validate, verify_order,
+    ARM_LEFT, ARM_NONE, ARM_RIGHT, HEAD_LIMITS, LEAN_LIMIT, LOWER_LEAN_LIMIT, MODE_ARM, MODE_BASE,
+    MODE_HEAD, MODE_LEAN, MODE_LEAN_LOWER, validate, verify_order,
 )
 
 PATH = "/dev/input/by-id/usb-Flydigi_Dune_Fox-event-joystick"
@@ -169,6 +169,60 @@ class StandaloneInputTest(unittest.TestCase):
         self.step(shoulder(LB_BUTTON, 0), stick(1, 0))
         torso = self.step(shoulder(RB_BUTTON, 1), stick(3, -1), stick(4, 1))
         self.assertEqual(torso.body, (0.0, -0.10, 0.01, 0.0))
+
+    def test_horizontal_lean_uses_left_positive_and_neutral_between_axes(self):
+        """原始水平十字键左右符号独立，直接换轴、换向或隐藏松键均撤销。"""
+        self.configure(lean="1", arm="disabled", head="0")
+        horizontal, vertical = HAT_AXES
+        self.step()
+        entering = self.step(shoulder(LB_BUTTON, 1), stick(horizontal, 1))
+        self.assertEqual((entering.mode, entering.moving), (MODE_LEAN_LOWER, False))
+        forward = self.step()
+        self.assertEqual((forward.mode, forward.lean), (MODE_LEAN_LOWER, LOWER_LEAN_LIMIT))
+        self.assertEqual(self.runtime_input.route[0], MODE_LEAN_LOWER)
+        self.assertEqual(forward.speeds[:-1], (0.0,) * 13)
+
+        switched = self.step(stick(horizontal, 0), stick(vertical, 1))
+        self.assertEqual((switched.mode, switched.moving), (MODE_BASE, False))
+        self.assertGreater(switched.epoch, forward.epoch)
+        self.assertFalse(self.step().moving)
+        self.step(shoulder(LB_BUTTON, 0), stick(vertical, 0))
+        top_zero = self.step(shoulder(LB_BUTTON, 1), stick(vertical, 1))
+        self.assertEqual((top_zero.mode, top_zero.moving), (MODE_LEAN, False))
+        self.assertEqual(self.step().lean, LEAN_LIMIT)
+        self.step(shoulder(LB_BUTTON, 0), stick(vertical, 0))
+        rear_zero = self.step(shoulder(LB_BUTTON, 1), stick(horizontal, -1))
+        self.assertEqual((rear_zero.mode, rear_zero.moving), (MODE_LEAN_LOWER, False))
+        rear = self.step()
+        self.assertEqual(rear.lean, -LOWER_LEAN_LIMIT)
+        reverse = self.step(stick(horizontal, 1))
+        self.assertGreater(reverse.epoch, rear.epoch)
+        self.assertFalse(self.step().moving)
+        self.step(shoulder(LB_BUTTON, 0), stick(horizontal, 0))
+        self.step(shoulder(LB_BUTTON, 1), stick(horizontal, 1))
+        self.assertEqual(self.step().lean, LOWER_LEAN_LIMIT)
+        hidden = self.step(shoulder(LB_BUTTON, 0), shoulder(LB_BUTTON, 1))
+        self.assertEqual((hidden.mode, hidden.moving), (MODE_BASE, False))
+        self.assertFalse(self.step().moving)
+
+    def test_diagonal_and_conflicting_horizontal_lean_never_admit_mixed_motion(self):
+        """斜向、RB、扳机或摇杆冲突后，只换为干净十字方向不能重用原授权。"""
+        horizontal, vertical = HAT_AXES
+        for conflict, clear in ((stick(vertical, 1), stick(vertical, 0)),
+                                (shoulder(RB_BUTTON, 1), shoulder(RB_BUTTON, 0)),
+                                (stick(2, -1), stick(2, 1)),
+                                (stick(1, 1), stick(1, 0))):
+            with self.subTest(conflict=conflict):
+                self.configure(lean="1", torso="1")
+                self.step()
+                invalid = self.step(shoulder(LB_BUTTON, 1), stick(horizontal, 1), conflict)
+                self.assertFalse(invalid.moving)
+                self.assertFalse(self.step(clear).moving)
+                self.step(shoulder(LB_BUTTON, 0), stick(horizontal, 0))
+                self.step(shoulder(LB_BUTTON, 1), stick(horizontal, 1))
+                self.assertEqual(self.step().lean, LOWER_LEAN_LIMIT)
+                self.assertFalse(self.step(conflict).moving)
+                self.assertFalse(self.step(clear).moving)
 
     def test_lean_requires_fresh_neutral_and_detects_a_hidden_shoulder_release(self):
         """重连预按、短暂松肩后重按或先按斜向均不能重放俯仰。"""

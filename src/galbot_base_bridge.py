@@ -15,7 +15,7 @@ import time
 from galbot_arm_control import ArmController, ArmPlanRejected, ArmSourceExpired
 from galbot_head_control import HeadController
 from galbot_teleop_protocol import (
-    COMMAND_TIMEOUT_NS, MODE_ARM, MODE_BASE, MODE_HEAD, MODE_LEAN, PACKET, SDK_READY, Command,
+    COMMAND_TIMEOUT_NS, LEAN_LIMITS, MODE_ARM, MODE_BASE, MODE_HEAD, PACKET, SDK_READY, Command,
     CommandGate,
     PacketBatch, from_ros, pack, source_stamp_ns, unpack, validate, validate_ros_source, verify_order,
 )
@@ -114,7 +114,7 @@ class SdkSession:
 
     def validate_command(self, command):
         """Reject routes that require a different, explicitly enabled SDK entry point."""
-        if command.mode == MODE_LEAN:
+        if command.mode in LEAN_LIMITS:
             raise ValueError("当前 SDK 会话未启用躯干俯仰遥控")
         if command.mode == MODE_HEAD and not self._head_enabled:
             raise ValueError("当前 SDK 会话未启用头部遥控")

@@ -5,14 +5,17 @@ import signal
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import galbot_base_bridge as bridge
 import galbot_base_runtime as app
 from galbot_base_runtime import BaseOnlySession, BaseOnlyWorker, Runtime, RuntimeConfig
 from galbot_joy_device_guard import JoySnapshot
-from galbot_teleop_protocol import ARM_LEFT, MODE_ARM, MODE_HEAD, MODE_LEAN, Command, verify_order
+from galbot_teleop_protocol import (
+    ARM_LEFT, COMMAND_TIMEOUT_NS, MODE_ARM, MODE_HEAD, MODE_LEAN, MODE_LEAN_LOWER, Command,
+    verify_order,
+)
 
 PATH = "/dev/input/by-id/usb-Flydigi_Dune_Fox-event-joystick"
 
@@ -255,9 +258,41 @@ class RuntimeTest(unittest.TestCase):
             Command(1, MODE_ARM, ARM_LEFT, True, gripper=0.020),
             Command(1, MODE_HEAD, enabled=True, head=(0.1, 0)),
             Command(1, MODE_LEAN, enabled=True, lean=0.04),
+            Command(1, MODE_LEAN_LOWER, enabled=True, lean=0.02),
         ):
             with self.subTest(command=command), self.assertRaises(ValueError):
                 session.apply(command, self.now)
+
+    def test_lean_routes_select_only_the_correct_joint_and_check_live_lease(self):
+        """两个路由只共用安全回调，第二关节参数限于新路由，过期/排队撤销均不下发。"""
+        session = BaseOnlySession(lambda: self.fail("unexpected SDK"), lean_enabled=True,
+                                  clock=lambda: self.now)
+        session._arms = Mock()
+        session._torso = Mock()
+        pending = Mock()
+        outputs = []
+
+        def check_motion(rate, verify_current, **kwargs):
+            """模拟已验证 SDK 目标的最终发送关卡，并记录具体路由。"""
+            remaining = verify_current()
+            outputs.append((rate, kwargs, remaining))
+
+        session._torso.lean.side_effect = check_motion
+        upper = Command(1, MODE_LEAN, enabled=True, lean=-0.04)
+        lower = Command(2, MODE_LEAN_LOWER, enabled=True, lean=0.02)
+        self.assertTrue(session.apply(upper, self.now, pending))
+        self.assertTrue(session.apply(lower, self.now - 50_000_000, pending))
+        self.assertEqual(outputs, [(-0.04, {}, 0.3), (0.02, {"lower": True}, 0.25)])
+        self.assertEqual(session.accepted_scoped, lower)
+        self.assertEqual(pending.call_count, 2)
+        self.assertIn("腿部第二关节俯仰", app.dry_motion(lower))
+
+        with self.assertRaisesRegex(RuntimeError, "超时"):
+            session.apply(lower, self.now - COMMAND_TIMEOUT_NS, pending)
+        pending.side_effect = bridge.ScopedCommandInterrupted()
+        with self.assertRaises(bridge.ScopedCommandInterrupted):
+            session.apply(lower, self.now, pending)
+        self.assertEqual(len(outputs), 2)
 
     def test_sdk_worker_path_and_backend_are_forced(self):
         """子进程必须执行当前底盘字节码，且不可继承打开双臂的设置。"""

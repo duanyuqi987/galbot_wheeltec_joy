@@ -5,16 +5,18 @@ import math
 import struct
 
 
-MODE_BASE, MODE_ARM, MODE_HEAD, MODE_LEAN = 0, 1, 2, 3
+MODE_BASE, MODE_ARM, MODE_HEAD, MODE_LEAN, MODE_LEAN_LOWER = 0, 1, 2, 3, 4
 ARM_NONE, ARM_LEFT, ARM_RIGHT = 0, 1, 2
 COMMAND_TIMEOUT_NS = 300_000_000
-SDK_READY = b"galbot-teleop-ready/arms-head-lean-5"
+SDK_READY = b"galbot-teleop-ready/arms-head-lean-6"
 ZERO2 = (0.0, 0.0)
 ZERO3 = (0.0, 0.0, 0.0)
 ZERO4 = (0.0, 0.0, 0.0, 0.0)
 BODY_LIMITS = (0.35, 0.20, 0.02, 0.30)
 HEAD_LIMITS = (0.12, 0.08)
 LEAN_LIMIT = 0.04  # leg_joint3 radians per second
+LOWER_LEAN_LIMIT = 0.02  # leg_joint2 radians per second
+LEAN_LIMITS = {MODE_LEAN: LEAN_LIMIT, MODE_LEAN_LOWER: LOWER_LEAN_LIMIT}
 # Cartesian and rotation rate norms in m/s and rad/s.
 ARM_NORMAL_LIMITS = (0.030, math.radians(7.0))
 ARM_FINE_LIMITS = (0.005, math.radians(1.0))
@@ -94,7 +96,7 @@ def validate(command, *, legacy_ros=False):
         raise ValueError("遥控 epoch 超出范围")
     if type(command.point_id) is not int or not 0 <= command.point_id <= UINT64_MAX:
         raise ValueError("手臂点按编号超出范围")
-    if (type(command.mode) is not int or command.mode not in (MODE_BASE, MODE_ARM, MODE_HEAD, MODE_LEAN) or
+    if (type(command.mode) is not int or command.mode not in (MODE_BASE, MODE_ARM, MODE_HEAD, *LEAN_LIMITS) or
             type(command.arm) is not int or command.arm not in (ARM_NONE, ARM_LEFT, ARM_RIGHT)):
         raise ValueError("遥控模式或选臂无效")
     if any(type(flag) is not bool for flag in
@@ -112,9 +114,9 @@ def validate(command, *, legacy_ros=False):
         raise ValueError("点按必须来自已使能、选臂且方向有效的独立手臂指令")
     if not command.enabled and command.moving:
         raise ValueError("未使能的遥控指令包含运动")
-    if command.mode == MODE_LEAN:
+    if command.mode in LEAN_LIMITS:
         if (legacy_ros or command.arm != ARM_NONE or command.rotation_mode or command.precision or
-                any(command.speeds[:-1]) or abs(command.lean) > LEAN_LIMIT):
+                any(command.speeds[:-1]) or abs(command.lean) > LEAN_LIMITS[command.mode]):
             raise ValueError("躯干俯仰作用域、来源或速度无效")
         return command
     if command.lean:

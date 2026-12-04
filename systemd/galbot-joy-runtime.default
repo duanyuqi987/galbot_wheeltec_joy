@@ -18,5 +18,6 @@ GALBOT_JOY_TORSO_ENABLED=0
 GALBOT_JOY_V_WAIST=0.10
 GALBOT_JOY_V_TORSO=0.01
 
-# 仅在已标定的 G1 v2.2 上明确启用。底盘模式下按 LB 和十字上/下前倾/后仰。
+# 仅在已标定的 G1 v2.2 上明确启用。底盘模式下按 LB 和一根十字轴。
+# 十字上/下通过 leg_joint3 前倾/后仰，十字左/右通过 leg_joint2 前倾/后仰。
 GALBOT_JOY_LEAN_ENABLED=0

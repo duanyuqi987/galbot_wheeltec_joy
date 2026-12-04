@@ -9,8 +9,8 @@ from galbot_joy_device_guard import (
 )
 from galbot_teleop_protocol import (
     ARM_FINE_LIMITS, ARM_LEFT, ARM_NONE, ARM_NORMAL_LIMITS, ARM_RIGHT,
-    GRIPPER_FINE_MPS, GRIPPER_NORMAL_MPS, HEAD_LIMITS, LEAN_LIMIT, MODE_ARM, MODE_BASE,
-    MODE_HEAD, MODE_LEAN, Command,
+    GRIPPER_FINE_MPS, GRIPPER_NORMAL_MPS, HEAD_LIMITS, LEAN_LIMITS, MODE_ARM, MODE_BASE,
+    MODE_HEAD, MODE_LEAN, MODE_LEAN_LOWER, Command,
 )
 
 DEADZONE = 0.12
@@ -78,13 +78,13 @@ class Controls(NamedTuple):
 
 
 class LeanInput:
-    """BASE 的 LB 加纵向十字独占作用域，退出后需物理回中。"""
+    """BASE 的 LB 加单根十字轴用于独占俯仰，换轴或换向须物理回中。"""
 
     def __init__(self):
         """新的接收器会话或模式切换需要重新观察真实中立。"""
         self._ready = False
         self._locked = False
-        self._direction = 0.0
+        self._active = None
         self._generations = None
 
     def consume(self, joy):
@@ -98,13 +98,16 @@ class LeanInput:
             raise RuntimeError("躯干俯仰的肩键释放代次倒退")
         released = previous is not None and generations != previous
         horizontal, vertical = inputs.hat
-        chord = inputs.lb and vertical
-        valid = chord and not (released or inputs.rb or horizontal) and inputs.sticks_triggers_centered
+        chord = inputs.lb and (horizontal or vertical)
+        valid = (chord and not (released or inputs.rb or (horizontal and vertical)) and
+                 inputs.sticks_triggers_centered)
+        request = (MODE_LEAN_LOWER, horizontal) if horizontal else (MODE_LEAN, vertical)
 
-        if self._direction:
-            if valid and vertical == self._direction:
-                return Command(mode=MODE_LEAN, enabled=True, lean=vertical * LEAN_LIMIT), False
-            self._direction = 0.0
+        if self._active is not None:
+            if valid and request == self._active:
+                mode, sign = request
+                return Command(mode=mode, enabled=True, lean=sign * LEAN_LIMITS[mode]), False
+            self._active = None
             self._ready = inputs.neutral
             self._locked = not inputs.neutral
             return (None if inputs.neutral else Command()), True
@@ -116,8 +119,8 @@ class LeanInput:
             return Command(), False
         if chord:
             if valid and self._ready:
-                self._direction = vertical
-                return Command(mode=MODE_LEAN), True
+                self._active = request
+                return Command(mode=request[0]), True
             self._locked = True
             self._ready = False
             return Command(), False

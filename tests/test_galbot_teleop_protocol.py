@@ -259,6 +259,45 @@ class ProtocolTest(unittest.TestCase):
         self.assertTrue(batch.scope_revoked)
         self.assertFalse(batch.result()[1].moving)
 
+    def test_lower_lean_is_an_exclusive_versioned_route_with_its_own_limit(self):
+        """Check both signs, enforce the smaller limit, and keep legacy routes disabled."""
+        lower_mode = protocol.MODE_LEAN_LOWER
+        lower_limit = protocol.LOWER_LEAN_LIMIT
+        self.assertEqual(lower_mode, 4)
+        self.assertEqual(protocol.LEAN_LIMITS, {protocol.MODE_LEAN: 0.04, lower_mode: 0.02})
+        self.assertEqual(protocol.SDK_READY, b"galbot-teleop-ready/arms-head-lean-6")
+        self.assertEqual(protocol.PACKET.format, "!QQ7B14dQ")
+        for rate in (lower_limit, -lower_limit):
+            command = protocol.Command(2, lower_mode, enabled=True, lean=rate)
+            wire = protocol.pack(300, command)
+            self.assertEqual(protocol.unpack(wire), (300, command, True))
+            with self.assertRaises(ValueError):
+                protocol.validate(command, legacy_ros=True)
+            with self.assertRaises(ValueError):
+                protocol.validate_ros_source(command)
+            with self.assertRaises(ValueError):
+                bridge.SdkSession(lambda: None).validate_command(command)
+            for invalid in (replace(command, lean=rate * 1.01),
+                            replace(command, mode=protocol.MODE_BASE),
+                            replace(command, body=(0.05, 0, 0, 0)),
+                            replace(command, gripper=0.01), replace(command, head=(0.01, 0)),
+                            replace(command, arm=protocol.ARM_LEFT),
+                            replace(command, precision=True), replace(command, enabled=False)):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    protocol.unpack(protocol.pack(300, invalid))
+        upper = replace(command, mode=protocol.MODE_LEAN)
+        gate = protocol.CommandGate()
+        gate.observe(upper)
+        gate.allow(True)
+        moved = replace(command, epoch=3)
+        self.assertTrue(gate.observe(moved))
+        self.assertFalse(gate.allow(False))
+        batch = protocol.PacketBatch(upper, upper)
+        batch.add(301, moved.stopped(), True)
+        batch.add(302, moved, True)
+        self.assertTrue(batch.scope_revoked)
+        self.assertEqual(batch.result()[1:3], (replace(moved, lean=0.0), 301))
+
     def test_head_wire_isolated_and_old_packets_rejected(self):
         """HEAD appends two bounded axes to the existing shape with a new handshake."""
         head = protocol.Command(12, protocol.MODE_HEAD, enabled=True, head=(0.12, -0.08))
@@ -292,9 +331,10 @@ class ProtocolTest(unittest.TestCase):
                               arm_velocity=SimpleNamespace(linear=vector, angular=vector),
                               gripper_rate=0.0)
         self.assertEqual(protocol.from_ros(msg).head, (0.0, 0.0))
-        msg.mode = protocol.MODE_HEAD
-        with self.assertRaises(ValueError):
-            protocol.from_ros(msg)
+        for mode in (protocol.MODE_HEAD, protocol.MODE_LEAN, protocol.MODE_LEAN_LOWER):
+            msg.mode = mode
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                protocol.from_ros(msg)
 
     def test_head_epochs_and_queued_reversal_revoke_earlier_motion(self):
         """A transient opposite direction is remembered and only real zero rearms the new epoch."""

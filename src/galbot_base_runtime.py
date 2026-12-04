@@ -24,8 +24,8 @@ from galbot_base_bridge import (
 from galbot_joy_device_guard import BoundReceiver, LB_BUTTON, RB_BUTTON, STICK_AXES, joystick_path
 from galbot_standalone_input import DEADZONE, LeanInput, ManipulatorInput, scale
 from galbot_teleop_protocol import (
-    ARM_LEFT, ARM_NONE, ARM_RIGHT, BODY_LIMITS, COMMAND_TIMEOUT_NS, MODE_ARM, MODE_BASE,
-    MODE_HEAD, MODE_LEAN, Command, PacketBatch, unpack, validate,
+    ARM_LEFT, ARM_NONE, ARM_RIGHT, BODY_LIMITS, COMMAND_TIMEOUT_NS, LEAN_LIMITS, MODE_ARM,
+    MODE_BASE, MODE_HEAD, MODE_LEAN, MODE_LEAN_LOWER, Command, PacketBatch, unpack, validate,
 )
 from galbot_torso_control import TorsoController
 
@@ -183,7 +183,7 @@ class StandaloneInput:
     @property
     def route(self):
         """报告用户选择的操作模式及当前实际使用的控制层。"""
-        if self.command.mode in (MODE_HEAD, MODE_LEAN):
+        if self.command.mode == MODE_HEAD or self.command.mode in LEAN_LIMITS:
             return self.command.mode, ARM_NONE, False, False
         if self._manipulator is None:
             return MODE_BASE, ARM_NONE, False, False
@@ -258,7 +258,7 @@ class BaseOnlySession(SdkSession):
 
     def validate_command(self, command):
         """拒绝本子进程未授权的手臂、夹爪、头部或躯干指令。"""
-        if command.mode == MODE_LEAN and self._lean_enabled:
+        if command.mode in LEAN_LIMITS and self._lean_enabled:
             return
         super().validate_command(command)
         if ((command.mode == MODE_ARM and not self._arm_enabled) or
@@ -268,7 +268,7 @@ class BaseOnlySession(SdkSession):
     def apply(self, command, sent_ns, check_pending=lambda: None):
         """保留旧底盘入口，躯干启用时把可能阻塞的准备移到新运动之前。"""
         self.validate_command(command)
-        if command.mode == MODE_LEAN:
+        if command.mode in LEAN_LIMITS:
             return self._apply_lean(validate(command), sent_ns, check_pending)
         if command.mode != MODE_BASE or not self._torso_enabled:
             return super().apply(command, sent_ns, check_pending)
@@ -309,7 +309,10 @@ class BaseOnlySession(SdkSession):
             check_pending()
             return self._require_current(sent_ns)
 
-        self._torso.lean(command.lean, verify_current)
+        if command.mode == MODE_LEAN_LOWER:
+            self._torso.lean(command.lean, verify_current, lower=True)
+        else:
+            self._torso.lean(command.lean, verify_current)
         self.accepted_scoped = command if command.moving else None
         return True
 
@@ -413,6 +416,8 @@ class Runtime:
             self._log("模式为头部，按住 RB 并用十字键偏航或俯仰")
         elif mode == MODE_LEAN:
             self._log("模式为躯干俯仰，十字上前倾、下后仰，松键保持")
+        elif mode == MODE_LEAN_LOWER:
+            self._log("模式为腿部第二关节俯仰，十字左前倾、右后仰，松键保持")
         elif self._config.arm_backend == "disabled":
             self._log("模式为头部待命，双杆、扳机和十字键回中后单独按 RB")
         else:
@@ -546,6 +551,8 @@ def dry_motion(command):
     """格式化当前执行组速度，干运行与实际指令使用相同选路。"""
     if command.mode == MODE_LEAN:
         return f"干运行 躯干俯仰 {command.lean:.3f} rad/s"
+    if command.mode == MODE_LEAN_LOWER:
+        return f"干运行 腿部第二关节俯仰 {command.lean:.3f} rad/s"
     if command.mode == MODE_HEAD:
         yaw, pitch = command.head
         return f"干运行 头部偏航 {yaw:.3f} rad/s，俯仰 {pitch:.3f} rad/s"
