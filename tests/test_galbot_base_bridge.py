@@ -1783,5 +1783,343 @@ class TorsoTest(unittest.TestCase):
         self.assertEqual([call[0] for call in fake.calls], ["tf"])
 
 
+class LeanRobot(FakeRobot):
+    """模拟 leg 组的独立活动控制器、五关节反馈及有限 PVT 目标。"""
+
+    def __init__(self):
+        """从厂家升降曲线上的实测五轴姿态开始。"""
+        super().__init__()
+        self.joints.update(zip(torso.LEG_JOINTS, (0.37, 1.11, 0.74, -0.2, 0.01)))
+        self.active = torso.HEIGHT_CONTROLLER
+        self.pitch = self.roll = 0.0
+        self.joint_velocities = dict.fromkeys(torso.LEG_JOINTS, 0.0)
+
+    def get_active_controller(self, group):
+        """提供与真 SDK 相同的按组控制器查询。"""
+        self.calls.append(("active", group))
+        return self.active
+
+    def switch_controller(self, name):
+        """切换后才让读回反映新组控制器。"""
+        status = super().switch_controller(name)
+        if status == 0:
+            self.active = name
+        return status
+
+    def get_transform(self, parent, child, query_stamp, timeout_ms):
+        """使用实际观测的腿参考帧返回俯仰和滚转四元数。"""
+        if child != "leg_link4":
+            return super().get_transform(parent, child, query_stamp, timeout_ms)
+        self.calls.append(("tf", parent, child, query_stamp, timeout_ms))
+        sx, cx = math.sin(self.roll / 2.0), math.cos(self.roll / 2.0)
+        sy, cy = math.sin(self.pitch / 2.0), math.cos(self.pitch / 2.0)
+        return [0.0, 0.0, 1.0, sx * cy, cx * sy, -sx * sy, cx * cy], self.now()
+
+    def get_joint_states(self, joint_names):
+        """生产形状的五轴速度仅用于跨控制器交接检查。"""
+        states = super().get_joint_states(joint_names)
+        for state in states:
+            state.velocity = self.joint_velocities[state.joint_name]
+        return states
+
+    def set_joint_commands_batch(self, trajectory):
+        """记录关节列表和完整离散轨迹，便于复核步幅、速率和余轴。"""
+        self.calls.append(("leg_pvt", trajectory))
+        return 0
+
+    def check_trajectory_execution_status(self, groups):
+        """在模拟有限尾段完成后允许继续请求下一个位置。"""
+        self.calls.append(("trajectory_status", groups))
+        return ["completed"]
+
+    def publish_target(self, target):
+        """捕获覆盖有限段的直接实测保持，其余命令由共用替身检查。"""
+        group = target.target_group_trajectory_map.get(torso.LEG_GROUP)
+        if group is not None and getattr(group.target_config, "target_sampling", None) == "direct":
+            self.calls.append(("leg_hold", target))
+            return self.waist_status
+        return super().publish_target(target)
+
+
+class NativeLeanTest(unittest.TestCase):
+    """通过独立进程真实路由和队列逻辑校验五轴 PVT 的有限目标和交接。"""
+
+    def setUp(self):
+        """注入时钟，防止测试依赖 SDK、ROS、飞智设备或实机。"""
+        self.robot = LeanRobot()
+        self.now = 1_000_000_000
+        self.robot.now = lambda: WALL_NS + self.now
+        env = patch.dict(os.environ, {"GALBOT_JOY_ARM_BACKEND": "disabled"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def command(self, rate=0.04, epoch=1):
+        """构造新鲜俯仰命令，其余执行器保持零。"""
+        return protocol.Command(epoch, protocol.MODE_LEAN, enabled=bool(rate), lean=rate)
+
+    def wire(self, command, live=True):
+        """按真实时间戳与取消分别编码 IPC。"""
+        return protocol.pack(self.now if live else 0, command, live)
+
+    def serve(self, connection):
+        """执行生产原样的握手、源时间、作用域和排队撤销。"""
+        session = BaseOnlySession(self.robot.sdk, clock=lambda: self.now,
+                                   wall_clock=lambda: WALL_NS + self.now, log=lambda _: None,
+                                   torso_enabled=True, lean_enabled=True)
+        bridge.serve_sdk(connection, session, lambda: self.now,
+                         apply_body=session.apply_buffered_body)
+
+    def controller(self):
+        """构造和生产同配置的腿部控制器，用于独立姿态与组交接校验。"""
+        return torso.TorsoController(self.robot, self.robot.sdk(), lambda: self.now,
+                                     lambda: WALL_NS + self.now, native_height=True,
+                                     lean_enabled=True)
+
+    def calls(self, operation):
+        """按操作筛选测试与实际腿组相关的 SDK 调用。"""
+        return [call[1] for call in self.robot.calls if call[0] == operation]
+
+    def test_live_zero_then_lean_returns_measured_hold_on_each_revocation(self):
+        """松肩、取消帧或套接字 EOF 都覆盖有限尾段，保持实测而非原目标。"""
+        for stop in ("zero", "cancel", "eof", "watchdog"):
+            with self.subTest(stop=stop):
+                self.robot = LeanRobot()
+                self.now = 1_000_000_000
+                self.robot.now = lambda: WALL_NS + self.now
+                initial = tuple(self.robot.joints[name] for name in torso.LEG_JOINTS)
+
+                def packets():
+                    """发送真零与独占速度后移动反馈，随后注入一种撤销原因。"""
+                    yield self.wire(protocol.Command())
+                    yield self.wire(protocol.Command(enabled=True, body=(0.05, 0, 0, 0)))
+                    yield self.wire(self.command(0))
+                    self.now += 50_000_000
+                    yield self.wire(self.command())
+                    self.robot.joints["leg_joint3"] += 0.001
+                    self.robot.joints["leg_joint4"] += 0.001
+                    self.now += 50_000_000
+                    if stop == "zero":
+                        yield self.wire(protocol.Command(2))
+                    elif stop == "cancel":
+                        yield self.wire(protocol.Command(2), False)
+                    elif stop == "watchdog":
+                        self.now += protocol.COMMAND_TIMEOUT_NS
+                        yield socket.timeout()
+                    yield b""
+
+                connection = FakeConnection(packets())
+                if stop == "watchdog":
+                    with self.assertRaisesRegex(RuntimeError, "超时"):
+                        self.serve(connection)
+                else:
+                    self.serve(connection)
+                self.assertEqual(connection.sent, [protocol.SDK_READY])
+                batch, = self.calls("leg_pvt")
+                hold, = self.calls("leg_hold")
+                group = hold.target_group_trajectory_map["leg"]
+                expected = (initial[0], initial[1], 0.741, -0.199, initial[4])
+                self.assertEqual(tuple(joint.position for joint in group.group_commands[0].joint_commands),
+                                 expected)
+                self.assertEqual(group.target_config.target_priority, 1)
+                self.assertEqual(hold.target_task_trajectory_map, {})
+                self.assertEqual(batch.joint_names, list(torso.LEG_JOINTS))
+                previous = initial
+                for point in batch.points:
+                    positions = tuple(joint.position for joint in point.joint_command_vec)
+                    self.assertEqual(positions[:2] + positions[3:], initial[:2] + initial[3:])
+                    self.assertTrue(0 <= positions[2] - previous[2] <= 0.04 * 0.008 + 1e-12)
+                    previous = positions
+                self.assertAlmostEqual(previous[2] - initial[2], 0.04 * torso.TRAVEL_SECONDS)
+                self.assertLess(previous[2] - initial[2], 0.010)
+                operations = [op for op, *_ in self.robot.calls]
+                self.assertLess(operations.index("stop"), operations.index("switch"))
+                self.assertEqual(self.calls("switch"), [torso.PVT_CONTROLLER])
+                self.assertEqual(self.calls("fallback"), [])
+                self.assertEqual(self.calls("height_task"), [])
+
+    def test_queued_revocation_during_switch_holds_only_owned_leg_and_suppresses_target(self):
+        """切换完成前已排队的松键阻止旧目标，刚切换的 leg 仍要保持。"""
+        connection = QueuedConnection([
+            self.wire(self.command(0)), self.wire(self.command()), b"",
+        ])
+        switch = self.robot.switch_controller
+
+        def release(name):
+            """在 SDK 确认切换期间送入松键和下一代中立帧。"""
+            status = switch(name)
+            self.now += 50_000_000
+            connection.pending.append(self.wire(protocol.Command(2)))
+            return status
+
+        self.robot.switch_controller = release
+        self.serve(connection)
+        self.assertEqual(self.calls("switch"), [torso.PVT_CONTROLLER])
+        self.assertEqual(self.calls("leg_pvt"), [])
+        self.assertEqual(len(self.calls("leg_hold")), 1)
+        self.assertEqual(self.calls("fallback"), [])
+
+    def test_tilted_or_off_curve_height_cannot_switch_but_waist_holds_pitch(self):
+        """离开曲线或倾斜时保留 PVT 腰转，完全恢复实测后才允许升降。"""
+        driver = self.controller()
+        driver.lean(0.04, lambda: None)
+        self.robot.joints["leg_joint3"] = 0.79
+        self.robot.pitch = math.radians(3.8)
+        driver.stop()
+        self.now += 250_000_000
+        driver.move(0.01, 0.10, lambda: None)
+        self.assertEqual(self.calls("switch"), [torso.PVT_CONTROLLER])
+        self.assertEqual(self.calls("height_task"), [])
+        first, waist = self.calls("leg_pvt")
+        self.assertGreater(first.points[-1].joint_command_vec[2].position, 0.74)
+        angles = tuple(joint.position for joint in waist.points[-1].joint_command_vec)
+        expected = tuple(self.robot.joints[name] for name in torso.LEG_JOINTS)
+        self.assertEqual(angles[:3] + angles[4:], expected[:3] + expected[4:])
+        self.assertGreater(angles[3], expected[3])
+        driver.stop()
+        self.now += 250_000_000
+        self.robot.pitch = 0.0
+        driver.move(0.01, 0.0, lambda: None)
+        self.assertEqual(self.calls("height_task"), [])
+        self.now += 250_000_000
+        self.robot.joints["leg_joint3"] = 0.74
+        self.robot.pitch = math.radians(-2.0)
+        driver.move(0.01, 0.0, lambda: None)
+        self.assertEqual(self.calls("height_task"), [])
+        self.now += 250_000_000
+        self.robot.pitch = 0.0
+        driver.move(0.01, 0.0, lambda: None)
+        self.assertEqual(self.calls("switch"), [torso.PVT_CONTROLLER, torso.HEIGHT_CONTROLLER])
+        self.assertEqual(len(self.calls("height_task")), 1)
+
+    def test_lean_cannot_act_without_a_fresh_zero_for_its_epoch(self):
+        """旧 BASE 的零并不能授权后续未见到作用域零的腿部命令。"""
+        packets = [self.wire(protocol.Command()), self.wire(self.command()), b""]
+        self.serve(FakeConnection(packets))
+        self.assertEqual(self.calls("switch") + self.calls("leg_pvt") + self.calls("leg_hold"), [])
+
+    def test_height_rechecks_pose_after_stopping_the_base_before_switch(self):
+        """准备切换时状态偏离直立，停车前有效的姿态不能授权升降。"""
+        driver = self.controller()
+        self.robot.active = torso.PVT_CONTROLLER
+
+        def brake_base():
+            """在停车检查点模拟随后测到的实际俯仰变化。"""
+            self.robot.pitch = math.radians(2.0)
+
+        driver.move(0.01, 0.0, lambda: None, before_switch=brake_base)
+        self.assertEqual(self.calls("switch") + self.calls("height_task"), [])
+
+    def test_controller_switch_waits_for_five_axes_without_blocking_same_group_waist(self):
+        """五轴任一仍在运动时不得交接，同组腰转与松键保持继续有效。"""
+        driver = self.controller()
+        self.robot.joint_velocities["leg_joint2"] = 0.03
+        driver.lean(0.04, lambda: None)
+        self.assertEqual(self.calls("switch") + self.calls("leg_pvt"), [])
+        self.robot.joint_velocities["leg_joint2"] = 0.0
+        driver.lean(0.04, lambda: None)
+        self.robot.joint_velocities["leg_joint3"] = 0.03
+        driver.stop()
+        self.assertEqual(len(self.calls("leg_hold")), 1)
+        self.now += 250_000_000
+        driver.move(0.01, 0.0, lambda: None)
+        self.assertEqual(self.calls("switch"), [torso.PVT_CONTROLLER])
+        self.assertEqual(self.calls("height_task"), [])
+        driver.move(0.0, 0.10, lambda: None)
+        self.assertEqual(len(self.calls("leg_pvt")), 2)
+        self.assertEqual(self.calls("switch"), [torso.PVT_CONTROLLER])
+
+    def test_pvt_waist_stops_outside_its_envelope_but_lean_can_return_inward(self):
+        """超俯仰、横滚和厂家高度范围时只持腿组，恢复俯仰仍用独占 q3。"""
+        for pitch, roll, height in ((5.1, 0, 1.41), (0.0, 3.1, 1.41), (0.0, 0.0, 1.55)):
+            with self.subTest(pitch=pitch, roll=roll, height=height):
+                self.robot = LeanRobot()
+                self.robot.active = torso.PVT_CONTROLLER
+                self.robot.now = lambda: WALL_NS + self.now
+                driver = self.controller()
+                driver.move(0.0, 0.10, lambda: None)
+                self.robot.pitch = math.radians(pitch)
+                self.robot.roll = math.radians(roll)
+                self.robot.pose[2] = height
+                self.now += 150_000_000
+                driver.move(0.0, 0.10, lambda: None)
+                self.assertEqual(len(self.calls("leg_pvt")), 1)
+                self.assertEqual(len(self.calls("leg_hold")), 1)
+                self.assertEqual(self.calls("height_task"), [])
+                if pitch:
+                    driver.lean(-0.04, lambda: None)
+                    self.assertEqual(len(self.calls("leg_pvt")), 2)
+
+    def test_bad_pose_limits_and_missing_controller_never_grant_forward_motion(self):
+        """过俯仰软限时只回内，横滚超限或过期反馈均不能切组。"""
+        self.robot.pitch = math.radians(5.1)
+        driver = self.controller()
+        driver.lean(0.04, lambda: None)
+        self.assertEqual(self.calls("leg_pvt"), [])
+        self.robot.roll = math.radians(5)
+        driver.lean(-0.04, lambda: None)
+        self.assertEqual(self.calls("switch"), [])
+        self.robot.roll = 0.0
+        driver.lean(-0.04, lambda: None)
+        trajectory, = self.calls("leg_pvt")
+        self.assertLess(trajectory.points[-1].joint_command_vec[2].position, 0.74)
+        driver.stop()
+        self.robot.active = "unknown"
+        with self.assertRaisesRegex(RuntimeError, "当前控制器未知"):
+            driver.lean(-0.04, lambda: None)
+        self.robot.active = torso.PVT_CONTROLLER
+        self.now += 150_000_000
+        self.robot.now = lambda: WALL_NS + self.now - 150_000_000
+        with self.assertRaisesRegex(RuntimeError, "已过期"):
+            driver.lean(-0.04, lambda: None)
+        self.assertEqual(len(self.calls("leg_pvt")), 1)
+
+    def test_pvt_hold_rechecks_transient_unknown_and_does_not_touch_other_controller(self):
+        """未知读回仅重查，明确交接时不对新控制器发布任何目标或 CLEAR。"""
+        driver = self.controller()
+        driver.lean(0.04, lambda: None)
+        statuses = iter(("", torso.PVT_CONTROLLER))
+        self.robot.get_active_controller = lambda _group: next(statuses)
+        driver.stop()
+        self.assertEqual(len(self.calls("leg_hold")), 1)
+        # 再申请一个已确认的 PVT 有限段，之后模拟外部已切到升降。
+        self.robot.get_active_controller = lambda _group: torso.PVT_CONTROLLER
+        driver.lean(0.04, lambda: None)
+        self.robot.get_active_controller = lambda _group: torso.HEIGHT_CONTROLLER
+        with self.assertRaisesRegex(RuntimeError, "已交给升降作用域"):
+            driver.stop()
+        self.assertEqual(len(self.calls("leg_hold")), 1)
+        self.assertEqual(self.calls("fallback"), [])
+        self.assertFalse(any(call[0] == "clear" for call in self.robot.calls))
+
+    def test_pvt_stop_retries_ownership_lookup_without_writing_unknown_group(self):
+        """查询持续失败时不发送运动目标；反馈恢复后仍会完成按组实测保持。"""
+        driver = self.controller()
+        driver.lean(0.04, lambda: None)
+
+        def unavailable(_group):
+            """模拟厂家控制器状态 RPC 暂时失败。"""
+            raise TimeoutError("controller state")
+
+        self.robot.get_active_controller = unavailable
+        with self.assertRaisesRegex(RuntimeError, "无法复核腿部 PVT 所有权"):
+            driver.stop()
+        self.assertEqual(self.calls("leg_hold") + self.calls("fallback"), [])
+        self.robot.get_active_controller = lambda _group: torso.PVT_CONTROLLER
+        driver.stop()
+        self.assertEqual(len(self.calls("leg_hold")), 1)
+
+    def test_pvt_hold_failure_stops_and_clears_only_leg(self):
+        """实测保持请求被拒绝时清空 leg 队列，错误仍传给入口。"""
+        driver = self.controller()
+        driver.lean(0.04, lambda: None)
+        self.robot.waist_status = 7
+        with self.assertRaisesRegex(RuntimeError, "实测关节保持发送"):
+            driver.stop()
+        self.assertEqual(self.calls("fallback"), ["leg"])
+        self.assertIn(("clear", {}, {"leg": 2}), self.robot.calls)
+        driver.stop()
+        self.assertEqual(self.calls("fallback"), ["leg"])
+
+
 if __name__ == "__main__":
     unittest.main()

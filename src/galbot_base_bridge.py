@@ -14,7 +14,8 @@ import time
 from galbot_arm_control import ArmController, ArmPlanRejected
 from galbot_head_control import HeadController
 from galbot_teleop_protocol import (
-    COMMAND_TIMEOUT_NS, MODE_ARM, MODE_BASE, MODE_HEAD, PACKET, SDK_READY, Command, CommandGate,
+    COMMAND_TIMEOUT_NS, MODE_ARM, MODE_BASE, MODE_HEAD, MODE_LEAN, PACKET, SDK_READY, Command,
+    CommandGate,
     PacketBatch, from_ros, pack, source_stamp_ns, unpack, validate, validate_ros_source, verify_order,
 )
 from galbot_torso_control import TorsoController
@@ -55,7 +56,7 @@ def deadline_exceeded(sample_ns, now_ns):
 
 
 class ScopedCommandInterrupted(Exception):
-    """Report queued revocation while an arm or head command is being prepared."""
+    """Report queued revocation while a scoped command is being prepared."""
 
 
 class SdkSession:
@@ -104,7 +105,9 @@ class SdkSession:
         return (COMMAND_TIMEOUT_NS - age) / 1_000_000_000
 
     def validate_command(self, command):
-        """Reject head commands unless the SDK session was configured to control the head."""
+        """Reject routes that require a different, explicitly enabled SDK entry point."""
+        if command.mode == MODE_LEAN:
+            raise ValueError("当前 SDK 会话未启用躯干俯仰遥控")
         if command.mode == MODE_HEAD and not self._head_enabled:
             raise ValueError("当前 SDK 会话未启用头部遥控")
 
@@ -302,7 +305,7 @@ def check_scoped_queue(connection, buffered, scan, ready_ns, validate_command, d
 
 def apply_current_motion(session, connection, command, sample_ns, ready_ns, buffered,
                          validate_command):
-    """Share pending-packet checks for both scoped arm and head operations."""
+    """Share pending-packet checks across the independent scoped operations."""
     if command.mode == MODE_BASE:
         return session.apply(command, sample_ns)
     scan = PacketBatch(command, active_command=command)

@@ -1,4 +1,4 @@
-"""无 ROS 入口的模式、双臂与头部输入门禁。"""
+"""无 ROS 入口的模式、躯干俯仰、双臂与头部输入门禁。"""
 
 import math
 from typing import NamedTuple
@@ -9,7 +9,8 @@ from galbot_joy_device_guard import (
 )
 from galbot_teleop_protocol import (
     ARM_FINE_LIMITS, ARM_LEFT, ARM_NONE, ARM_NORMAL_LIMITS, ARM_RIGHT,
-    GRIPPER_FINE_MPS, GRIPPER_NORMAL_MPS, HEAD_LIMITS, MODE_ARM, MODE_BASE, MODE_HEAD, Command,
+    GRIPPER_FINE_MPS, GRIPPER_NORMAL_MPS, HEAD_LIMITS, LEAN_LIMIT, MODE_ARM, MODE_BASE,
+    MODE_HEAD, MODE_LEAN, Command,
 )
 
 DEADZONE = 0.12
@@ -43,14 +44,14 @@ class Controls(NamedTuple):
     rb: bool
 
     @classmethod
-    def from_snapshot(cls, joy, head_enabled):
+    def from_snapshot(cls, joy, require_hat):
         """按飞智固定映射解析快照，拒绝缺轴、非法键和非离散十字键。"""
         if (len(joy.axes) <= TRIGGER_AXES[-1] or len(joy.buttons) <= RB_BUTTON or
                 not all(math.isfinite(axis) and -1.0 <= axis <= 1.0 for axis in joy.axes) or
                 not all(type(button) is int and button in (0, 1) for button in joy.buttons)):
             raise ValueError("飞智接收器的轴或按钮值无效")
         hat = tuple(joy.axes[index] for index in HAT_AXES if index < len(joy.axes))
-        if (len(hat) == 1 or (head_enabled and not hat) or
+        if (len(hat) == 1 or (require_hat and not hat) or
                 any(value not in (-1.0, 0.0, 1.0) for value in hat)):
             raise ValueError("飞智接收器的十字键状态无效")
         return cls(
@@ -73,6 +74,53 @@ class Controls(NamedTuple):
     def neutral(self):
         """面键和释放后的重新使能都要求双肩松开与回中。"""
         return self.centered and not (self.lb or self.rb)
+
+
+class LeanInput:
+    """BASE 的 LB 加纵向十字独占作用域，退出后需物理回中。"""
+
+    def __init__(self):
+        """新的接收器会话或模式切换需要重新观察真实中立。"""
+        self._ready = False
+        self._locked = False
+        self._direction = 0.0
+        self._generations = None
+
+    def consume(self, joy):
+        """返回接管的指令与代次边界，普通 BASE 输入交给原肩键处理。"""
+        inputs = Controls.from_snapshot(joy, require_hat=True)
+        generations = joy.lb_generation, joy.rb_generation
+        previous, self._generations = self._generations, generations
+        if any(type(value) is not int or value < 0 for value in generations):
+            raise ValueError("躯干俯仰的肩键释放代次异常")
+        if previous is not None and any(new < old for new, old in zip(generations, previous)):
+            raise RuntimeError("躯干俯仰的肩键释放代次倒退")
+        released = previous is not None and generations != previous
+        horizontal, vertical = inputs.hat
+        chord = inputs.lb and vertical
+        valid = chord and not (released or inputs.rb or horizontal) and inputs.sticks_triggers_centered
+
+        if self._direction:
+            if valid and vertical == self._direction:
+                return Command(mode=MODE_LEAN, enabled=True, lean=vertical * LEAN_LIMIT), False
+            self._direction = 0.0
+            self._ready = inputs.neutral
+            self._locked = not inputs.neutral
+            return (None if inputs.neutral else Command()), True
+        if inputs.neutral:
+            self._ready = True
+            self._locked = False
+            return None, False
+        if self._locked:
+            return Command(), False
+        if chord:
+            if valid and self._ready:
+                self._direction = vertical
+                return Command(mode=MODE_LEAN), True
+            self._locked = True
+            self._ready = False
+            return Command(), False
+        return None, False
 
 
 class ManipulatorInput:

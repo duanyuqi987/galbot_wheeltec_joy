@@ -5,15 +5,16 @@ import math
 import struct
 
 
-MODE_BASE, MODE_ARM, MODE_HEAD = 0, 1, 2
+MODE_BASE, MODE_ARM, MODE_HEAD, MODE_LEAN = 0, 1, 2, 3
 ARM_NONE, ARM_LEFT, ARM_RIGHT = 0, 1, 2
 COMMAND_TIMEOUT_NS = 300_000_000
-SDK_READY = b"galbot-teleop-ready/arms-head-2"
+SDK_READY = b"galbot-teleop-ready/arms-head-lean-3"
 ZERO2 = (0.0, 0.0)
 ZERO3 = (0.0, 0.0, 0.0)
 ZERO4 = (0.0, 0.0, 0.0, 0.0)
 BODY_LIMITS = (0.35, 0.20, 0.02, 0.30)
 HEAD_LIMITS = (0.12, 0.08)
+LEAN_LIMIT = 0.04  # leg_joint3 radians per second
 # Cartesian and rotation rate norms in m/s and rad/s.
 ARM_NORMAL_LIMITS = (0.030, math.radians(7.0))
 ARM_FINE_LIMITS = (0.005, math.radians(1.0))
@@ -22,9 +23,9 @@ GRIPPER_NORMAL_MPS = 0.020
 GRIPPER_FINE_MPS = 0.005
 ROS_GRIPPER_MAX_MPS = 0.010
 # Source monotonic time, epoch, mode/arm/enabled/rotation/precision,
-# then base X, waist, torso, base yaw, arm XYZ, arm RPY, gripper, head yaw/pitch.
+# then base X, waist, torso, base yaw, arm XYZ, arm RPY, gripper, head yaw/pitch, torso lean.
 # A sixth flag distinguishes source-authorized frames from cancel-only heartbeats.
-PACKET = struct.Struct("!QQ6B13d")
+PACKET = struct.Struct("!QQ6B14d")
 UINT64_MAX = (1 << 64) - 1
 
 
@@ -43,6 +44,7 @@ class Command:
     angular: tuple = ZERO3
     gripper: float = 0.0
     head: tuple = ZERO2
+    lean: float = 0.0
 
     @property
     def scope(self):
@@ -52,7 +54,7 @@ class Command:
     @property
     def speeds(self):
         """Flatten the independent velocity channels in the IPC wire order."""
-        return (*self.body, *self.linear, *self.angular, self.gripper, *self.head)
+        return (*self.body, *self.linear, *self.angular, self.gripper, *self.head, self.lean)
 
     def stopped(self):
         """Preserve route metadata in a zero, disabled cancellation."""
@@ -68,7 +70,7 @@ class Command:
         return Command(
             self.epoch, self.mode, self.arm, self.enabled, self.rotation_mode, self.precision,
             tuple(values[:4]), tuple(values[4:7]), tuple(values[7:10]), values[10],
-            tuple(values[11:13]),
+            tuple(values[11:13]), values[13],
         )
 
 
@@ -87,7 +89,7 @@ def validate(command, *, legacy_ros=False):
     """Validate shared limits, using the original rate norms during ROS conversion."""
     if type(command.epoch) is not int or not 0 <= command.epoch <= UINT64_MAX:
         raise ValueError("遥控 epoch 超出范围")
-    if (type(command.mode) is not int or command.mode not in (MODE_BASE, MODE_ARM, MODE_HEAD) or
+    if (type(command.mode) is not int or command.mode not in (MODE_BASE, MODE_ARM, MODE_HEAD, MODE_LEAN) or
             type(command.arm) is not int or command.arm not in (ARM_NONE, ARM_LEFT, ARM_RIGHT)):
         raise ValueError("遥控模式或选臂无效")
     if any(type(flag) is not bool for flag in
@@ -100,6 +102,13 @@ def validate(command, *, legacy_ros=False):
         raise ValueError("遥控速度包含非有限数值")
     if not command.enabled and command.moving:
         raise ValueError("未使能的遥控指令包含运动")
+    if command.mode == MODE_LEAN:
+        if (legacy_ros or command.arm != ARM_NONE or command.rotation_mode or command.precision or
+                any(command.speeds[:-1]) or abs(command.lean) > LEAN_LIMIT):
+            raise ValueError("躯干俯仰作用域、来源或速度无效")
+        return command
+    if command.lean:
+        raise ValueError("躯干俯仰动作必须独占执行")
     if command.mode == MODE_HEAD:
         return _validate_head(command)
     if any(command.head):
@@ -121,7 +130,7 @@ def validate(command, *, legacy_ros=False):
         raise ValueError("夹爪速度超限")
     linear = _limit_vector(command.linear, linear_limit)
     angular = _limit_vector(command.angular, angular_limit)
-    return command.with_speeds((*command.body, *linear, *angular, command.gripper, *command.head))
+    return command.with_speeds((*command.body, *linear, *angular, command.gripper, *ZERO2, 0.0))
 
 
 def _validate_head(command):
@@ -230,7 +239,7 @@ class PacketBatch:
     """Coalesce packets without losing cancellation, partial releases, or fresh zero evidence."""
 
     def __init__(self, previous=None, active_command=None):
-        """Track route order and revocations of the active arm or head command."""
+        """Track route order and revocations of the active scoped command."""
         self.previous = previous
         self._active_command = active_command
         self.scope_revoked = False

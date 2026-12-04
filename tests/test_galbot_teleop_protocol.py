@@ -185,15 +185,34 @@ class ProtocolTest(unittest.TestCase):
         batch.add(100, moving, True)
         self.assertEqual(batch.result(), (0, moving.stopped(), None, False, False))
 
+    def test_lean_is_a_native_only_exclusive_scope_with_latched_stop(self):
+        """Lean fields cannot accompany another route or cross the old ROS worker."""
+        lean = protocol.Command(2, protocol.MODE_LEAN, enabled=True, lean=protocol.LEAN_LIMIT)
+        self.assertEqual(protocol.unpack(protocol.pack(123, lean)), (123, lean, True))
+        for invalid in (replace(lean, lean=protocol.LEAN_LIMIT + 1e-4),
+                        replace(lean, body=(0.01, 0, 0, 0)), replace(lean, arm=protocol.ARM_LEFT),
+                        replace(lean, mode=protocol.MODE_BASE), replace(lean, head=(0.01, 0)),
+                        replace(lean, enabled=False), replace(lean, lean=float("nan"))):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                protocol.unpack(protocol.pack(123, invalid))
+        with self.assertRaises(ValueError):
+            protocol.validate_ros_source(lean)
+        batch = protocol.PacketBatch(lean, lean)
+        batch.add(124, lean.stopped(), True)
+        batch.add(125, lean, True)
+        self.assertTrue(batch.scope_revoked)
+        self.assertFalse(batch.result()[1].moving)
+
     def test_head_wire_isolated_and_old_packets_rejected(self):
         """HEAD appends two bounded axes to the existing shape with a new handshake."""
         head = protocol.Command(12, protocol.MODE_HEAD, enabled=True, head=(0.12, -0.08))
-        self.assertEqual(protocol.PACKET.format, "!QQ6B13d")
+        self.assertEqual(protocol.PACKET.format, "!QQ6B14d")
         self.assertNotEqual(protocol.SDK_READY, b"galbot-teleop-ready/arms-1")
         self.assertEqual(protocol.unpack(protocol.pack(100, head)), (100, head, True))
         self.assertEqual(head.stopped().head, (0.0, 0.0))
-        with self.assertRaises(struct.error):
-            protocol.unpack(protocol.pack(100, head)[:-16])
+        for old_size in (8, 24):
+            with self.subTest(removed=old_size), self.assertRaises(struct.error):
+                protocol.unpack(protocol.pack(100, head)[:-old_size])
         invalid = (
             replace(head, arm=protocol.ARM_LEFT), replace(head, rotation_mode=True),
             replace(head, precision=True), replace(head, body=(0.01, 0, 0, 0)),

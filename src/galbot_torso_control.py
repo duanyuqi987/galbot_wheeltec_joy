@@ -1,7 +1,10 @@
-"""以厂家的同一控制器执行独立的躯干高度和腰部旋转目标。"""
+"""管理银河腿关节组的升降、腰转、俯仰及相互间的安全交接。"""
 
 import math
 import time
+
+from galbot_joint_trajectory import TRAJECTORY_NS, TRAVEL_SECONDS, ScopedJointTrajectory
+from galbot_teleop_protocol import BODY_LIMITS, LEAN_LIMIT
 
 SDK_MIN_HEIGHT = 0.96
 SDK_MAX_HEIGHT = 1.54
@@ -18,6 +21,22 @@ FEEDBACK_MAX_AGE_NS = 300_000_000
 FEEDBACK_FUTURE_TOLERANCE_NS = 50_000_000
 TF_TIMEOUT_MS = 50
 MIN_UP_COMPONENT = math.cos(math.radians(3.0))
+LEG_GROUP = "leg"
+HEIGHT_CONTROLLER = "leg_height_ctrl"
+PVT_CONTROLLER = "leg_pvt_ctrl"
+LEG_JOINTS = tuple(f"leg_joint{index}" for index in range(1, 6))
+LEG_HARD_LIMITS = (
+    (0.0, 0.9374), (0.0, 2.5847), (0.0, 2.3262), (-1.5906, 1.5906), (-0.1645, 0.1645),
+)
+LEG_RATE_LIMITS = (0.0, 0.0, LEAN_LIMIT, BODY_LIMITS[1], 0.0)
+LEAN_STEP_RAD = 0.010
+LEAN_FEEDBACK_NS = 100_000_000
+LEAN_PITCH_RAD = math.radians(5.0)
+LEAN_MARGIN_RAD = math.radians(0.25)
+LEAN_ROLL_RAD = math.radians(3.0)
+HEIGHT_ANGLE_RAD = math.radians(1.0)
+HEIGHT_CURVE_TOLERANCE_RAD = 0.010
+HANDOVER_SPEED_RAD_S = 0.020
 
 
 def bounded_target(position, rate, lower, upper, max_step):
@@ -39,21 +58,25 @@ def fresh_feedback(stamp_ns, wall_ns):
             -FEEDBACK_FUTURE_TOLERANCE_NS <= wall_ns - stamp_ns < FEEDBACK_MAX_AGE_NS)
 
 
-def measured_height(transform, wall_ns):
-    """校验最新的七维 TF 和直立姿态，返回实测高度。"""
+def _height_feedback(transform, wall_ns, max_age_ns=FEEDBACK_MAX_AGE_NS):
+    """从新鲜 head_base_link TF 提取高度和上向量 Z 分量，供不同组的姿态保护使用。"""
     pose, stamp_ns = transform
     if len(pose) != 7 or not all(math.isfinite(value) for value in pose):
         raise RuntimeError("躯干 TF 必须包含七个有限位姿数")
-    if not fresh_feedback(stamp_ns, wall_ns):
+    if not fresh_feedback(stamp_ns, wall_ns) or wall_ns - stamp_ns >= max_age_ns:
         raise RuntimeError("躯干 TF 时间戳异常或已过期")
     _, _, height, qx, qy, qz, qw = pose
-    if not SDK_MIN_HEIGHT <= height <= SDK_MAX_HEIGHT:
-        raise RuntimeError("躯干实测高度超出厂家允许范围")
-    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    norm = math.hypot(qx, qy, qz, qw)
     if not 0.99 <= norm <= 1.01:
         raise RuntimeError("躯干 TF 四元数未归一化")
-    # 躯干 z 轴与底盘 z 轴的夹角覆盖同时发生的俯仰和横滚。
-    up_component = 1.0 - 2.0 * (qx * qx + qy * qy) / (norm * norm)
+    return height, 1.0 - 2.0 * (qx * qx + qy * qy) / (norm * norm)
+
+
+def measured_height(transform, wall_ns):
+    """沿用腿高控制器对实测高度和直立姿态的要求。"""
+    height, up_component = _height_feedback(transform, wall_ns)
+    if not SDK_MIN_HEIGHT <= height <= SDK_MAX_HEIGHT:
+        raise RuntimeError("躯干实测高度超出厂家允许范围")
     if up_component < MIN_UP_COMPONENT:
         raise RuntimeError("躯干明显倾斜，停止遥控")
     return height
@@ -76,11 +99,71 @@ def measured_waist(states, wall_ns):
     return tuple(positions[name] for name in WAIST_JOINTS)
 
 
+def measured_leg(states, wall_ns, *, require_still=False):
+    """校验新鲜完整的五轴位置，要求交接近静止时在未稳定前返回空。"""
+    limits = dict(zip(LEG_JOINTS, LEG_HARD_LIMITS))
+    positions = {}
+    still = True
+    for state in states:
+        name = state.joint_name
+        if name not in limits or name in positions:
+            raise RuntimeError("腿部反馈关节名重复或不匹配")
+        if (not fresh_feedback(state.timestamp_ns, wall_ns) or
+                wall_ns - state.timestamp_ns >= LEAN_FEEDBACK_NS):
+            raise RuntimeError(f"腿部关节 {name} 的实测姿态已过期")
+        lower, upper = limits[name]
+        if not lower <= state.position <= upper:
+            raise RuntimeError(f"腿部关节 {name} 的实测角度超出硬限")
+        positions[name] = state.position
+        if require_still:
+            velocity = state.velocity
+            if not math.isfinite(velocity):
+                raise RuntimeError(f"腿部关节 {name} 的交接速度反馈无效")
+            still = still and abs(velocity) <= HANDOVER_SPEED_RAD_S
+    if len(positions) != len(LEG_JOINTS):
+        raise RuntimeError("腿部反馈缺少必要关节")
+    return tuple(positions[name] for name in LEG_JOINTS) if still else None
+
+
+def leg_attitude(transform, wall_ns):
+    """返回未受腰部关节影响的 leg_link4 上向量相对底盘的前倾角与横滚。"""
+    pose, stamp_ns = transform
+    if (not fresh_feedback(stamp_ns, wall_ns) or wall_ns - stamp_ns >= LEAN_FEEDBACK_NS or
+            len(pose) != 7 or not all(math.isfinite(value) for value in pose)):
+        raise RuntimeError("腿部姿态 TF 异常或已过期")
+    x, y, z, w = pose[3:]
+    norm = math.hypot(x, y, z, w)
+    if not 0.99 <= norm <= 1.01:
+        raise RuntimeError("腿部姿态 TF 四元数未归一化")
+    x, y, z, w = (value / norm for value in (x, y, z, w))
+    up_x = 2.0 * (x * z + w * y)
+    up_y = 2.0 * (y * z - w * x)
+    up_z = 1.0 - 2.0 * (x * x + y * y)
+    if up_z <= 0:
+        raise RuntimeError("实测腿部姿态超出俯仰允许范围")
+    return math.atan2(up_x, up_z), math.atan2(up_y, math.hypot(up_x, up_z))
+
+
+def lean_goal(positions, pitch, roll, rate):
+    """只增加或减小 q3，以剩余姿态余量和有限段峰速限制实测步幅。"""
+    if abs(roll) >= LEAN_ROLL_RAD:
+        return positions
+    lower, upper = LEG_HARD_LIMITS[2]
+    q3 = positions[2]
+    direction = math.copysign(1.0, rate)
+    joint_room = upper - q3 if rate > 0.0 else q3 - lower
+    pitch_room = LEAN_PITCH_RAD - LEAN_MARGIN_RAD - pitch * direction
+    step = min(LEAN_STEP_RAD, abs(rate) * TRAVEL_SECONDS, joint_room, pitch_room)
+    if step <= 0.0:
+        return positions
+    return (*positions[:2], q3 + direction * step, *positions[3:])
+
+
 class TorsoController:
-    """复用 leg_height_ctrl 的高度任务和独立 4/5 关节组目标。"""
+    """同一对象独占管理厂家升降控制器与腿部 PVT 队列。"""
 
     def __init__(self, robot, sdk, clock=time.monotonic_ns, wall_clock=time.time_ns, *,
-                 native_height=False):
+                 native_height=False, lean_enabled=False):
         """保存厂家对象及双时钟，SDK 预热期间不读取或操作躯干。"""
         self._robot = robot
         self._sdk = sdk
@@ -93,6 +176,164 @@ class TorsoController:
         self._waist_active = False
         self._waist_controller_selected = False
         self._waist_hold_q5 = None
+        self._pvt = self._new_pvt() if lean_enabled else None
+        self._pvt_scope = None
+        self._next_pvt_ns = 0
+
+    def _new_pvt(self):
+        """创建只限 leg 五轴的有限轨迹与停止责任，不执行 SDK 操作。"""
+        return ScopedJointTrajectory(self._robot, self._sdk, self._clock, LEG_GROUP,
+                                     PVT_CONTROLLER, LEG_JOINTS, rate_limits=LEG_RATE_LIMITS)
+
+    def _active_leg(self, verify_current=lambda: None):
+        """只承认项目验证过的两个腿部控制器，防止抢占其他作用域。"""
+        verify_current()
+        controller = self._robot.get_active_controller(LEG_GROUP)
+        verify_current()
+        if controller not in (HEIGHT_CONTROLLER, PVT_CONTROLLER):
+            raise RuntimeError(f"腿部当前控制器未知，禁止遥控切换 {controller!r}")
+        return controller
+
+    def _leg_positions(self, verify_current, *, require_still=False):
+        """获取完整腿组的实测关节，前后复核输入有效性。"""
+        verify_current()
+        states = self._robot.get_joint_states(joint_names=list(LEG_JOINTS))
+        verify_current()
+        return measured_leg(states, self._wall_clock(), require_still=require_still)
+
+    def _leg_transform(self, child, verify_current):
+        """按底盘参考系读反馈，前后检查原始来源及排队取消。"""
+        verify_current()
+        transform = self._robot.get_transform("base_link", child, 0, TF_TIMEOUT_MS)
+        verify_current()
+        return transform
+
+    def _leg_attitude(self, verify_current):
+        """检查新鲜躯干方向，参考帧不受腰转影响。"""
+        transform = self._leg_transform("leg_link4", verify_current)
+        return leg_attitude(transform, self._wall_clock())
+
+    def _safe_height_pose(self, verify_current, *, require_still=False):
+        """要求在厂家 1:3:2 曲线和近直立内，实际切换时额外检查五轴近静止。"""
+        positions = self._leg_positions(verify_current, require_still=require_still)
+        if positions is None:
+            return False
+        q1, q2, q3, _, _ = positions
+        pitch, roll = self._leg_attitude(verify_current)
+        return (max(abs(q2 - 3.0 * q1), abs(q3 - 2.0 * q1)) <= HEIGHT_CURVE_TOLERANCE_RAD and
+                max(abs(pitch), abs(roll)) <= HEIGHT_ANGLE_RAD)
+
+    def lean(self, rate, verify_current):
+        """以 BASE 独占俯仰速率沿 q3 前/后倾，零速只保持原作用域。"""
+        if self._pvt is None or not -LEAN_LIMIT <= rate <= LEAN_LIMIT:
+            raise ValueError("腿部 PVT 俯仰未启用或超速")
+        if not rate:
+            self._hold_pvt("lean")
+            return
+
+        def goal(positions):
+            """在每次实测五轴位置上计算方向匹配的 q3 单步。"""
+            pitch, roll = self._leg_attitude(verify_current)
+            return lean_goal(positions, pitch, roll, rate)
+
+        self._move_pvt("lean", goal, verify_current)
+
+    def _move_pvt(self, scope, goal_at, verify_current):
+        """最多发送一个短段，等待执行结束，避免排队和超速拼接。"""
+        if self._clock() < self._next_pvt_ns:
+            return
+        active = self._active_leg(verify_current)
+        if self._pvt.owned and active != PVT_CONTROLLER:
+            raise RuntimeError("持有的腿部 PVT 控制器已切换")
+        switching = active != PVT_CONTROLLER
+        if switching:
+            # 高度控制器已接手，不得复用旧 PVT 保持帧的控制权限。
+            self._pvt = self._new_pvt()
+        if not self._pvt.ready(verify_current):
+            return
+        positions = self._leg_positions(verify_current, require_still=switching)
+        if positions is None:
+            return
+        goal = goal_at(positions)
+        if positions == goal:
+            self._hold_pvt(scope)
+            return
+        if not self._pvt.owned:
+            self._pvt_scope = scope
+            self._pvt.acquire(verify_current)
+            self._waist_controller_selected = False
+            if self._active_leg(verify_current) != PVT_CONTROLLER:
+                raise RuntimeError("腿部 PVT 切换未得到活动控制器确认")
+            positions = self._leg_positions(verify_current, require_still=switching)
+            if positions is None:
+                self._hold_pvt(scope)
+                return
+            goal = goal_at(positions)
+        if positions == goal:
+            self._hold_pvt(scope)
+            return
+        if self._active_leg(verify_current) != PVT_CONTROLLER:
+            raise RuntimeError("腿部 PVT 发送前已切换控制器")
+        self._pvt.send(positions, goal, verify_current)
+        # 从实际发送结束起等待完整有限尾段，调度抖动不会打开替换窗口。
+        self._next_pvt_ns = self._clock() + TRAJECTORY_NS
+
+    def _confirm_pvt_stop_scope(self):
+        """有握手超时时复查一次，明确交接后不碰别的控制器目标。"""
+        last_error = None
+        for _ in range(2):
+            try:
+                active = self._active_leg()
+            except Exception as error:
+                last_error = error
+                continue
+            if active == PVT_CONTROLLER:
+                return
+            self._pvt = self._new_pvt()
+            self._pvt_scope = None
+            self._next_pvt_ns = 0
+            raise RuntimeError("停止前腿部 PVT 控制器已交给升降作用域")
+        raise RuntimeError("无法复核腿部 PVT 所有权，保留清理责任并结束会话") from last_error
+
+    def _hold_pvt(self, scope=None):
+        """撤销 PVT 小步，以最新实测保持五轴，并在发令前复核精确控权。"""
+        if self._pvt is None or (scope is not None and scope != self._pvt_scope):
+            return
+        if self._pvt.owned:
+            feedback_error = None
+            try:
+                states = self._robot.get_joint_states(joint_names=list(LEG_JOINTS))
+            except Exception as error:
+                feedback_error = error
+
+            def feedback():
+                """保留故障，以便只在确认拥有的 PVT 上执行原生停止兜底。"""
+                if feedback_error is not None:
+                    raise feedback_error
+                return measured_leg(states, self._wall_clock())
+
+            self._confirm_pvt_stop_scope()
+            self._pvt.hold(feedback)
+        self._pvt_scope = None
+        self._next_pvt_ns = 0
+
+    def _move_pvt_waist(self, rate, verify_current):
+        """PVT 已占用时只改变 q4，保持俯仰与其余各轴的实测姿态。"""
+        def goal(positions):
+            """只在有效俯仰、横滚和高度包络内计算 q4 单步。"""
+            pitch, roll = self._leg_attitude(verify_current)
+            if abs(pitch) >= LEAN_PITCH_RAD or abs(roll) >= LEAN_ROLL_RAD:
+                return positions
+            transform = self._leg_transform("head_base_link", verify_current)
+            height, _ = _height_feedback(transform, self._wall_clock(), LEAN_FEEDBACK_NS)
+            if not SDK_MIN_HEIGHT <= height <= SDK_MAX_HEIGHT:
+                return positions
+            q4 = positions[3]
+            delta = bounded_target(q4, rate, -MAX_WAIST_ANGLE, MAX_WAIST_ANGLE,
+                                   abs(rate) * TRAVEL_SECONDS)
+            return positions if delta is None else (*positions[:3], delta, positions[4])
+
+        self._move_pvt("waist", goal, verify_current)
 
     def move(self, height_rate, waist_rate, verify_current, *, before_switch=lambda: None):
         """分别限制两条目标发送频率，同时发令时共用一份已验证的直立 TF。"""
@@ -101,8 +342,28 @@ class TorsoController:
         waist_due = waist_rate and now >= self._next_waist_ns
         if not (height_due or waist_due):
             return
+        if self._pvt is not None:
+            active = self._active_leg(verify_current)
+            if height_due and not self._safe_height_pose(verify_current):
+                self.stop(waist=False, lean=False)
+                self._next_height_ns = self._clock() + UPDATE_NS
+                height_due = False
+            if active == PVT_CONTROLLER:
+                if not height_due:
+                    if waist_due:
+                        self._move_pvt_waist(waist_rate, verify_current)
+                    return
+                self._hold_pvt("waist")
+            self._waist_controller_selected = active == HEIGHT_CONTROLLER
         if waist_due or (height_due and self._native_height):
-            self.prepare_waist(waist_rate or height_rate, verify_current, before_switch)
+            if not self.prepare_waist(waist_rate or height_rate, verify_current, before_switch):
+                return
+        if self._pvt is not None:
+            if self._active_leg(verify_current) != HEIGHT_CONTROLLER:
+                raise RuntimeError("升降或旧腰转发送前未确认活动控制器")
+            if height_due and not self._safe_height_pose(verify_current):
+                self.stop(waist=False, lean=False)
+                return
         if self._native_height:
             verify_current()
         transform = self._robot.get_transform("base_link", "head_base_link", 0, TF_TIMEOUT_MS)
@@ -117,15 +378,18 @@ class TorsoController:
     def prepare_waist(self, rate, verify_current, before_switch=lambda: None):
         """确保原生目标使用腿高控制器，切换前后检查时效。"""
         if not rate or self._waist_controller_selected:
-            return
+            return True
         verify_current()
         before_switch()
         verify_current()
-        status = self._robot.switch_controller("leg_height_ctrl")
+        if self._pvt is not None and not self._safe_height_pose(verify_current, require_still=True):
+            return False
+        status = self._robot.switch_controller(HEIGHT_CONTROLLER)
         if status != self._sdk.ControlStatus.SUCCESS:
             raise RuntimeError(f"银河 SDK 腰部控制器切换失败 {status!r}")
         self._waist_controller_selected = True
         verify_current()
+        return True
 
     def _move_height(self, height, rate, verify_current):
         """只发送高度任务目标，出软限的方向清除此前的高度任务。"""
@@ -240,8 +504,10 @@ class TorsoController:
         if status != sdk.ControlStatus.SUCCESS:
             raise RuntimeError(f"银河 SDK 躯干目标清除失败 {status!r}")
 
-    def stop(self, height=True, waist=True):
-        """仅清除曾尝试发送的选中目标，CLEAR 失败才停止 leg 后异常退出。"""
+    def stop(self, height=True, waist=True, lean=True):
+        """撤销选中作用域，未发过目标的控制器不接受停止或 CLEAR。"""
+        if (self._pvt_scope == "waist" and waist) or (self._pvt_scope == "lean" and lean):
+            self._hold_pvt()
         height = height and self._height_active
         waist = waist and self._waist_active
         if not (height or waist):

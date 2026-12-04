@@ -22,10 +22,10 @@ from galbot_base_bridge import (
     serve_sdk, stop_on_signal,
 )
 from galbot_joy_device_guard import BoundReceiver, LB_BUTTON, RB_BUTTON, STICK_AXES, joystick_path
-from galbot_standalone_input import DEADZONE, ManipulatorInput, scale
+from galbot_standalone_input import DEADZONE, LeanInput, ManipulatorInput, scale
 from galbot_teleop_protocol import (
     ARM_LEFT, ARM_NONE, ARM_RIGHT, BODY_LIMITS, COMMAND_TIMEOUT_NS, MODE_ARM, MODE_BASE,
-    MODE_HEAD, Command, PacketBatch, unpack, validate,
+    MODE_HEAD, MODE_LEAN, Command, PacketBatch, unpack, validate,
 )
 from galbot_torso_control import TorsoController
 
@@ -48,6 +48,7 @@ class RuntimeConfig(NamedTuple):
     height_limit: float
     arm_backend: str = "disabled"
     head_enabled: bool = False
+    lean_enabled: bool = False
 
     @classmethod
     def from_env(cls, env):
@@ -65,7 +66,7 @@ class RuntimeConfig(NamedTuple):
             waist = positive_limit(env, "GALBOT_JOY_V_WAIST", waist, BODY_LIMITS[1])
             height = positive_limit(env, "GALBOT_JOY_V_TORSO", height, BODY_LIMITS[2])
         return cls(path, name, linear, angular, enabled, waist, height,
-                   arm_backend(env), head_enabled(env))
+                   arm_backend(env), head_enabled(env), lean_enabled(env))
 
 
 def torso_enabled(env):
@@ -81,6 +82,14 @@ def head_enabled(env):
     value = env.get("GALBOT_JOY_HEAD_ENABLED", "0")
     if value not in ("0", "1"):
         raise ValueError("GALBOT_JOY_HEAD_ENABLED 只允许 0 或 1")
+    return value == "1"
+
+
+def lean_enabled(env):
+    """父入口和 SDK 子进程仅在明确配置时启用躯干俯仰。"""
+    value = env.get("GALBOT_JOY_LEAN_ENABLED", "0")
+    if value not in ("0", "1"):
+        raise ValueError("GALBOT_JOY_LEAN_ENABLED 只允许 0 或 1")
     return value == "1"
 
 
@@ -154,6 +163,7 @@ class StandaloneInput:
         """重新建立 BASE 的左右肩独立使能。"""
         self.left = ShoulderInput()
         self.right = ShoulderInput()
+        self._lean = LeanInput() if self._config.lean_enabled else None
 
     def _fresh_sample(self, joy, now_ns, wall_ns):
         """换算未过期且未用过的原始时间，拒绝在接收时续期。"""
@@ -171,10 +181,10 @@ class StandaloneInput:
     @property
     def route(self):
         """报告用户选择的操作模式及当前实际使用的控制层。"""
+        if self.command.mode in (MODE_HEAD, MODE_LEAN):
+            return self.command.mode, ARM_NONE, False, False
         if self._manipulator is None:
             return MODE_BASE, ARM_NONE, False, False
-        if self.command.mode == MODE_HEAD:
-            return MODE_HEAD, ARM_NONE, False, False
         state = self._manipulator
         return state.mode, state.arm, self.command.rotation_mode, state.precision
 
@@ -189,6 +199,14 @@ class StandaloneInput:
             if self._manipulator.mode != previous_mode:
                 self._reset_shoulders()
             if self._manipulator.mode != MODE_BASE:
+                self.command = replace(command, epoch=self.epoch)
+                return self.command, sample_ns
+        if self._lean is not None:
+            command, boundary = self._lean.consume(joy)
+            if boundary:
+                self.epoch += 1
+                self.left, self.right = ShoulderInput(), ShoulderInput()
+            if command is not None:
                 self.command = replace(command, epoch=self.epoch)
                 return self.command, sample_ns
         return self._consume_base(joy, sample_ns)
@@ -226,15 +244,19 @@ class BaseOnlySession(SdkSession):
     """在独立 SDK 进程拒绝此入口未授权的任何执行器。"""
 
     def __init__(self, *args, torso_enabled=False, arm_backend="disabled", head_enabled=False,
-                 **kwargs):
+                 lean_enabled=False, **kwargs):
         """按执行器分别授权，仅启用躯干时采用原生升降目标。"""
         self._torso_enabled = torso_enabled
         self._arm_enabled = arm_backend == "ik_pvt"
-        super().__init__(*args, torso_factory=partial(TorsoController, native_height=torso_enabled),
+        self._lean_enabled = lean_enabled
+        super().__init__(*args, torso_factory=partial(TorsoController, native_height=torso_enabled,
+                                                      lean_enabled=lean_enabled),
                          head_enabled=head_enabled, **kwargs)
 
     def validate_command(self, command):
         """拒绝本子进程未授权的手臂、夹爪、头部或躯干指令。"""
+        if command.mode == MODE_LEAN and self._lean_enabled:
+            return
         super().validate_command(command)
         if ((command.mode == MODE_ARM and not self._arm_enabled) or
                 (not self._torso_enabled and any(command.body[1:3]))):
@@ -243,6 +265,8 @@ class BaseOnlySession(SdkSession):
     def apply(self, command, sent_ns, check_pending=lambda: None):
         """保留旧底盘入口，躯干启用时把可能阻塞的准备移到新运动之前。"""
         self.validate_command(command)
+        if command.mode == MODE_LEAN:
+            return self._apply_lean(validate(command), sent_ns, check_pending)
         if command.mode != MODE_BASE or not self._torso_enabled:
             return super().apply(command, sent_ns, check_pending)
         command = validate(command)
@@ -265,6 +289,25 @@ class BaseOnlySession(SdkSession):
         if base_requested:
             verify_current()
             self._drive_base(linear_x, angular_z, sent_ns)
+        return True
+
+    def _apply_lean(self, command, sent_ns, check_pending):
+        """先撤销其他执行器，再允许本地 SDK 仅操作腿关节组。"""
+        self._stop_base()
+        self._arms.stop()
+        if self._head is not None:
+            self._head.stop()
+        self._torso.stop(lean=False)
+        if not self._connected():
+            return False
+
+        def verify_current():
+            """每次 SDK 读写前后保留原输入时限并接收已排队的撤销。"""
+            check_pending()
+            return self._require_current(sent_ns)
+
+        self._torso.lean(command.lean, verify_current)
+        self.accepted_scoped = command if command.moving else None
         return True
 
     def _check_body_queue(self, connection, buffered, scan, command, ready_ns):
@@ -310,14 +353,15 @@ class BaseOnlyWorker(SdkWorker):
     """保留共用 IPC 生命周期，用本文件作为受限 SDK 进程入口。"""
 
     def __init__(self, *args, arm_backend="disabled", head_enabled=False, torso_enabled=False,
-                 **kwargs):
+                 lean_enabled=False, **kwargs):
         """从父入口同步已校验的配置，默认不启动可选执行器。"""
         self._feature_env = {
             "GALBOT_JOY_ARM_BACKEND": arm_backend,
             "GALBOT_JOY_HEAD_ENABLED": str(int(head_enabled)),
             "GALBOT_JOY_TORSO_ENABLED": str(int(torso_enabled)),
+            "GALBOT_JOY_LEAN_ENABLED": str(int(lean_enabled)),
         }
-        if arm_backend == "ik_pvt" or head_enabled:
+        if arm_backend == "ik_pvt" or head_enabled or lean_enabled:
             kwargs["close_timeout"] = SCOPED_CLOSE_TIMEOUT_SECONDS
         super().__init__(*args, **kwargs)
 
@@ -338,7 +382,7 @@ class Runtime:
         self._worker = worker
         self._receiver_factory = receiver_factory or partial(
             BoundReceiver, check_hat=config.arm_backend == "ik_pvt",
-            require_hat=config.head_enabled,
+            require_hat=config.head_enabled or config.lean_enabled,
         )
         self._clock = clock
         self._wall_clock = wall_clock
@@ -364,6 +408,8 @@ class Runtime:
             self._log("模式为底盘和躯干" if self._config.torso_enabled else "模式为底盘")
         elif mode == MODE_HEAD:
             self._log("模式为头部，按住 RB 并用十字键偏航或俯仰")
+        elif mode == MODE_LEAN:
+            self._log("模式为躯干俯仰，十字上前倾、下后仰，松键保持")
         elif self._config.arm_backend == "disabled":
             self._log("模式为头部待命，双杆、扳机和十字键回中后单独按 RB")
         else:
@@ -429,7 +475,8 @@ class Runtime:
             arm = self._config.arm_backend
             head = "开启" if self._config.head_enabled else "关闭"
             torso = "开启" if self._config.torso_enabled else "关闭"
-            self._log(f"遥控入口已就绪，手臂后端 {arm}，头部{head}，躯干{torso}，等待指定飞智接收器")
+            lean = "开启" if self._config.lean_enabled else "关闭"
+            self._log(f"遥控入口已就绪，手臂后端 {arm}，头部{head}，躯干{torso}，俯仰{lean}，等待指定飞智接收器")
         if self._receiver is None:
             self._connect()
             if self._receiver is None:
@@ -494,6 +541,8 @@ def lock_control(resources):
 
 def dry_motion(command):
     """格式化当前执行组速度，干运行与实际指令使用相同选路。"""
+    if command.mode == MODE_LEAN:
+        return f"干运行 躯干俯仰 {command.lean:.3f} rad/s"
     if command.mode == MODE_HEAD:
         yaw, pitch = command.head
         return f"干运行 头部偏航 {yaw:.3f} rad/s，俯仰 {pitch:.3f} rad/s"
@@ -518,6 +567,7 @@ def run_sdk_worker(fd):
     enabled = torso_enabled(os.environ)
     arm = arm_backend(os.environ)
     head = head_enabled(os.environ)
+    lean = lean_enabled(os.environ)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, stop_on_signal)
     with socket.socket(fileno=fd) as connection:
@@ -526,7 +576,7 @@ def run_sdk_worker(fd):
         session = BaseOnlySession(
             load_galbot_sdk, connected=lambda: not monitor.poll(0),
             log=lambda _: journal("银河 G1 SDK 已就绪"),
-            torso_enabled=enabled, arm_backend=arm, head_enabled=head,
+            torso_enabled=enabled, arm_backend=arm, head_enabled=head, lean_enabled=lean,
         )
         serve_sdk(connection, session, validate_command=session.validate_command,
                   apply_body=session.apply_buffered_body if enabled else None)
@@ -561,6 +611,7 @@ def main(argv=None):
                 worker = BaseOnlyWorker(
                     worker_path=__file__, arm_backend=config.arm_backend,
                     head_enabled=config.head_enabled, torso_enabled=config.torso_enabled,
+                    lean_enabled=config.lean_enabled,
                 )
                 resources.callback(worker.close)
             runtime = Runtime(config, worker, log=journal, shutdown_requested=lambda: stopping)

@@ -12,7 +12,7 @@ import galbot_base_bridge as bridge
 import galbot_base_runtime as app
 from galbot_base_runtime import BaseOnlySession, BaseOnlyWorker, Runtime, RuntimeConfig
 from galbot_joy_device_guard import JoySnapshot
-from galbot_teleop_protocol import ARM_LEFT, MODE_ARM, MODE_HEAD, Command, verify_order
+from galbot_teleop_protocol import ARM_LEFT, MODE_ARM, MODE_HEAD, MODE_LEAN, Command, verify_order
 
 PATH = "/dev/input/by-id/usb-Flydigi_Dune_Fox-event-joystick"
 
@@ -220,6 +220,7 @@ class RuntimeTest(unittest.TestCase):
             {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_TORSO_ENABLED": "yes"},
             {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_TORSO_ENABLED": ""},
             {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_HEAD_ENABLED": "yes"},
+            {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_LEAN_ENABLED": "yes"},
             {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_ARM_BACKEND": ""},
             {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_ARM_BACKEND": "mock"},
             {"GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_TORSO_ENABLED": "1",
@@ -237,6 +238,7 @@ class RuntimeTest(unittest.TestCase):
         config = RuntimeConfig.from_env({"GALBOT_JOY_DEVICE_PATH": PATH})
         self.assertFalse(config.torso_enabled)
         self.assertFalse(config.head_enabled)
+        self.assertFalse(config.lean_enabled)
         self.assertEqual(config.arm_backend, "disabled")
         self.assertEqual((config.waist_limit, config.height_limit), (0.10, 0.01))
         self.assertEqual(config, RuntimeConfig.from_env({
@@ -252,6 +254,7 @@ class RuntimeTest(unittest.TestCase):
             Command(1, MODE_ARM, ARM_LEFT, True, linear=(0.01, 0, 0)),
             Command(1, MODE_ARM, ARM_LEFT, True, gripper=0.020),
             Command(1, MODE_HEAD, enabled=True, head=(0.1, 0)),
+            Command(1, MODE_LEAN, enabled=True, lean=0.04),
         ):
             with self.subTest(command=command), self.assertRaises(ValueError):
                 session.apply(command, self.now)
@@ -261,22 +264,24 @@ class RuntimeTest(unittest.TestCase):
         entry = Path("galbot_base_runtime.pyc").resolve()
         with patch.object(bridge, "sdk_environment", return_value={
             "GALBOT_JOY_ARM_BACKEND": "ik_pvt", "GALBOT_JOY_HEAD_ENABLED": "1",
+            "GALBOT_JOY_LEAN_ENABLED": "1",
         }), patch.object(bridge.SdkWorker, "_start") as start:
             worker = BaseOnlyWorker(worker_path=entry)
         start.assert_called_once()
         self.assertEqual(worker._worker_path, entry)
         self.assertEqual(worker._env["GALBOT_JOY_ARM_BACKEND"], "disabled")
         self.assertEqual(worker._env["GALBOT_JOY_HEAD_ENABLED"], "0")
+        self.assertEqual(worker._env["GALBOT_JOY_LEAN_ENABLED"], "0")
         self.assertEqual(worker._close_timeout, 3.0)
 
     def test_sdk_child_enables_only_the_requested_groups(self):
-        """头部、手臂和躯干开关通过同一子进程环境独立传入。"""
+        """头部、手臂、躯干和俯仰开关通过同一子进程环境独立传入。"""
         with patch.object(bridge, "sdk_environment", return_value={}), \
                 patch.object(bridge.SdkWorker, "_start"):
-            worker = BaseOnlyWorker(arm_backend="disabled", head_enabled=True, torso_enabled=True)
+            worker = BaseOnlyWorker(head_enabled=True, torso_enabled=True, lean_enabled=True)
         self.assertEqual(worker._env, {
             "GALBOT_JOY_ARM_BACKEND": "disabled", "GALBOT_JOY_HEAD_ENABLED": "1",
-            "GALBOT_JOY_TORSO_ENABLED": "1",
+            "GALBOT_JOY_TORSO_ENABLED": "1", "GALBOT_JOY_LEAN_ENABLED": "1",
         })
         self.assertEqual(worker._close_timeout, 15.0)
 

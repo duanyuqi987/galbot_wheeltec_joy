@@ -12,7 +12,7 @@ from galbot_joy_device_guard import (
     LB_BUTTON, RB_BUTTON, X_BUTTON, Y_BUTTON, JoySnapshot, JoyState,
 )
 from galbot_teleop_protocol import (
-    ARM_LEFT, ARM_NONE, ARM_RIGHT, HEAD_LIMITS, MODE_ARM, MODE_BASE, MODE_HEAD,
+    ARM_LEFT, ARM_NONE, ARM_RIGHT, HEAD_LIMITS, LEAN_LIMIT, MODE_ARM, MODE_BASE, MODE_HEAD, MODE_LEAN,
     validate, verify_order,
 )
 
@@ -46,11 +46,12 @@ class StandaloneInputTest(unittest.TestCase):
         """默认同时启用头部与手臂，并从双肩松开状态开始。"""
         self.configure()
 
-    def configure(self, arm="ik_pvt", head="1", torso="0", *, hat=True, lb=0, rb=0):
+    def configure(self, arm="ik_pvt", head="1", torso="0", *, hat=True, lb=0, rb=0, lean="0"):
         """初始化配置、新接收器以及可控的单调和墙上时钟。"""
         config = RuntimeConfig.from_env({
             "GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_ARM_BACKEND": arm,
             "GALBOT_JOY_HEAD_ENABLED": head, "GALBOT_JOY_TORSO_ENABLED": torso,
+            "GALBOT_JOY_LEAN_ENABLED": lean,
         })
         self.runtime_input = StandaloneInput(config)
         axes = (0, 0, -32767, 0, 0, -32767) + ((0, 0) if hat else ())
@@ -141,6 +142,61 @@ class StandaloneInputTest(unittest.TestCase):
         self.assertGreater(fine.epoch, settled.epoch)
         moving = self.step(shoulder(LB_BUTTON, 1), stick(1, 1), stick(2, -1))
         self.assertEqual((moving.linear, moving.gripper), ((0.005, 0, 0), 0.005))
+
+    def test_base_lean_exclusive_arming_reversal_and_return_to_body(self):
+        """真实 LB 与十字上/下先跨入零帧，夹杂杆量或换向先停。"""
+        self.configure(torso="1", lean="1")
+        yaw, pitch = HAT_AXES
+        self.step()
+        edge = self.step(shoulder(LB_BUTTON, 1), stick(pitch, 1))
+        self.assertEqual((edge.mode, edge.moving), (MODE_LEAN, False))
+        up = self.step()
+        self.assertEqual(up.lean, LEAN_LIMIT)
+        self.assertEqual(up.body, (0.0,) * 4)
+        stopped = self.step(stick(pitch, -1))
+        self.assertFalse(stopped.moving)
+        self.assertGreater(stopped.epoch, up.epoch)
+        self.assertFalse(self.step().moving)
+        self.step(shoulder(LB_BUTTON, 0), stick(pitch, 0))
+        self.step(shoulder(LB_BUTTON, 1), stick(pitch, -1))
+        self.assertEqual(self.step().lean, -LEAN_LIMIT)
+        self.assertFalse(self.step(stick(yaw, 1)).moving)
+        self.assertFalse(self.step(stick(yaw, 0), stick(pitch, 0), stick(1, 1)).moving)
+        self.step(shoulder(LB_BUTTON, 0), stick(1, 0))
+        drive = self.step(shoulder(LB_BUTTON, 1), stick(1, 1))
+        self.assertEqual(drive.body, (0.35, 0.0, 0.0, 0.0))
+        self.step(shoulder(LB_BUTTON, 0), stick(1, 0))
+        torso = self.step(shoulder(RB_BUTTON, 1), stick(3, -1), stick(4, 1))
+        self.assertEqual(torso.body, (0.0, -0.10, 0.01, 0.0))
+
+    def test_lean_requires_fresh_neutral_and_detects_a_hidden_shoulder_release(self):
+        """重连预按、短暂松肩后重按或先按斜向均不能重放俯仰。"""
+        self.configure(torso="1", lean="1", lb=1)
+        horizontal, vertical = HAT_AXES
+        self.assertFalse(self.step(stick(vertical, 1)).moving)
+        self.assertFalse(self.step().moving)
+        self.step(stick(vertical, 0), shoulder(LB_BUTTON, 0))
+        self.assertFalse(self.step(shoulder(LB_BUTTON, 1), stick(vertical, 1),
+                                   stick(horizontal, 1)).moving)
+        self.assertFalse(self.step(stick(horizontal, 0)).moving)
+        self.step(stick(vertical, 0), shoulder(LB_BUTTON, 0))
+        self.step(stick(vertical, 1), shoulder(LB_BUTTON, 1))
+        self.assertEqual(self.step().lean, LEAN_LIMIT)
+        self.assertFalse(self.step(shoulder(LB_BUTTON, 0), shoulder(LB_BUTTON, 1)).moving)
+        self.assertFalse(self.step().moving)
+        self.step(stick(vertical, 0), shoulder(LB_BUTTON, 0))
+        self.step(stick(vertical, 1), shoulder(LB_BUTTON, 1))
+        self.assertEqual(self.step().lean, LEAN_LIMIT)
+        self.assertFalse(self.step(stick(vertical, 0), shoulder(LB_BUTTON, 0)).moving)
+        self.assertEqual(self.step(shoulder(RB_BUTTON, 1), stick(4, 1)).body[2], 0.01)
+
+    def test_arm_layout_ignores_lean_chord_and_keeps_grip(self):
+        """启用俯仰也不会把 ARM 作用域的十字、肩键和扳机重解释为腿部。"""
+        self.configure(torso="1", lean="1")
+        self.enter_arm()
+        self.step(shoulder(LB_BUTTON, 1))
+        command = self.step(stick(HAT_AXES[1], 1), stick(2, -1))
+        self.assertEqual((command.mode, command.lean, command.gripper), (MODE_ARM, 0.0, 0.020))
 
     def test_arm_normal_rates_scale_proportionally_outside_the_deadzone(self):
         """普通档平移和旋转保持死区外的线性比例，精细旋转仍为 1 度每秒。"""
@@ -250,7 +306,8 @@ class StandaloneInputTest(unittest.TestCase):
         yaw, pitch = HAT_AXES
         head = self.step(stick(yaw, 1), stick(pitch, 1))
         self.assertEqual(head.head, HEAD_LIMITS)
-        self.assertEqual(head.speeds[:-2], (0,) * 11)
+        self.assertEqual(head.speeds[:11], (0,) * 11)
+        self.assertEqual(head.lean, 0.0)
         self.assertEqual((head.arm, head.rotation_mode, head.precision), (ARM_NONE, False, False))
         self.assertEqual(self.step(stick(yaw, -1), stick(pitch, -1)).head,
                          tuple(-value for value in HEAD_LIMITS))
