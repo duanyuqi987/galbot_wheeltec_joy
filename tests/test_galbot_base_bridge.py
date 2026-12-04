@@ -2195,6 +2195,92 @@ class NativeLeanTest(unittest.TestCase):
         """按操作筛选测试与实际腿组相关的 SDK 调用。"""
         return [call[1] for call in self.robot.calls if call[0] == operation]
 
+    def test_lower_lean_updates_only_q2_and_releases_to_actual_five_axis_hold(self):
+        """正向下轴减角，反向加角，两边均按 0.02 rad/s 校验并用实测保持。"""
+        for rate in (0.02, -0.02):
+            with self.subTest(rate=rate):
+                self.robot = LeanRobot()
+                self.robot.now = lambda: WALL_NS + self.now
+                driver = self.controller()
+                actual = tuple(self.robot.joints[name] for name in torso.LEG_JOINTS)
+                with self.assertRaisesRegex(ValueError, "超速"):
+                    driver.lean(0.020001, lambda: None, lower=True)
+                self.assertEqual(self.calls("switch") + self.calls("leg_pvt"), [])
+                driver.lean(rate, lambda: None, lower=True)
+                trajectory, = self.calls("leg_pvt")
+                self.assertEqual(trajectory.joint_names, list(torso.LEG_JOINTS))
+                previous = actual
+                for point in trajectory.points:
+                    joints = tuple(command.position for command in point.joint_command_vec)
+                    self.assertEqual((joints[0], *joints[2:]), (actual[0], *actual[2:]))
+                    delta = joints[1] - previous[1]
+                    self.assertLessEqual(abs(delta), 0.02 * 0.008 + 1e-12)
+                    self.assertLessEqual(delta * rate, 0.0)
+                    previous = joints
+                self.assertAlmostEqual(previous[1] - actual[1], -rate * torso.TRAVEL_SECONDS)
+                self.robot.joints["leg_joint2"] -= math.copysign(0.0005, rate)
+                self.robot.joints["leg_joint5"] += 0.001
+                if rate > 0:
+                    driver.lean(0.0, lambda: None, lower=True)
+                else:
+                    driver.stop()
+                driver.stop()
+                hold, = self.calls("leg_hold")
+                group = hold.target_group_trajectory_map["leg"]
+                self.assertEqual(group.joint_names, list(torso.LEG_JOINTS))
+                self.assertEqual(group.target_config.target_priority, 1)
+                self.assertEqual(tuple(joint.position for joint in group.group_commands[0].joint_commands),
+                                 tuple(self.robot.joints[name] for name in torso.LEG_JOINTS))
+                self.assertEqual(self.calls("switch"), [torso.PVT_CONTROLLER])
+
+    def test_lower_lean_intersects_pitch_curve_and_physical_limits(self):
+        """厂家曲线之外只准回退，正向命令也不能穿越硬限或总俯仰余量。"""
+        neutral = (0.37, 1.11, 0.74, -0.2, 0.01)
+        pitch_limit = torso.LEAN_PITCH_RAD - torso.LEAN_MARGIN_RAD
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                angles = (neutral[0], neutral[1] - sign * 0.041, *neutral[2:])
+                self.assertEqual(torso.lean_goal(angles, 0.0, 0.0, sign * 0.02, lower=True), angles)
+                restored = torso.lean_goal(angles, sign * pitch_limit, 0.0, -sign * 0.02, lower=True)
+                self.assertGreater(sign * (restored[1] - angles[1]), 0.0)
+                self.assertEqual(torso.lean_goal(neutral, sign * pitch_limit, 0.0, sign * 0.02,
+                                                 lower=True), neutral)
+                boundary = (neutral[0], neutral[1] - sign * 0.0399, *neutral[2:])
+                clipped = torso.lean_goal(boundary, 0.0, 0.0, sign * 0.02, lower=True)
+                self.assertAlmostEqual(clipped[1] - 3 * neutral[0], -sign * 0.04)
+        mechanical_limit = (0.0, 0.0001, *neutral[2:])
+        self.assertEqual(torso.lean_goal(mechanical_limit, 0.0, 0.0, 0.02, lower=True)[1], 0.0)
+        self.assertEqual(torso.lean_goal(neutral, 0.0, torso.LEAN_ROLL_RAD, 0.02, lower=True), neutral)
+
+    def test_upper_angle_cannot_accumulate_past_curve_while_other_axis_offsets_pitch(self):
+        """即使总俯仰被下轴抵消，上轴偏移也只能在自身软限内或向内回退。"""
+        limit = torso.LEAN_PITCH_RAD - torso.LEAN_MARGIN_RAD + torso.HEIGHT_CURVE_TOLERANCE_RAD
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                angles = (0.37, 1.11 + sign * 0.04, 0.74 + sign * (limit + 0.001), -0.2, 0.01)
+                self.assertEqual(torso.lean_goal(angles, 0.0, 0.0, sign * 0.04), angles)
+                restored = torso.lean_goal(angles, 0.0, 0.0, -sign * 0.04)
+                self.assertLess(sign * (restored[2] - angles[2]), 0.0)
+                self.assertEqual(restored[:2] + restored[3:], angles[:2] + angles[3:])
+
+    def test_lower_to_upper_handover_holds_then_resumes_from_new_measurement(self):
+        """换轴先撤上一有限段，再由新鲜五轴快照发新的单轴段。"""
+        driver = self.controller()
+        driver.lean(0.02, lambda: None, lower=True)
+        self.now += 25_000_000
+        self.robot.joints["leg_joint2"] -= 0.0005
+        driver.lean(0.04, lambda: None)
+        self.assertEqual(len(self.calls("leg_pvt")), 1)
+        self.assertEqual(len(self.calls("leg_hold")), 1)
+        self.now += 50_000_000
+        driver.lean(0.04, lambda: None)
+        self.assertEqual([op for op, *_ in self.robot.calls if op in ("leg_pvt", "leg_hold")],
+                         ["leg_pvt", "leg_hold", "leg_pvt"])
+        end = self.calls("leg_pvt")[-1].points[-1].joint_command_vec
+        self.assertEqual(end[1].position, self.robot.joints["leg_joint2"])
+        self.assertGreater(end[2].position, self.robot.joints["leg_joint3"])
+        self.assertEqual(self.calls("switch"), [torso.PVT_CONTROLLER])
+
     def test_live_zero_then_lean_returns_measured_hold_on_each_revocation(self):
         """松肩、取消帧或套接字 EOF 都覆盖有限尾段，保持实测而非原目标。"""
         for stop in ("zero", "cancel", "eof", "watchdog"):
