@@ -783,6 +783,36 @@ class IkPvtBackendTest(unittest.TestCase):
             self.driver.drive(cmd, lambda: None)
         self.assertEqual(self.robot.writes, [])
 
+    def test_tiny_fk_reversal_within_seed_and_model_noise_is_only_dropped(self):
+        """A sub-micrometer solver wobble must not lock the session's steering epoch."""
+        rate = 0.000227
+        self.planner.result_override = {"left_arm": [0.000002] * 7}
+        self.planner.fk_offset = (-rate * 0.0648 - 0.0000005, 0, 0, 0, 0, 0, 0)
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                               linear=(rate, 0.0, 0.0))
+        self.driver.drive(cmd, lambda: None)
+        self.assertEqual(self.robot.writes, [])
+        self.planner.result_override = None
+        self.planner.fk_offset = (0, 0, 0, 0, 0, 0, 0)
+        self.now = arms.ARM_UPDATE_NS
+        self.move(protocol.ARM_LEFT)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+
+    def test_native_zero_solution_does_not_replace_or_extend_a_running_segment(self):
+        """A smaller same-direction frame leaves an already submitted segment's finite tail."""
+        self.move(protocol.ARM_LEFT)
+        scope = self.backend._trajectories[protocol.ARM_LEFT]
+        submitted = scope._segment
+        self.robot.execution_status = ["running"]
+        self.planner.result_override = {"left_arm": [0.0] * 7}
+        self.now = 50_000_000
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                               linear=(0.000227, 0.0, 0.0))
+        self.driver.drive(cmd, lambda: None)
+        self.assertIs(scope._segment, submitted)
+        self.driver.stop()
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory", "pose"])
+
     def test_fine_multi_axis_fk_rotation_retimes_using_shortest_angle(self):
         """The fine rate limit applies to the requested local rotation vector's total norm."""
         half_error = math.sin(math.radians(0.05) / 2) / math.sqrt(2.0)

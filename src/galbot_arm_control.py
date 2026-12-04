@@ -5,8 +5,9 @@ import os
 import time
 from typing import NamedTuple
 
-from galbot_joint_trajectory import (MAX_POINT_COUNT, POINT_COUNT, POINT_SPACING_S, CheckedPath,
-                                     ScopedJointTrajectory, TRAVEL_SECONDS, joint_positions)
+from galbot_joint_trajectory import (MAX_POINT_COUNT, MIN_PROGRESS_RAD, POINT_COUNT,
+                                     POINT_SPACING_S, CheckedPath, ScopedJointTrajectory,
+                                     TRAVEL_SECONDS, joint_positions)
 from galbot_teleop_protocol import ARM_LEFT, ARM_NONE, ARM_RIGHT
 from galbot_torso_control import fresh_feedback
 
@@ -226,6 +227,13 @@ def _tcp_intent_error(before, after, rates):
         elif math.hypot(*change) > inactive + 1e-9:
             return "手臂未请求的末端分量发生漂移"
     return None
+
+
+def _unresolved_ik_step(seed, joints, origin, target):
+    """Recognize native quantization only when both the joint and full TCP changes are tiny."""
+    return (all(abs(new - old) <= MIN_PROGRESS_RAD for old, new in zip(seed, joints)) and
+            all(math.hypot(*change) <= noise for change, noise in
+                zip(_tcp_delta(origin, target), WAYPOINT_DIRECTION_NOISE)))
 
 
 def _rate_ratio(before, after, rates, duration):
@@ -491,10 +499,13 @@ class IkPvtBackend:
         target_pose = pose_target(model_origin, linear, angular)
         joints, candidate_pose = self._plan(arm, current, target_pose, params, verify_current)
         rates = linear, angular
+        trajectory = self._trajectories[arm]
+        if _unresolved_ik_step(start, joints, model_origin, candidate_pose):
+            trajectory.defer(start, verify_current, start_failure=False)
+            return
         error = _tcp_intent_error(model_origin, candidate_pose, rates)
         if error:
             raise ArmPlanRejected(error)
-        trajectory = self._trajectories[arm]
         replacing = trajectory.replacing
         if replacing:
             path = self._verified_path(arm, current, model_origin, joints, candidate_pose, params,
@@ -519,6 +530,9 @@ class IkPvtBackend:
             if latest.whole_body != current.whole_body:
                 target_pose = pose_target(latest_model, linear, angular)
                 joints, candidate_pose = self._plan(arm, latest, target_pose, params, verify_current)
+                if _unresolved_ik_step(measured, joints, latest_model, candidate_pose):
+                    trajectory.defer(measured, verify_current, start_failure=False)
+                    return
             if _tcp_intent_error(latest_model, candidate_pose, rates):
                 _defer_arm_path(trajectory, measured, verify_current)
                 return
