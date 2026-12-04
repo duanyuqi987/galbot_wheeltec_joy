@@ -618,7 +618,13 @@ class BridgeTest(unittest.TestCase):
         sdk = fake_sdk(planner)
         sdk.GalbotRobot = SimpleNamespace(get_instance=lambda _: robot)
         original = robot.pose
-        robot.switch_hook = lambda: setattr(robot, "pose", (original[0] - 0.000037, *original[1:]))
+
+        def drift():
+            """Change both independent feedback sources during the first controller acquisition."""
+            robot.pose = (original[0] - 0.000037, *original[1:])
+            robot.joint_hook = lambda name: -0.000571 if name.startswith("left_arm") else 0.0
+
+        robot.switch_hook = drift
         now = [1_000_000_000]
         fine = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
                                 linear=(0.005, 0, 0))
