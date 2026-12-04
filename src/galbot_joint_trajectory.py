@@ -285,6 +285,11 @@ class ScopedJointTrajectory:
         """Expose whether this command may prepare a moving entry rather than a start ramp."""
         return self._permission == "replace"
 
+    def defer(self, verify_current):
+        """Release this frame's submission permission without extending a prior segment."""
+        self._permission = None
+        verify_current()
+
     def _running(self, verify_current):
         """Verify the current source around an exact-group native status read."""
         verify_current()

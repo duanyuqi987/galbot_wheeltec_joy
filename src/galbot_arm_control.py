@@ -5,8 +5,9 @@ import os
 import time
 from typing import NamedTuple
 
-from galbot_joint_trajectory import (MAX_POINT_COUNT, POINT_COUNT, POINT_SPACING_S, CheckedPath,
-                                     ScopedJointTrajectory, TRAVEL_SECONDS, joint_positions)
+from galbot_joint_trajectory import (MAX_POINT_COUNT, MIN_PROGRESS_RAD, POINT_COUNT,
+                                     POINT_SPACING_S, CheckedPath, ScopedJointTrajectory,
+                                     TRAVEL_SECONDS, joint_positions)
 from galbot_teleop_protocol import ARM_LEFT, ARM_NONE, ARM_RIGHT
 from galbot_torso_control import fresh_feedback
 
@@ -210,13 +211,16 @@ def _verify_tcp_intent(before, after, rates):
             raise ArmPlanRejected("手臂未请求的末端分量发生漂移")
 
 
-def _rate_ratio(before, after, rates, duration):
+def _rate_ratio(before, after, rates, duration, *, noise=(0.0, 0.0)):
     """Compare actual model displacement and angle to the live request's timed budgets."""
     inactive = (INACTIVE_TRANSLATION_M, INACTIVE_ROTATION_RAD)
     result = 0.0
-    for change, request, tolerance in zip(_tcp_delta(before, after), rates, inactive):
+    for change, request, tolerance, floor in zip(_tcp_delta(before, after), rates, inactive, noise):
+        distance = math.hypot(*change)
+        if distance <= floor:
+            continue
         speed = math.hypot(*request) or tolerance / TRAVEL_SECONDS
-        result = max(result, math.hypot(*change) / (speed * duration))
+        result = max(result, distance / (speed * duration))
     return result
 
 
@@ -227,6 +231,23 @@ def _opposes_waypoint_request(before, after, rates):
         if forward < -noise * math.hypot(*request):
             return True
     return False
+
+
+def _safe_first_waypoint(path, measured, latest_pose, rates):
+    """Treat entry at rest as one 8 ms step from fresh feedback, including every joint."""
+    first_pose = path.poses[0]
+    if (_opposes_waypoint_request(latest_pose, first_pose, rates) or
+            _rate_ratio(latest_pose, first_pose, rates, POINT_SPACING_S,
+                        noise=WAYPOINT_DIRECTION_NOISE) > 1.0 + 1e-8):
+        return False
+    for axis, actual in zip(zip(*path.positions), measured):
+        delta = axis[0] - actual
+        if abs(delta) <= MIN_PROGRESS_RAD:
+            continue
+        peak = max(abs(right - left) for left, right in zip(axis, axis[1:]))
+        if delta * (axis[-1] - axis[0]) <= 0.0 or abs(delta) > peak + MIN_PROGRESS_RAD:
+            return False
+    return True
 
 
 def _timed_count(count, ratio):
@@ -463,6 +484,9 @@ class IkPvtBackend:
         measured, latest_pose = self._check_latest_start(
             arm, current, joints, candidate_pose, verify_current
         )
+        if not trajectory.replacing and not _safe_first_waypoint(path, measured, latest_pose, rates):
+            trajectory.defer(verify_current)
+            return
         _verify_tcp_intent(latest_pose, candidate_pose, rates)
         for point in path.poses:
             verify_actual_pose_step(point, latest_pose)

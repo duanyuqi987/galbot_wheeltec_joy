@@ -812,6 +812,72 @@ class IkPvtBackendTest(unittest.TestCase):
             self.move(protocol.ARM_LEFT)
         self.assertEqual(self.robot.writes, [("switch", "left_arm_pvt_ctrl")])
 
+    def test_first_checked_point_cannot_pull_back_after_controller_switch(self):
+        """A permissible feedback drift can still make the first 8 ms command unsafe."""
+        original = self.robot.pose
+
+        def drift():
+            """Simulate a forward change within both existing hard start-drift limits."""
+            self.robot.joint_hook = lambda name: 0.0028 if name.startswith("left_arm") else 0.0
+            self.robot.pose = (original[0] + 0.00056, *original[1:])
+
+        self.robot.switch_hook = drift
+        self.move(protocol.ARM_LEFT)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch"])
+        scope = self.backend._trajectories[protocol.ARM_LEFT]
+        self.assertIsNone(scope._progress_anchor)
+        self.now += arms.ARM_UPDATE_NS
+        self.move(protocol.ARM_LEFT)
+        _, path = self.robot.writes[-1]
+        self.assertEqual(path.points[0].joint_command_vec[0].position, 0.0028)
+
+    def test_completed_restart_cannot_pull_back_after_fresh_planning(self):
+        """A completed segment does not authorize an unsafe first point on the next segment."""
+        self.move(protocol.ARM_RIGHT)
+        completed = self.robot.writes[-1][1]
+        final = tuple(joint.position for joint in completed.points[-1].joint_command_vec)
+        reached = tuple(self.planner.pose_from(final))
+        self.robot.joint_hook = lambda name: 0.005 if name.startswith("right_arm") else 0.0
+        self.robot.pose = reached
+
+        def drift():
+            """Advance again during the read-only plan, after it latched its old origin."""
+            self.robot.joint_hook = lambda name: 0.0078 if name.startswith("right_arm") else 0.0
+            self.robot.pose = (reached[0] + 0.00056, *reached[1:])
+
+        self.now += motion.TRAJECTORY_NS
+        self.planner.collision_hook = drift
+        self.move(protocol.ARM_RIGHT)
+        self.assertIs(self.robot.writes[-1][1], completed)
+        self.planner.collision_hook = lambda: None
+        self.now += arms.ARM_UPDATE_NS
+        self.move(protocol.ARM_RIGHT)
+        self.assertEqual(self.robot.writes[-1][1].points[0].joint_command_vec[0].position, 0.0078)
+
+    def test_first_waypoint_allows_feedback_noise_but_checks_each_joint(self):
+        """A static TCP cannot hide an unsafe joint correction and small jitter is benign."""
+        original = self.robot.pose
+
+        def drift():
+            """Move just one joint in the fake feedback without a corresponding TCP change."""
+            self.robot.joint_hook = lambda name: 0.0028 if name == "left_arm_joint3" else 0.0
+
+        self.robot.switch_hook = drift
+        self.move(protocol.ARM_LEFT)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch"])
+        self.driver.stop()
+        self.robot.joint_hook = lambda _: 0.0
+        self.robot.pose = original
+
+        def noise():
+            """Inject a sub-micrometer TCP shift and ten microradians during planning."""
+            self.robot.joint_hook = lambda name: 0.00001 if name.startswith("left_arm") else 0.0
+            self.robot.pose = (original[0] + 0.0000005, *original[1:])
+
+        self.planner.collision_hook = noise
+        self.move(protocol.ARM_LEFT)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "pose", "trajectory"])
+
     def test_fallback_retries_only_the_failed_operations_and_preserves_original_error(self):
         """Attempt stop and CLEAR independently, then retry only their unfinished subset."""
         for failed in (("stop",), ("clear",), ("stop", "clear")):
