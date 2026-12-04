@@ -243,14 +243,20 @@ def queued_packets(connection, capacity):
         connection.settimeout(WATCHDOG_PERIOD)
 
 
-def _replayed_scoped_motion(command, sample_ns, live, dispatched_ns):
-    """Treat duplicate or older nonzero scoped samples as revocation, including in a batch."""
-    return (live and command.mode != MODE_BASE and command.moving and
-            dispatched_ns is not None and sample_ns <= dispatched_ns)
+def _scoped_sample_order(command, sample_ns, live, dispatched):
+    """Ignore an identical retransmission and distinguish older or conflicting motion."""
+    if not live or command.mode == MODE_BASE or not command.moving or dispatched is None:
+        return None
+    previous_ns, previous = dispatched
+    if sample_ns == previous_ns and command == previous:
+        return "repeat"
+    if sample_ns <= previous_ns:
+        return "revoke"
+    return None
 
 
 def newest_command(connection, first_packet, ready_ns, previous=None, buffered=(), active=None,
-                   *, validate_command=None, dispatched_ns=None):
+                   *, validate_command=None, dispatched=None):
     """Coalesce ready packets and report a latched stop against an accepted arm or head vector."""
     batch = PacketBatch(previous, active)
     packets = [first_packet, *buffered]
@@ -263,14 +269,17 @@ def newest_command(connection, first_packet, ready_ns, previous=None, buffered=(
         if validate_command is not None:
             validate_command(command)
         if not live or sample_ns >= ready_ns:
+            order = _scoped_sample_order(command, sample_ns, live, dispatched)
+            if order == "repeat":
+                continue
             batch.add(sample_ns, command, live)
-            if _replayed_scoped_motion(command, sample_ns, live, dispatched_ns):
+            if order == "revoke":
                 batch.cancel = True
     latest = batch.result()
     return (*latest, batch.scope_revoked) if latest is not None else None
 
 
-def check_scoped_queue(connection, buffered, scan, ready_ns, validate_command, dispatched_ns):
+def check_scoped_queue(connection, buffered, scan, ready_ns, validate_command, dispatched):
     """Preserve pending packet order and refuse to finish work revoked by any later packet."""
     packets = queued_packets(connection, COMMAND_BATCH_LIMIT - len(buffered))
     buffered.extend(packets)
@@ -281,7 +290,10 @@ def check_scoped_queue(connection, buffered, scan, ready_ns, validate_command, d
         validate_command(command)
         if live and sample_ns < ready_ns:
             continue
-        if _replayed_scoped_motion(command, sample_ns, live, dispatched_ns):
+        order = _scoped_sample_order(command, sample_ns, live, dispatched)
+        if order == "repeat":
+            continue
+        if order == "revoke":
             raise ScopedCommandInterrupted()
         scan.add(sample_ns, command, live)
     if scan.scope_revoked:
@@ -297,7 +309,7 @@ def apply_current_motion(session, connection, command, sample_ns, ready_ns, buff
     scan.add(sample_ns, command, True)
     return session.apply(
         command, sample_ns, lambda: check_scoped_queue(
-            connection, buffered, scan, ready_ns, validate_command, sample_ns,
+            connection, buffered, scan, ready_ns, validate_command, (sample_ns, command),
         ),
     )
 
@@ -308,7 +320,7 @@ def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=
     gate = CommandGate()
     last_received_ns = None
     last_motion_ns = None
-    last_scoped_sample_ns = None
+    last_scoped_sample = None
     rejected_arm_epoch = None
     buffered = []
     blocked_body = ()
@@ -336,7 +348,7 @@ def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=
                 return
             latest = newest_command(connection, packet, ready_ns, gate.last, remaining,
                                     session.accepted_scoped, validate_command=validate_command,
-                                    dispatched_ns=last_scoped_sample_ns)
+                                    dispatched=last_scoped_sample)
             suppress_motion, skip_buffered_motion = skip_buffered_motion, False
             now_ns = clock()
             check_sdk_watchdog(session, last_received_ns, last_motion_ns, now_ns)
@@ -377,7 +389,7 @@ def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=
             last_motion_ns = sample_ns if command.moving else None
             if command.moving:
                 if command.mode != MODE_BASE:
-                    last_scoped_sample_ns = sample_ns
+                    last_scoped_sample = (sample_ns, command)
                 try:
                     if apply_body is not None and command.mode == MODE_BASE:
                         blocked_body = apply_body(connection, command, sample_ns, ready_ns, buffered)

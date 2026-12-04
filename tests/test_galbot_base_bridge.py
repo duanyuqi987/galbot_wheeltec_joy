@@ -654,8 +654,8 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(routed.count(protocol.ARM_LEFT), 2)
         self.assertIn(("velocity", [0.05, 0, 0], [0, 0, 0], 0.0), fake.calls)
 
-    def test_replayed_arm_frame_cancels_a_later_motion_in_the_same_ipc_batch(self):
-        """A duplicate nonzero sample forces a hold before a genuinely neutral frame can rearm."""
+    def test_conflicting_arm_frame_cancels_a_later_motion_in_the_same_ipc_batch(self):
+        """A changed command on the same timestamp forces a hold until a genuine neutral."""
         fake = FakeRobot()
         writes = []
         now = [1_000_000]
@@ -690,7 +690,9 @@ class BridgeTest(unittest.TestCase):
             yield protocol.pack(original, move)
             now[0] += 50_000_000
             connection.pending.append(protocol.pack(now[0], move))
-            yield protocol.pack(original, move)
+            conflicting = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                                           linear=(0.015, 0, 0))
+            yield protocol.pack(original, conflicting)
             now[0] += 50_000_000
             yield protocol.pack(now[0], move)
             yield protocol.pack(now[0], move.stopped())
@@ -702,6 +704,58 @@ class BridgeTest(unittest.TestCase):
         session = bridge.SdkSession(fake.sdk, clock=lambda: now[0], arm_factory=lambda *_: Arms())
         bridge.serve_sdk(connection, session, lambda: now[0])
         self.assertEqual(writes, ["move", "hold", "move", "hold"])
+
+    def test_identical_ros_scoped_repeats_neither_revoke_nor_extend_watchdogs(self):
+        """ROS retransmits a Joy sample; only a new original stamp reaches the arm."""
+        fake = FakeRobot()
+        now = [1_000_000]
+        writes = []
+        moving = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                                  linear=(0.01, 0, 0))
+
+        class Arms:
+            """Record command and hold boundaries without connecting a robot."""
+
+            def __init__(self):
+                """Begin without an active native target."""
+                self.active = False
+
+            def prepare(self):
+                """Keep initialization read-only."""
+
+            def drive(self, command, verify_current):
+                """Verify pending packets and record each accepted nonzero frame."""
+                if not writes:
+                    connection.pending.append(protocol.pack(now[0], command))
+                verify_current()
+                self.active = command.moving
+                writes.append(("move", now[0]))
+
+            def stop(self):
+                """Hold only when a routed command had previously taken ownership."""
+                if self.active:
+                    writes.append(("hold", now[0]))
+                self.active = False
+
+        def frames():
+            """Repeat one ROS stamp in the pending batch and again while holding the joystick."""
+            yield protocol.pack(now[0], moving.stopped())
+            first = protocol.pack(now[0], moving)
+            yield first
+            now[0] += 50_000_000
+            yield first
+            second = protocol.pack(now[0], moving)
+            yield second
+            for _ in range(6):
+                now[0] += 50_000_000
+                yield second
+
+        connection = QueuedConnection(frames())
+        session = bridge.SdkSession(fake.sdk, clock=lambda: now[0], arm_factory=lambda *_: Arms())
+        with self.assertRaisesRegex(RuntimeError, "输入超时"):
+            bridge.serve_sdk(connection, session, lambda: now[0])
+        self.assertEqual(writes, [("move", 1_000_000), ("move", 51_000_000),
+                                  ("hold", 351_000_000)])
 
     def test_idle_no_usb_cancels_without_rearming_or_restarting_transport(self):
         """取消心跳多次跨过 300 ms 仍待命，只有新鲜真零授权后才运动。"""
