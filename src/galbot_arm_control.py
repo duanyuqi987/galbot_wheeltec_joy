@@ -5,17 +5,17 @@ import os
 import time
 from typing import NamedTuple
 
-from galbot_joint_trajectory import ScopedJointTrajectory
+from galbot_joint_trajectory import ScopedJointTrajectory, TRAVEL_SECONDS
 from galbot_teleop_protocol import ARM_LEFT, ARM_NONE, ARM_RIGHT
 from galbot_torso_control import fresh_feedback
 
 
-POSE_STEP_SECONDS = 0.10
+POSE_STEP_SECONDS = TRAVEL_SECONDS
 # Leave room for the IK solution's tracking error below the actual step ceiling.
 POSE_REQUEST_FRACTION = 0.90
 MAX_POSE_DELTA = 0.002
 MAX_ROTATION_DELTA = math.radians(0.5)
-ARM_UPDATE_NS = 50_000_000
+ARM_UPDATE_NS = 40_000_000
 GRIPPER_STEP_SECONDS = 0.25
 GRIPPER_UPDATE_NS = 250_000_000
 FEEDBACK_TIMEOUT_MS = 30
@@ -339,8 +339,8 @@ class IkPvtBackend:
             trajectory.acquire(verify_current)
             self._active = arm
             verify_current()
-        self._check_latest_start(arm, current, joints, candidate_pose, verify_current)
-        trajectory.send(current.whole_body[ARM_SLICES[arm]], joints, verify_current)
+        measured = self._check_latest_start(arm, current, joints, candidate_pose, verify_current)
+        trajectory.send(current.whole_body[ARM_SLICES[arm]], joints, verify_current, measured=measured)
 
     def _check_latest_start(self, arm, current, joints, candidate_pose, verify_current):
         """Fail before submission if the collision-checked origin has drifted too far."""
@@ -358,6 +358,7 @@ class IkPvtBackend:
         if any(abs(goal - actual) > MAX_JOINT_STEP_RAD
                for goal, actual in zip(joints, latest[arm_slice])):
             raise ArmPlanRejected("手臂目标与最新实测关节的偏差超过单步范围")
+        return latest[arm_slice]
 
     def _selected_joints(self, arm):
         """Read freshly measured positions for the exact arm allowed to receive a hold."""
@@ -472,10 +473,11 @@ class ArmController:
         """Read fresh pose and joint state, then send just one small owned target."""
         if self._pose_arm not in (ARM_NONE, command.arm):
             raise RuntimeError("切换手臂前必须撤销上一个末端目标")
+        started_ns = self._clock()
         if not self._backend.ready(command.arm, verify_current):
             return
         current = self._backend.read_pose(command.arm, verify_current)
-        self._next_pose_ns = self._clock() + ARM_UPDATE_NS
+        self._next_pose_ns = started_ns + ARM_UPDATE_NS
         verify_current()
         self._pose_arm = command.arm
         self._backend.send_pose(

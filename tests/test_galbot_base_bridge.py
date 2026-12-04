@@ -634,26 +634,74 @@ class BridgeTest(unittest.TestCase):
                                 linear=(0.01, 0, 0))
         enabled_zero = protocol.Command(2, protocol.MODE_ARM, protocol.ARM_LEFT, True)
         body_move = protocol.Command(3, enabled=True, body=(0.05, 0, 0, 0))
-        packets = [
-            protocol.pack(sample, left.stopped()),
-            protocol.pack(sample, left),
-            protocol.pack(sample, enabled_zero),
-            protocol.pack(sample, left),
-            protocol.pack(0, left.stopped(), False),
-            protocol.pack(sample, left),
-            protocol.pack(sample, left.stopped()),
-            protocol.pack(sample, left),
-            protocol.pack(sample, body_move.stopped()),
-            protocol.pack(sample, body_move),
-            b"",
-        ]
-        session = bridge.SdkSession(fake.sdk, clock=lambda: sample, arm_factory=lambda *_: Arms())
-        connection = FakeConnection(packets)
-        bridge.serve_sdk(connection, session, lambda: sample)
+        now = [sample]
+
+        def packets():
+            """Give each successful source observation a distinct timestamp within its epoch."""
+            commands = (left.stopped(), left, enabled_zero, left, None, left, left.stopped(),
+                        left, body_move.stopped(), body_move)
+            for offset, command in enumerate(commands):
+                now[0] = sample + offset
+                yield (protocol.pack(0, left.stopped(), False) if command is None
+                       else protocol.pack(now[0], command))
+            yield b""
+
+        session = bridge.SdkSession(fake.sdk, clock=lambda: now[0], arm_factory=lambda *_: Arms())
+        connection = FakeConnection(packets())
+        bridge.serve_sdk(connection, session, lambda: now[0])
         self.assertEqual(connection.sent, [bridge.SDK_READY])
         self.assertEqual(routed[0], "prepare")
         self.assertEqual(routed.count(protocol.ARM_LEFT), 2)
         self.assertIn(("velocity", [0.05, 0, 0], [0, 0, 0], 0.0), fake.calls)
+
+    def test_replayed_arm_frame_cancels_a_later_motion_in_the_same_ipc_batch(self):
+        """A duplicate nonzero sample forces a hold before a genuinely neutral frame can rearm."""
+        fake = FakeRobot()
+        writes = []
+        now = [1_000_000]
+        move = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True, linear=(0.01, 0, 0))
+
+        class Arms:
+            """Track which authorized updates reach the fake arm and when it holds."""
+
+            def __init__(self):
+                """Start with no arm motion in flight."""
+                self.moving = False
+
+            def prepare(self):
+                """Leave startup read-only."""
+
+            def drive(self, command, verify_current):
+                """Record a write only after the worker's pending-queue check."""
+                verify_current()
+                self.moving = command.moving
+                writes.append("move")
+
+            def stop(self):
+                """Record a hold once for each interval of motion."""
+                if self.moving:
+                    writes.append("hold")
+                self.moving = False
+
+        def frames():
+            """Yield a replay in the same batch ahead of fresh motion, then a genuine release."""
+            yield protocol.pack(now[0], move.stopped())
+            original = now[0]
+            yield protocol.pack(original, move)
+            now[0] += 50_000_000
+            connection.pending.append(protocol.pack(now[0], move))
+            yield protocol.pack(original, move)
+            now[0] += 50_000_000
+            yield protocol.pack(now[0], move)
+            yield protocol.pack(now[0], move.stopped())
+            now[0] += 50_000_000
+            yield protocol.pack(now[0], move)
+            yield b""
+
+        connection = QueuedConnection(frames())
+        session = bridge.SdkSession(fake.sdk, clock=lambda: now[0], arm_factory=lambda *_: Arms())
+        bridge.serve_sdk(connection, session, lambda: now[0])
+        self.assertEqual(writes, ["move", "hold", "move", "hold"])
 
     def test_idle_no_usb_cancels_without_rearming_or_restarting_transport(self):
         """取消心跳多次跨过 300 ms 仍待命，只有新鲜真零授权后才运动。"""
@@ -762,7 +810,7 @@ class BridgeTest(unittest.TestCase):
 
     def exercise_arm_socket(self, command, updates, *, owned=False, recover=None,
                             delay_ms=20, inject_at="plan", expected_error=None,
-                            capture_close=False):
+                            capture_close=False, followed=False):
         """Inject real sequenced packets during an operation or before the next batch read."""
         from test_galbot_arm_control import NativeArmRobot, NativePlanner, fake_sdk
 
@@ -836,6 +884,8 @@ class BridgeTest(unittest.TestCase):
             if owned and not first_grip.is_set():
                 return
             now[0] += delay_ms * 1_000_000
+            if followed:
+                robot.position = 0.001
             for update, live in updates:
                 sender.sendall(protocol.pack(now[0] if live else 0, update, live))
             updates_sent.set()
@@ -1049,7 +1099,7 @@ class BridgeTest(unittest.TestCase):
         compatible = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
                                       linear=(0.002, 0.003, 0), gripper=-0.005)
         writes = self.exercise_arm_socket(active, [(compatible, True)], inject_at="batch",
-                                          owned=True, delay_ms=220)
+                                          owned=True, delay_ms=220, followed=True)
         self.assertEqual([op for op, *_ in writes], ["switch", "trajectory", "grip", "trajectory"])
 
 

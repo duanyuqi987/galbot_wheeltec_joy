@@ -1,12 +1,23 @@
 """Sample one validated joint segment and manage only its native SDK group."""
 
 import math
+from typing import NamedTuple, Optional
 
 
+POINT_SPACING_NS = 8_000_000
 POINT_SPACING_S = 0.008
-POINT_COUNT = 25
-TRAJECTORY_NS = 200_000_000
+POINT_COUNT = 13
+TRAJECTORY_NS = POINT_COUNT * POINT_SPACING_NS
+# A 50 ms input period leaves about 34–43 ms after measured native planning latency.
+REFRESH_NS = 32_000_000
+REFRESH_CUTOFF_NS = 88_000_000
 STATUS_GRACE_NS = 150_000_000
+PROGRESS_DEADLINE_NS = 300_000_000
+MAX_SPLICE_LEAD_RAD = 0.003
+MIN_PROGRESS_RAD = 0.00002
+RAMP_FRACTION = 0.25
+# At zero entry velocity the two ramps jointly remove one quarter of the travel time.
+TRAVEL_SECONDS = (POINT_COUNT - 1) * POINT_SPACING_S * (1.0 - RAMP_FRACTION)
 # Match the native set_joint_commands_batch encoder when overriding its queued targets.
 BATCH_TARGET_PRIORITY = 1
 
@@ -17,35 +28,116 @@ def _check_positions(names, positions):
         raise ValueError("关节轨迹的关节数或位置无效")
 
 
-def _sample_commands(sdk, start, goal, index):
-    """Evaluate the quintic profile along the checked line, with zero endpoint velocities."""
-    unit = index / (POINT_COUNT - 1)
-    progress = unit**3 * (10.0 + unit * (-15.0 + 6.0 * unit))
-    rate = 30.0 * unit**2 * (1.0 - unit)**2 / ((POINT_COUNT - 1) * POINT_SPACING_S)
+def _ramp_area(unit):
+    """Integrate cubic smoothstep speed between normalized ramp times zero and one."""
+    return unit**3 * (1.0 - 0.5 * unit)
+
+
+def _progress(elapsed_ns, entry):
+    """Evaluate a normalized speed ramp, cruise, and finite terminal deceleration."""
+    if entry is None:
+        elapsed_ns -= POINT_SPACING_NS
+        duration = TRAJECTORY_NS - POINT_SPACING_NS
+        entry = 0.0
+    else:
+        duration = TRAJECTORY_NS
+    unit = max(0.0, min(1.0, elapsed_ns / duration))
+    ramp = RAMP_FRACTION
+    distance = 1.0 - ramp + entry * ramp * 0.5
+    if unit < ramp:
+        return (entry * unit + (1.0 - entry) * ramp * _ramp_area(unit / ramp)) / distance
+    if unit <= 1.0 - ramp:
+        return (unit - ramp * (1.0 - entry) * 0.5) / distance
+    return 1.0 - ramp * _ramp_area((1.0 - unit) / ramp) / distance
+
+
+def _positions_at(start, goal, elapsed_ns, offset, entry):
+    """Evaluate only points on the validated line, optionally skipping a safe prefix."""
+    progress = offset + (1.0 - offset) * _progress(elapsed_ns, entry)
+    if progress >= 1.0:
+        return goal
+    return tuple(origin + (target - origin) * progress for origin, target in zip(start, goal))
+
+
+def _sample_commands(sdk, positions):
+    """Encode the sampled position; the native standard-joint path consumes positions."""
     commands = []
-    for origin, target in zip(start, goal):
+    for position in positions:
         joint = sdk.JointCommand()
-        joint.position = float(target if index == POINT_COUNT - 1 else
-                               origin + (target - origin) * progress)
-        joint.velocity = float((target - origin) * rate)
+        joint.position = float(position)
+        joint.velocity = 0.0
         commands.append(joint)
     return commands
 
 
-def joint_trajectory(sdk, names, start, goal):
-    """Build 25 native 8 ms points for explicit joints, with no SDK group expansion."""
+def joint_trajectory(sdk, names, start, goal, *, offset=0.0, entry=None):
+    """Build a short finite line sampled every 8 ms for only the explicit joints."""
     _check_positions(names, start)
     _check_positions(names, goal)
     trajectory = sdk.Trajectory()
     trajectory.joint_names = list(names)
     points = []
-    for index in range(POINT_COUNT):
+    for index in range(1, POINT_COUNT + 1):
         point = sdk.TrajectoryPoint()
-        point.time_from_start_second = (index + 1) * POINT_SPACING_S
-        point.joint_command_vec = _sample_commands(sdk, start, goal, index)
+        point.time_from_start_second = index * POINT_SPACING_S
+        positions = _positions_at(start, goal, index * POINT_SPACING_NS, offset, entry)
+        point.joint_command_vec = _sample_commands(sdk, positions)
         points.append(point)
     trajectory.points = points
     return trajectory
+
+
+class _Segment(NamedTuple):
+    """Remember the submitted line and measured splice origin on the monotonic clock."""
+
+    sent_ns: int
+    start: tuple
+    goal: tuple
+    measured: tuple
+    offset: float
+    entry: Optional[float]
+
+
+def _difference(end, start):
+    """Return a joint-space displacement between two matching vectors."""
+    return tuple(target - origin for target, origin in zip(end, start))
+
+
+def _dot(first, second):
+    """Project one joint-space vector onto the other without normalization."""
+    return sum(value * step for value, step in zip(first, second))
+
+
+def _forward_progress(segment, baseline, measured):
+    """Detect advance along the previous checked path beyond a small noise allowance."""
+    direction = _difference(segment.goal, segment.start)
+    length = math.hypot(*direction)
+    forward = _dot(direction, _difference(measured, baseline))
+    return length > 0.0 and forward >= length * min(MIN_PROGRESS_RAD, length * 0.02)
+
+
+def _continuation(segment, start, goal, measured, elapsed_ns):
+    """Splice from forward recent feedback and the old reference within a bounded lead."""
+    direction = _difference(goal, start)
+    length_sq = _dot(direction, direction)
+    old_direction = _difference(segment.goal, segment.start)
+    alignment = _dot(direction, old_direction)
+    if length_sq == 0.0 or alignment <= 0.0:
+        return None
+    displacement = _difference(measured, segment.measured)
+    reference = _positions_at(segment.start, segment.goal, elapsed_ns, segment.offset, segment.entry)
+    current = _dot(direction, _difference(measured, start))
+    previous = _dot(direction, _difference(reference, start))
+    offset = max(0.0, current / length_sq, previous / length_sq)
+    if offset >= 1.0:
+        return None
+    splice = _positions_at(start, goal, 0, offset, 0.0)
+    if any(abs(next_angle - actual) > MAX_SPLICE_LEAD_RAD
+           for next_angle, actual in zip(splice, measured)):
+        return None
+    projected = _dot(direction, displacement)
+    slope = projected * TRAJECTORY_NS / (length_sq * (1.0 - offset) * elapsed_ns)
+    return offset, max(0.0, min(1.0, slope * (1.0 - RAMP_FRACTION)))
 
 
 def _group_target(sdk, group, trajectory):
@@ -90,19 +182,22 @@ def pvt_clear_target(sdk, group):
 
 
 class ScopedJointTrajectory:
-    """Submit one segment at a time and retain scoped cleanup after partial native failures."""
+    """Replace one finite live segment in its own controller and retain scoped cleanup."""
 
-    def __init__(self, robot, sdk, clock, group, controller, names):
-        """Bind a fixed scope and monotonic clock without contacting a controller."""
+    def __init__(self, robot, sdk, clock, group, controller, names, *, rate_limits=None):
+        """Bind one scope and any physical axis rate limits without contacting a controller."""
         self._robot = robot
         self._sdk = sdk
         self._clock = clock
         self._group = group
         self._controller = controller
         self._names = names
+        self._rate_limits = rate_limits
         self.owned = False
         self._held = False
-        self._submitted_ns = None
+        self._segment = None
+        self._permission = None
+        self._progress_anchor = None
         self._hold_failure = None
         self._pending_cleanup = set()
 
@@ -120,38 +215,98 @@ class ScopedJointTrajectory:
         self._held = False
 
     def ready(self, verify_current):
-        """Poll only this group's executor after the segment horizon without blocking."""
+        """Permit planning inside the replacement window or after scoped completion."""
+        self._permission = None
         if self._pending_cleanup:
             raise RuntimeError(f"{self._group} 轨迹故障清理未完成")
-        if self._submitted_ns is None:
+        if self._segment is None:
+            self._permission = "start"
             return True
-        end_ns = self._submitted_ns + TRAJECTORY_NS
-        if self._clock() < end_ns:
+        sent_ns = self._segment.sent_ns
+        if self._clock() - sent_ns < REFRESH_NS:
             return False
         verify_current()
         statuses = self._robot.check_trajectory_execution_status([self._group])
         verify_current()
         native = self._sdk.TrajectoryControlStatus
         if isinstance(statuses, (list, tuple)) and len(statuses) == 1:
+            age_ns = self._clock() - sent_ns
             if statuses[0] == native.COMPLETED:
-                self._submitted_ns = None
-                return True
+                if age_ns >= TRAJECTORY_NS:
+                    self._permission = "start"
+                    return True
+                return False
             if statuses[0] == native.RUNNING:
-                if self._clock() < end_ns + STATUS_GRACE_NS:
-                    return False
-                raise RuntimeError(f"{self._group} 关节轨迹执行超时")
+                if age_ns >= TRAJECTORY_NS + STATUS_GRACE_NS:
+                    raise RuntimeError(f"{self._group} 关节轨迹执行超时")
+                if age_ns < REFRESH_CUTOFF_NS:
+                    self._permission = "replace"
+                    return True
+                return False
         raise RuntimeError(f"{self._group} 关节轨迹执行状态异常 {statuses!r}")
 
-    def send(self, start, goal, verify_current):
-        """Submit a nonblocking segment with authorization checked on both SDK boundaries."""
-        if not self.owned or self._submitted_ns is not None or self._pending_cleanup:
+    def _track_progress(self, measured, now_ns):
+        """Retain the last actual forward advance and its deadline across replacements."""
+        if self._progress_anchor is None:
+            self._progress_anchor = (measured, now_ns)
+            return
+        anchor, anchor_ns = self._progress_anchor
+        if _forward_progress(self._segment, anchor, measured):
+            self._progress_anchor = (measured, now_ns)
+        elif now_ns - anchor_ns >= PROGRESS_DEADLINE_NS:
+            raise RuntimeError(f"{self._group} 关节轨迹实测位置未推进")
+
+    def _splice_still_valid(self, first, direction):
+        """Recheck the live position seam and optional axis rates immediately before publishing."""
+        segment = self._segment
+        age_ns = self._clock() - segment.sent_ns
+        if age_ns >= REFRESH_CUTOFF_NS:
+            return False
+        ref = _positions_at(segment.start, segment.goal, age_ns, segment.offset, segment.entry)
+        change = _difference(first, ref)
+        if _dot(change, _difference(segment.goal, segment.start)) < -1e-12:
+            return False
+        if self._rate_limits is not None:
+            for delta, step, rate in zip(change, direction, self._rate_limits):
+                if abs(delta) > rate * POINT_SPACING_S + 1e-12 or delta * step < -1e-12:
+                    return False
+        return True
+
+    def send(self, start, goal, verify_current, *, measured=None):
+        """Submit only a checked, live segment; a missed splice leaves the old finite tail."""
+        if not self.owned or self._permission is None or self._pending_cleanup:
             raise RuntimeError(f"{self._group} 关节轨迹未取得新的执行许可")
-        trajectory = joint_trajectory(self._sdk, self._names, start, goal)
+        replacing = self._permission == "replace"
+        self._permission = None
+        if start == goal:
+            return
+        if measured is None:
+            measured = start
+        _check_positions(self._names, measured)
         verify_current()
+        now_ns = self._clock()
+        self._track_progress(measured, now_ns)
+        if self._segment and not _forward_progress(self._segment, self._segment.measured, measured):
+            return
+        offset, entry = 0.0, None
+        if replacing:
+            age_ns = now_ns - self._segment.sent_ns
+            if age_ns >= REFRESH_CUTOFF_NS:
+                return
+            splice = _continuation(self._segment, start, goal, measured, age_ns)
+            if splice is None:
+                return
+            offset, entry = splice
+        trajectory = joint_trajectory(self._sdk, self._names, start, goal, offset=offset, entry=entry)
+        verify_current()
+        if replacing:
+            first = _positions_at(start, goal, POINT_SPACING_NS, offset, entry)
+            if not self._splice_still_valid(first, _difference(goal, start)):
+                return
         # The SDK uses the same timed trajectory encoder as execute_joint_trajectory,
         # but publishes the batch without the latter's synchronous target RPC.
         status = self._robot.set_joint_commands_batch(trajectory)
-        self._submitted_ns = self._clock()
+        self._segment = _Segment(self._clock(), start, goal, measured, offset, entry)
         try:
             verify_current()
         except Exception:
@@ -183,7 +338,9 @@ class ScopedJointTrajectory:
         """Override the owned group at fresh measured angles, or finish its scoped fallback."""
         if not self.owned:
             return
-        self._submitted_ns = None
+        self._segment = None
+        self._permission = None
+        self._progress_anchor = None
         if self._pending_cleanup:
             self._retry_cleanup()
             return

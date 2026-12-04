@@ -16,6 +16,7 @@ import galbot_teleop_protocol as protocol
 
 BASE_STAMP = 1_000_000_000
 HEAD_MOVE = protocol.Command(1, protocol.MODE_HEAD, enabled=True, head=protocol.HEAD_LIMITS)
+HEAD_GOAL = (0.25 + 0.00864, 0.19 - 0.00576)
 
 
 class HeadRobot(FakeRobot):
@@ -163,9 +164,9 @@ class NativeHeadTest(unittest.TestCase):
         trajectory, = self.trajectories()
         self.assertEqual(trajectory.joint_names, list(head.HEAD_JOINTS))
         self.assertEqual(trajectory.joint_groups, [])
-        self.assertEqual(len(trajectory.points), 25)
+        self.assertEqual(len(trajectory.points), 13)
         self.assertEqual(trajectory_positions(trajectory, 0), (0.3, 0.2))
-        self.assertEqual(trajectory_positions(trajectory), (0.306, 0.196))
+        self.assertEqual(trajectory_positions(trajectory), (0.3 + 0.00864, 0.2 - 0.00576))
         self.robot.joints.update(zip(head.HEAD_JOINTS, (0.301, 0.197)))
         self.controller.stop()
         self.controller.stop()
@@ -201,10 +202,11 @@ class NativeHeadTest(unittest.TestCase):
         """Outside a soft limit, never snap to it or force the other axis to remain still."""
         self.robot.joints.update(zip(head.HEAD_JOINTS, (1.45, 0.19)))
         self.controller.drive(HEAD_MOVE, lambda: None)
-        self.assertEqual(trajectory_positions(self.trajectories()[0]), (1.45, 0.186))
+        self.assertEqual(trajectory_positions(self.trajectories()[0]), (1.45, HEAD_GOAL[1]))
+        self.controller.stop()
         self.now += motion.TRAJECTORY_NS
         self.controller.drive(replace(HEAD_MOVE, head=(-0.12, 0.0)), lambda: None)
-        self.assertEqual(trajectory_positions(self.trajectories()[1]), (1.444, 0.19))
+        self.assertEqual(trajectory_positions(self.trajectories()[1]), (1.45 - 0.00864, 0.19))
 
     def test_invalid_feedback_or_cross_scope_command_is_rejected(self):
         """Head input and feedback must contain only the configured axes and fresh finite positions."""
@@ -252,10 +254,36 @@ class NativeHeadTest(unittest.TestCase):
         self.assertEqual(len(self.trajectories()), 1)
         self.assertIn(("trajectory_status", ["head"]), self.robot.calls)
         self.controller.drive(HEAD_MOVE.stopped(), lambda: None)
-        self.assertEqual(self.commanded_positions(), [(0.256, 0.186), (0.25, 0.19)])
+        self.assertEqual(self.commanded_positions(), [HEAD_GOAL, (0.25, 0.19)])
         self.controller.drive(HEAD_MOVE, lambda: None)
         self.assertEqual(len(self.trajectories()), 2)
         self.assertEqual(self.robot.calls.count(("switch", head.HEAD_CONTROLLER)), 1)
+
+    def test_head_continuation_position_points_obey_both_axis_speed_limits(self):
+        """Real 8 ms positions respect the two angle rates during initial and ongoing movement."""
+        self.controller.drive(HEAD_MOVE, lambda: None)
+        first, = self.trajectories()
+        self.robot.execution_status = ["running"]
+        measured = trajectory_positions(first, 4)
+        self.robot.joints.update(zip(head.HEAD_JOINTS, measured))
+        self.now += 50_000_000
+        self.controller.drive(HEAD_MOVE, lambda: None)
+        first, second = self.trajectories()
+        self.assertGreater(trajectory_positions(second, 0)[0], measured[0])
+        self.assertLess(trajectory_positions(second, 0)[1], measured[1])
+        before = trajectory_positions(first, 5)
+        after = trajectory_positions(first, 6)
+        seam = tuple(start + 0.25 * (end - start) for start, end in zip(before, after))
+        for speed, left, right in zip(protocol.HEAD_LIMITS, seam, trajectory_positions(second, 0)):
+            self.assertLessEqual(abs(right - left), speed * 0.008 + 1e-12)
+        for trajectory in (first, second):
+            samples = [tuple(joint.position for joint in point.joint_command_vec)
+                       for point in trajectory.points]
+            for before, after in zip(samples, samples[1:]):
+                for speed, left, right in zip(protocol.HEAD_LIMITS, before, after):
+                    self.assertLessEqual(abs(right - left), speed * 0.008 + 1e-12)
+        self.controller.drive(HEAD_MOVE.stopped(), lambda: None)
+        self.assertEqual(positions_from(self.targets()[-1]), measured)
 
     def test_disabled_head_rejects_even_an_idle_head_packet(self):
         """The default worker neither prepares HEAD nor allows a forged HEAD packet."""
@@ -301,7 +329,14 @@ class NativeHeadTest(unittest.TestCase):
         final_base = replace(base, epoch=3)
         commands = (base.stopped(), base, HEAD_MOVE, HEAD_MOVE, HEAD_MOVE.stopped(), HEAD_MOVE,
                     arm, arm, arm.stopped(), arm, final_base.stopped(), final_base)
-        connection = FakeConnection([*(wire(command) for command in commands), b""])
+        def frames():
+            """Assign different source stamps to successive real samples."""
+            for offset, command in enumerate(commands):
+                self.now = BASE_STAMP + offset
+                yield wire(command, self.now)
+            yield b""
+
+        connection = FakeConnection(frames())
         bridge.serve_sdk(connection, session, lambda: self.now, apply_body=apply_body)
         names = [call[0] for call in self.robot.calls]
         self.assertEqual([name for name in names if name in ("velocity", "stop", "switch", "head",
@@ -325,6 +360,31 @@ class NativeHeadTest(unittest.TestCase):
         self.assertEqual(self.trajectories(), [])
         self.assertNotIn(("clear", {}, {"head": 2}), self.robot.calls)
 
+    def test_release_during_running_segment_refresh_preempts_next_head_batch(self):
+        """RB release queued during the continuation feedback read produces only a measured hold."""
+        def frames():
+            """Start one batch, then simulate lagged feedback and live input 50 ms later."""
+            yield wire(HEAD_MOVE.stopped())
+            yield wire(HEAD_MOVE)
+            self.now += 50_000_000
+            self.robot.execution_status = ["running"]
+            measured = trajectory_positions(self.trajectories()[0], 4)
+            self.robot.joints.update(zip(head.HEAD_JOINTS, measured))
+            self.robot.on_feedback = inject
+            yield wire(HEAD_MOVE, self.now)
+            yield b""
+
+        def inject():
+            """Queue an authentic release while native feedback is in progress."""
+            self.robot.on_feedback = lambda: None
+            connection.enqueue([wire(HEAD_MOVE.stopped(), self.now)])
+
+        connection = QueuedConnection(frames())
+        bridge.serve_sdk(connection, self.session(), lambda: self.now)
+        first, = self.trajectories()
+        hold, = self.targets()
+        self.assertEqual(positions_from(hold), trajectory_positions(first, 4))
+
     def test_feedback_pending_partial_reversal_has_priority(self):
         """An opposite yaw packet followed by the old command cannot send an old movement."""
         self._check_pending_reversal()
@@ -346,7 +406,7 @@ class NativeHeadTest(unittest.TestCase):
                 frames = [wire(HEAD_MOVE.stopped()), wire(HEAD_MOVE),
                           (wire(HEAD_MOVE), wire(changed), wire(HEAD_MOVE)), b""]
                 bridge.serve_sdk(QueuedConnection(frames), self.session(), lambda: self.now)
-                self.assertEqual(self.commanded_positions(), [(0.256, 0.186), (0.25, 0.19)])
+                self.assertEqual(self.commanded_positions(), [HEAD_GOAL, (0.25, 0.19)])
                 self.assertNotIn(("clear", {}, {"head": 2}), self.robot.calls)
 
     def test_compatible_update_does_not_renew_original_sample(self):
@@ -365,12 +425,23 @@ class NativeHeadTest(unittest.TestCase):
     def test_cancel_only_cannot_rearm_from_later_same_batch_motion(self):
         """After source loss a later batch must include real neutral before HEAD can reacquire."""
         again = replace(HEAD_MOVE, epoch=2)
-        frames = [wire(HEAD_MOVE.stopped()), wire(HEAD_MOVE),
-                  (wire(HEAD_MOVE.stopped(), live=False), wire(again.stopped()), wire(again)),
-                  wire(again), wire(again.stopped()), wire(again), b""]
-        bridge.serve_sdk(QueuedConnection(frames), self.session(), lambda: self.now)
+        def frames():
+            """Advance source time around the cancelled batch and the next real neutral."""
+            yield wire(HEAD_MOVE.stopped())
+            yield wire(HEAD_MOVE)
+            self.now += 1
+            yield (wire(HEAD_MOVE.stopped(), live=False), wire(again.stopped(), self.now),
+                   wire(again, self.now))
+            self.now += 1
+            yield wire(again, self.now)
+            yield wire(again.stopped(), self.now)
+            self.now += 1
+            yield wire(again, self.now)
+            yield b""
+
+        bridge.serve_sdk(QueuedConnection(frames()), self.session(), lambda: self.now)
         self.assertEqual(self.commanded_positions(),
-                         [(0.256, 0.186), (0.25, 0.19), (0.256, 0.186), (0.25, 0.19)])
+                         [HEAD_GOAL, (0.25, 0.19), HEAD_GOAL, (0.25, 0.19)])
         self.assertEqual(self.robot.calls.count(("switch", head.HEAD_CONTROLLER)), 1)
 
 
