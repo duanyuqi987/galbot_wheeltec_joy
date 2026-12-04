@@ -118,10 +118,10 @@ class StandaloneInputTest(unittest.TestCase):
                            stick(4, 1), stick(2, -1))
         self.assertAlmostEqual(math.hypot(*moving.linear), 0.02)
         self.assertEqual(tuple(math.copysign(1, value) for value in moving.linear), (1, -1, 1))
-        self.assertEqual(moving.gripper, 0.01)
+        self.assertEqual(moving.gripper, 0.02)
         self.assertEqual(moving.body + moving.angular + moving.head, (0,) * 9)
         self.assertEqual(self.step(stick(5, -1)).gripper, 0.0)
-        self.assertEqual(self.step(stick(2, 1)).gripper, -0.01)
+        self.assertEqual(self.step(stick(2, 1)).gripper, -0.02)
 
         boundary = self.step(shoulder(RB_BUTTON, 1))
         self.assertGreater(boundary.epoch, moving.epoch)
@@ -141,6 +141,22 @@ class StandaloneInputTest(unittest.TestCase):
         self.assertGreater(fine.epoch, settled.epoch)
         moving = self.step(shoulder(LB_BUTTON, 1), stick(1, 1), stick(2, -1))
         self.assertEqual((moving.linear, moving.gripper), ((0.005, 0, 0), 0.005))
+
+    def test_gripper_trigger_deadzone_proportional_input_and_release(self):
+        """LT/RT 按原扳机压力缩放，松 LB 后有压力也不能继续开合。"""
+        self.enter_arm(B_BUTTON)
+        self.step(shoulder(LB_BUTTON, 1))
+        self.assertEqual(self.step(raw_event(AXIS, 2, -31_000)).gripper, 0.0)
+        half = (0.5 - 0.05) / 0.95 * 0.020
+        opened = self.step(stick(2, 0))
+        self.assertEqual(opened.arm, ARM_RIGHT)
+        self.assertAlmostEqual(opened.gripper, half)
+        self.assertEqual(self.step(stick(5, 0)).gripper, 0.0)
+        self.assertAlmostEqual(self.step(stick(2, 1)).gripper, -half)
+        released = self.step(shoulder(LB_BUTTON, 0))
+        self.assertGreater(released.epoch, opened.epoch)
+        self.assertFalse(released.moving)
+        self.assertFalse(self.step(shoulder(LB_BUTTON, 1)).moving)
 
     def test_head_scope_precedence_and_arm_rearm(self):
         """头部没有选臂信息，LB 冲突后必须松双肩回中才重开 ARM。"""

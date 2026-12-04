@@ -250,7 +250,7 @@ class RuntimeTest(unittest.TestCase):
             Command(1, enabled=True, body=(0.1, 0.1, 0, 0)),
             Command(1, enabled=True, body=(0.1, 0, 0.01, 0)),
             Command(1, MODE_ARM, ARM_LEFT, True, linear=(0.01, 0, 0)),
-            Command(1, MODE_ARM, ARM_LEFT, True, gripper=0.01),
+            Command(1, MODE_ARM, ARM_LEFT, True, gripper=0.020),
             Command(1, MODE_HEAD, enabled=True, head=(0.1, 0)),
         ):
             with self.subTest(command=command), self.assertRaises(ValueError):
@@ -282,7 +282,7 @@ class RuntimeTest(unittest.TestCase):
 
     def test_sdk_optional_actions_forward_check_to_parent_and_skip_body(self):
         """即使启用原生躯干，ARM 与 HEAD 仍使用自身的队列撤销回调。"""
-        arm = Command(1, MODE_ARM, ARM_LEFT, True, gripper=0.01)
+        arm = Command(1, MODE_ARM, ARM_LEFT, True, gripper=0.020)
         head = Command(2, MODE_HEAD, enabled=True, head=(0.12, -0.08))
 
         def check_pending():

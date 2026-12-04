@@ -14,6 +14,9 @@ ZERO3 = (0.0, 0.0, 0.0)
 ZERO4 = (0.0, 0.0, 0.0, 0.0)
 BODY_LIMITS = (0.35, 0.20, 0.02, 0.30)
 HEAD_LIMITS = (0.12, 0.08)
+GRIPPER_NORMAL_MPS = 0.020
+GRIPPER_FINE_MPS = 0.005
+ROS_GRIPPER_MAX_MPS = 0.010
 # Source monotonic time, epoch, mode/arm/enabled/rotation/precision,
 # then base X, waist, torso, base yaw, arm XYZ, arm RPY, gripper, head yaw/pitch.
 # A sixth flag distinguishes source-authorized frames from cancel-only heartbeats.
@@ -110,7 +113,7 @@ def validate(command):
         raise ValueError("手臂速度与当前平移或姿态层不符")
     linear_limit = 0.005 if command.precision else 0.02
     angular_limit = math.radians(1.0 if command.precision else 5.0)
-    if abs(command.gripper) > (0.005 if command.precision else 0.01):
+    if abs(command.gripper) > (GRIPPER_FINE_MPS if command.precision else GRIPPER_NORMAL_MPS):
         raise ValueError("夹爪速度超限")
     linear = _limit_vector(command.linear, linear_limit)
     angular = _limit_vector(command.angular, angular_limit)
@@ -127,18 +130,26 @@ def _validate_head(command):
     return command
 
 
-def from_ros(message):
-    """Convert the frozen ROS message fields without importing ROS in the SDK worker."""
-    if message.mode not in (MODE_BASE, MODE_ARM):
+def validate_ros_source(command):
+    """Retain the ROS route and aperture-rate limits after common protocol validation."""
+    if command.mode not in (MODE_BASE, MODE_ARM):
         raise ValueError("ROS 遥控消息只支持底盘与手臂模式")
+    if abs(command.gripper) > ROS_GRIPPER_MAX_MPS:
+        raise ValueError("ROS 夹爪速度超限")
+    return command
+
+
+def from_ros(message):
+    """Convert the frozen ROS fields and apply the legacy source limit."""
     linear = message.arm_velocity.linear
     angular = message.arm_velocity.angular
-    return validate(Command(
+    command = validate(Command(
         message.epoch, message.mode, message.arm, message.enabled, message.rotation_mode,
         message.precision, (message.base_linear, message.waist_rate, message.torso_rate,
                             message.base_yaw),
         (linear.x, linear.y, linear.z), (angular.x, angular.y, angular.z), message.gripper_rate,
     ))
+    return validate_ros_source(command)
 
 
 def source_stamp_ns(stamp):

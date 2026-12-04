@@ -17,7 +17,8 @@ MAX_POSE_DELTA = 0.002
 MAX_ROTATION_DELTA = math.radians(0.5)
 ARM_UPDATE_NS = 50_000_000
 GRIPPER_STEP_SECONDS = 0.25
-GRIPPER_UPDATE_NS = 250_000_000
+GRIPPER_MAX_STEP_M = 0.0025
+GRIPPER_UPDATE_NS = 50_000_000
 FEEDBACK_TIMEOUT_MS = 30
 SIDE_NAMES = {ARM_LEFT: "left_arm", ARM_RIGHT: "right_arm"}
 # G1 v2.2 limit_plb/limit_pub of the installed per-arm PVT controllers.
@@ -130,9 +131,12 @@ def _bounded_gripper_width(width, lower, upper):
 
 
 def gripper_target(width, rate, lower, upper):
-    """Bound each gripper target from measured aperture; do not integrate old goals."""
+    """Compute the bounded rolling target from measured aperture and proportional speed."""
     width = _bounded_gripper_width(width, lower, upper)
-    target = max(lower, min(upper, width + rate * GRIPPER_STEP_SECONDS))
+    if not math.isfinite(rate):
+        raise RuntimeError("夹爪速度必须为有限数值")
+    step = math.copysign(min(abs(rate) * GRIPPER_STEP_SECONDS, GRIPPER_MAX_STEP_M), rate)
+    target = max(lower, min(upper, width + step))
     return target if target != width else None
 
 
@@ -196,7 +200,7 @@ class IkPvtBackend:
                                        WHOLE_BODY_NAMES[ARM_SLICES[arm]])
             for arm, side in SIDE_NAMES.items()
         }
-        self._opening = {}
+        self._tool_goals = {}
 
     def _check(self, status, operation):
         """Require SDK acceptance of an individual controller or target write."""
@@ -387,32 +391,36 @@ class IkPvtBackend:
                                                    is_blocking=False), f"{tool} 夹爪目标发送")
 
     def move_tool(self, arm, rate, verify_current):
-        """Send one small aperture step; pause an outstanding opening before reversing."""
+        """Refresh an owned, same-direction jaw goal from fresh measured aperture."""
         verify_current()
-        if rate < 0 and arm in self._opening:
+        previous = self._tool_goals.get(arm)
+        if previous is not None and previous[1] > 0 and rate < 0:
             self.hold_tool(arm)
             return
         tool, state = self._gripper_feedback(arm)
         verify_current()
+        same_direction = previous is not None and (previous[1] > 0) == (rate > 0)
+        if state.is_moving and not same_direction:
+            return
         target = gripper_target(state.width, rate, *GRIPPER_LIMITS)
-        if state.is_moving or target is None:
+        if target is None or (target, rate) == previous:
             return
         verify_current()
-        if rate > 0:
-            self._opening[arm] = (target, rate)
+        self._tool_goals[arm] = (target, rate)
         self._send_gripper(tool, target, abs(rate))
         verify_current()
 
     def hold_tool(self, arm):
-        """Freeze a locally commanded opening at live width; preserve existing closing goals."""
-        if arm not in self._opening:
+        """Freeze a locally commanded opening at live width and leave a closing goal in place."""
+        if arm not in self._tool_goals:
             return
-        goal, speed = self._opening[arm]
-        tool, state = self._gripper_feedback(arm)
-        width = _bounded_gripper_width(state.width, *GRIPPER_LIMITS)
-        if state.is_moving or abs(width - goal) > 1e-6:
-            self._send_gripper(tool, width, speed)
-        del self._opening[arm]
+        goal, rate = self._tool_goals[arm]
+        if rate > 0:
+            tool, state = self._gripper_feedback(arm)
+            width = _bounded_gripper_width(state.width, *GRIPPER_LIMITS)
+            if state.is_moving or abs(width - goal) > 1e-6:
+                self._send_gripper(tool, width, rate)
+        del self._tool_goals[arm]
 
 
 def _configured_backend(robot, sdk, wall_clock, clock):

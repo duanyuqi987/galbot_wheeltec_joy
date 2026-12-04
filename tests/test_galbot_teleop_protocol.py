@@ -7,6 +7,7 @@ import struct
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import galbot_base_bridge as bridge  # noqa: E402
@@ -32,7 +33,7 @@ class ProtocolTest(unittest.TestCase):
             replace(quiet, linear=(0.006, 0, 0), precision=True),
             replace(quiet, angular=(0.001, 0, 0)),
             replace(quiet, linear=(0.001, 0, 0), rotation_mode=True),
-            replace(quiet, gripper=0.011), replace(quiet, gripper=0.007, precision=True),
+            replace(quiet, gripper=0.020001), replace(quiet, gripper=0.007, precision=True),
             replace(quiet, linear=(0.001, 0, 0), enabled=False),
             replace(quiet, linear=(float("nan"), 0, 0)),
             replace(quiet, angular=(0.06, 0.07, 0), rotation_mode=True),
@@ -41,6 +42,30 @@ class ProtocolTest(unittest.TestCase):
         for cmd in cases:
             with self.subTest(command=cmd), self.assertRaises(ValueError):
                 protocol.validate(cmd)
+
+    def test_standalone_accepts_fast_gripper_but_ros_ingress_rejects_it(self):
+        """Native packets are wider only at the gripper channel, ROS stays capped at 0.010."""
+        vector = SimpleNamespace(x=0.0, y=0.0, z=0.0)
+        for arm, sign in ((protocol.ARM_LEFT, 1), (protocol.ARM_RIGHT, -1)):
+            cmd = protocol.Command(2, protocol.MODE_ARM, arm, True, gripper=sign * 0.020)
+            packet = protocol.pack(123, cmd)
+            self.assertEqual(protocol.unpack(packet), (123, cmd, True))
+
+            msg = SimpleNamespace(epoch=2, mode=protocol.MODE_ARM, arm=arm, enabled=True,
+                                  rotation_mode=False, precision=False,
+                                  base_linear=0, waist_rate=0, torso_rate=0, base_yaw=0,
+                                  arm_velocity=SimpleNamespace(linear=vector, angular=vector),
+                                  gripper_rate=sign * 0.010)
+            self.assertEqual(protocol.from_ros(msg).gripper, sign * 0.010)
+            msg.gripper_rate = sign * 0.011
+            with self.assertRaisesRegex(ValueError, "夹爪速度"):
+                protocol.from_ros(msg)
+            with patch.object(bridge, "queued_packets", return_value=[]), \
+                    self.assertRaisesRegex(ValueError, "夹爪速度"):
+                bridge.newest_command(None, packet, 100,
+                                      validate_command=protocol.validate_ros_source)
+            with self.assertRaisesRegex(ValueError, "夹爪速度"):
+                protocol.unpack(protocol.pack(123, replace(cmd, precision=True)))
 
     def test_cancellation_wire_rejects_source_time_or_motion(self):
         """Cancel-only heartbeat cannot smuggle a source timestamp or a nonzero request."""

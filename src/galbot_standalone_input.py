@@ -8,8 +8,8 @@ from galbot_joy_device_guard import (
     TRIGGER_AXES, TRIGGER_DEADZONE, X_BUTTON, Y_BUTTON,
 )
 from galbot_teleop_protocol import (
-    ARM_LEFT, ARM_NONE, ARM_RIGHT, HEAD_LIMITS, MODE_ARM, MODE_BASE, MODE_HEAD,
-    Command,
+    ARM_LEFT, ARM_NONE, ARM_RIGHT, GRIPPER_FINE_MPS, GRIPPER_NORMAL_MPS, HEAD_LIMITS,
+    MODE_ARM, MODE_BASE, MODE_HEAD, Command,
 )
 
 DEADZONE = 0.12
@@ -212,6 +212,7 @@ class ManipulatorInput:
             if self._rotation else
             {"linear": bounded((left_y, left_x, right_y), 0.005 if fine else 0.02)}
         )
-        gripper_rate = (lt - rt) * (0.005 if fine else 0.01) if not (lt and rt) else 0.0
+        gripper_limit = GRIPPER_FINE_MPS if fine else GRIPPER_NORMAL_MPS
+        gripper_rate = (lt - rt) * gripper_limit if not (lt and rt) else 0.0
         return Command(mode=MODE_ARM, arm=self.arm, enabled=True, precision=fine,
                        rotation_mode=self._rotation, gripper=gripper_rate, **motion)

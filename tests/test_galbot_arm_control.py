@@ -105,20 +105,22 @@ class ArmTest(unittest.TestCase):
         cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True,
                                linear=(0.02, 0, 0), gripper=-0.01)
         driver.drive(cmd, lambda: None)
-        steady[0] = arms.ARM_UPDATE_NS - 1
+        steady[0] = min(arms.ARM_UPDATE_NS, arms.GRIPPER_UPDATE_NS) - 1
         driver.drive(cmd, lambda: None)
         self.assertEqual([event[0] for event in fake.events], ["read", "pose", "tool"])
-        steady[0] += 1
+        steady[0] = arms.ARM_UPDATE_NS
         driver.drive(cmd, lambda: None)
-        self.assertEqual(fake.events[1], fake.events[4])
-        self.assertEqual([event[0] for event in fake.events].count("tool"), 1)
-        steady[0] = arms.GRIPPER_UPDATE_NS
+        poses = [event for event in fake.events if event[0] == "pose"]
+        self.assertEqual(poses, [poses[0], poses[0]])
+        tool_count = 1 + (arms.ARM_UPDATE_NS >= arms.GRIPPER_UPDATE_NS)
+        self.assertEqual([event[0] for event in fake.events].count("tool"), tool_count)
+        steady[0] += arms.GRIPPER_UPDATE_NS
         driver.drive(cmd, lambda: None)
         driver.drive(cmd.stopped(), lambda: None)
         driver.stop()
         self.assertEqual(fake.events[-1], ("hold", protocol.ARM_RIGHT))
         self.assertEqual([event[2] for event in fake.events if event[0] == "tool"],
-                         [-0.01, -0.01])
+                         [-0.01] * (tool_count + 1))
 
     def test_feedback_latency_cannot_create_an_owned_goal(self):
         """Feedback that arrives after the original sample deadline sends no new pose or hold."""
@@ -162,6 +164,9 @@ class ArmTest(unittest.TestCase):
     def test_tool_width_bounds_leave_existing_grasp_untouched_at_limit(self):
         """A small signed position step saturates at itself without a reset command."""
         self.assertAlmostEqual(arms.gripper_target(0.05, 0.01, 0.0, 0.1), 0.0525)
+        self.assertAlmostEqual(arms.gripper_target(0.05, 0.020, 0.0, 0.1), 0.0525)
+        self.assertAlmostEqual(arms.gripper_target(0.05, -0.020, 0.0, 0.1), 0.0475)
+        self.assertAlmostEqual(arms.gripper_target(0.05, 0.005, 0.0, 0.1), 0.05125)
         self.assertAlmostEqual(arms.gripper_target(0.001, -0.01, 0.0, 0.1), 0.0)
         self.assertIsNone(arms.gripper_target(0.0, -0.01, 0.0, 0.1))
         with self.assertRaises(RuntimeError):
@@ -724,6 +729,58 @@ class IkPvtBackendTest(unittest.TestCase):
         self.assertAlmostEqual(self.robot.writes[-1][2], 0.0485)
         self.driver.stop()
         self.assertEqual(len(self.robot.writes), 3)
+
+    def test_fast_gripper_refreshes_owned_motion_from_actual_width_without_windup(self):
+        """Moving jaws get 50 ms rolling goals; neither stalled nor delayed feedback adds distance."""
+        left = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True, gripper=0.020)
+        self.driver.drive(left, lambda: None)
+        self.assertEqual(len(self.robot.writes), 1)
+        kind, tool, target, speed, effort, blocking = self.robot.writes[0]
+        self.assertEqual((kind, tool, speed, effort, blocking),
+                         ("grip", "left_gripper", 0.020, arms.GRIPPER_EFFORT, False))
+        self.assertAlmostEqual(target, 0.0525)
+        self.robot.gripper.width = 0.051
+        self.robot.gripper.is_moving = True
+        self.now = 49_999_999
+        self.driver.drive(left, lambda: None)
+        self.assertEqual(len(self.robot.writes), 1)
+        self.now = 50_000_000
+        self.driver.drive(left, lambda: None)
+        self.assertAlmostEqual(self.robot.writes[-1][2], 0.0535)
+        self.assertEqual(len(self.robot.writes), 2)
+        self.now += 190_000_000
+        self.driver.drive(left, lambda: None)
+        self.assertEqual(len(self.robot.writes), 2)
+        self.robot.gripper.width = 0.0515
+        self.now += 350_000_000
+        self.driver.drive(left, lambda: None)
+        self.assertAlmostEqual(self.robot.writes[-1][2], 0.054)
+        self.robot.gripper.width = 0.052
+        self.driver.drive(left.stopped(), lambda: None)
+        self.assertEqual(self.robot.writes[-1],
+                         ("grip", "left_gripper", 0.052, 0.020, arms.GRIPPER_EFFORT, False))
+
+        right = protocol.Command(2, protocol.MODE_ARM, protocol.ARM_RIGHT, True, gripper=-0.020)
+        self.robot.gripper.width = 0.05
+        # Motion outside this controller's scope may not be retargeted.
+        count = len(self.robot.writes)
+        self.driver.drive(right, lambda: None)
+        self.assertEqual(len(self.robot.writes), count)
+        self.robot.gripper.is_moving = False
+        self.now += 50_000_000
+        self.driver.drive(right, lambda: None)
+        kind, tool, target, speed, effort, blocking = self.robot.writes[-1]
+        self.assertEqual((kind, tool, speed, effort, blocking),
+                         ("grip", "right_gripper", 0.020, arms.GRIPPER_EFFORT, False))
+        self.assertAlmostEqual(target, 0.0475)
+        self.robot.gripper.width = 0.049
+        self.robot.gripper.is_moving = True
+        self.now += 60_000_000
+        self.driver.drive(right, lambda: None)
+        self.assertAlmostEqual(self.robot.writes[-1][2], 0.0465)
+        count = len(self.robot.writes)
+        self.driver.stop()
+        self.assertEqual(len(self.robot.writes), count)
 
     def test_gripper_freeze_is_attempted_if_arm_hold_fails(self):
         """A pose cleanup error cannot bypass cancellation of an outstanding jaw opening."""

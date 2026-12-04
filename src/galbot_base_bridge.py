@@ -15,7 +15,7 @@ from galbot_arm_control import ArmController, ArmPlanRejected
 from galbot_head_control import HeadController
 from galbot_teleop_protocol import (
     COMMAND_TIMEOUT_NS, MODE_ARM, MODE_BASE, MODE_HEAD, PACKET, SDK_READY, Command, CommandGate,
-    PacketBatch, from_ros, pack, source_stamp_ns, unpack, validate, verify_order,
+    PacketBatch, from_ros, pack, source_stamp_ns, unpack, validate, validate_ros_source, verify_order,
 )
 from galbot_torso_control import TorsoController
 
@@ -630,7 +630,7 @@ def main():
                 monitor.register(connection, select.POLLHUP | select.POLLERR)
                 session = SdkSession(load_galbot_sdk, connected=lambda: not monitor.poll(0),
                                      log=lambda message: print(message, flush=True))
-                serve_sdk(connection, session)
+                serve_sdk(connection, session, validate_command=validate_ros_source)
         else:
             run_ros_bridge()
     except KeyboardInterrupt:
