@@ -644,6 +644,51 @@ class BridgeTest(unittest.TestCase):
             bridge.serve_sdk(FakeConnection(packets()), session, lambda: now[0])
         self.assertEqual([op for op, *_ in robot.writes], ["switch", "trajectory", "pose"])
 
+    def test_persistent_arm_start_mismatch_stays_in_session_and_rearms_after_lb_release(self):
+        """A localized start rejection holds the arm and accepts real release and new motion."""
+        from test_galbot_arm_control import NativeArmRobot, NativePlanner, fake_sdk
+
+        robot, planner = NativeArmRobot(), NativePlanner()
+        planner.actual_pose = lambda: robot.pose
+        robot.init = lambda _: True
+        robot.is_running = lambda: True
+        robot.request_shutdown = robot.wait_for_shutdown = robot.destroy = lambda: None
+        sdk = fake_sdk(planner)
+        sdk.GalbotRobot = SimpleNamespace(get_instance=lambda _: robot)
+        now = [1_000_000_000]
+        fine = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                                linear=(0.005, 0, 0))
+
+        def drift():
+            """Invalidate each start through selected-arm motion beyond stationary noise."""
+            robot.joint_hook = lambda name: 0.002 if name.startswith("left_arm") else 0.0
+
+        def packets():
+            """Keep LB active through the timeout, then release and press with fresh stamps."""
+            yield protocol.pack(now[0], fine.stopped())
+            for ticks in range(7):
+                now[0] = 1_000_000_000 + ticks * 50_000_000
+                robot.joint_hook = lambda _: 0.0
+                yield protocol.pack(now[0], fine)
+            self.assertEqual([op for op, *_ in robot.writes], ["switch", "pose"])
+            robot.joint_hook = lambda _: 0.0
+            planner.collision_hook = lambda: None
+            now[0] += 50_000_000
+            yield protocol.pack(now[0], fine)
+            self.assertEqual([op for op, *_ in robot.writes], ["switch", "pose"])
+            now[0] += 50_000_000
+            yield protocol.pack(now[0], fine.stopped())
+            now[0] += 50_000_000
+            yield protocol.pack(now[0], fine)
+            yield b""
+
+        planner.collision_hook = drift
+        session = bridge.SdkSession(lambda: sdk, clock=lambda: now[0], log=lambda _: None,
+                                    wall_clock=lambda: robot.ns)
+        with patch.dict(os.environ, {"GALBOT_JOY_ARM_BACKEND": "ik_pvt"}):
+            bridge.serve_sdk(FakeConnection(packets()), session, lambda: now[0])
+        self.assertEqual([op for op, *_ in robot.writes], ["switch", "pose", "trajectory", "pose"])
+
     def test_rejected_arm_stays_locked_until_fresh_release_and_body_stays_available(self):
         """启用零帧与取消心跳都不能解除手臂闭锁，之后仍可操作底盘。"""
         fake = FakeRobot()

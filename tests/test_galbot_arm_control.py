@@ -299,6 +299,7 @@ class NativePlanner:
         self.fk_origin_offset = (0, 0, 0, 0, 0, 0, 0)
         self.fk_hook = lambda: None
         self.fk_curve = lambda _: 0.0
+        self.fk_state_yaw = lambda _: 0.0
         self.actual_pose = lambda: (0.4, 0.2, 1.0, 0, 0, 0, 1)
         self.collision_hook = lambda: None
         self.desired = None
@@ -316,13 +317,16 @@ class NativePlanner:
         state = reference_robot_states
         self.calls.append(("ik", chains, target_frame, reference_frame, state,
                            enable_collision_check, params))
-        self.desired = pose
         current = state.whole_body_joint[7:14] if chains == ["left_arm"] else state.whole_body_joint[14:]
         result = {chains[0]: [position + 0.005 for position in current]}
         if self.result_override is not None:
             result = self.result_override
-        self.start_pose = (self.model_origin if self.origin_params is params
-                           else self.origin_from_feedback())
+        if self.ik_params is params:
+            self.start_pose = tuple(self.pose_from(current))
+        else:
+            self.start_pose = (self.model_origin if self.origin_params is params
+                               else self.origin_from_feedback())
+        self.desired = pose
         self.ik_params = params
         self.start_joints = current
         self.goal_joints = result.get(chains[0])
@@ -351,7 +355,9 @@ class NativePlanner:
             self.model_origin = self.origin_from_feedback()
             return "fault" if "fk" in self.fail else "ok", self.model_origin
         segment = slice(7, 14) if frame.startswith("left") else slice(14, 21)
-        return "fault" if "fk" in self.fail else "ok", self.pose_from(state.whole_body_joint[segment])
+        pose = self.pose_from(state.whole_body_joint[segment])
+        pose[5] += math.sin(self.fk_state_yaw(state.whole_body_joint) / 2)
+        return "fault" if "fk" in self.fail else "ok", pose
 
     def check_collision(self, path, enable_collision_check, params):
         """Report all simulated collision states and optionally advance the test clock."""
@@ -857,8 +863,8 @@ class IkPvtBackendTest(unittest.TestCase):
         self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
         self.assertEqual([joint.position for joint in path.points[0].joint_command_vec], [0.0] * 7)
 
-    def test_latest_feedback_after_grid_fk_is_checked_and_is_the_first_point(self):
-        """Reanchor small noise exactly and defer a real drift during expensive grid preparation."""
+    def test_final_feedback_keeps_one_checked_snapshot_but_rejects_real_drift(self):
+        """Keep the fully checked grid for micro-noise and reject significant late movement."""
         for drift in (0.0001, 0.0028):
             with self.subTest(drift=drift):
                 self.setUp()
@@ -877,7 +883,24 @@ class IkPvtBackendTest(unittest.TestCase):
                 else:
                     self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
                     path = self.robot.writes[-1][1]
-                    self.assertEqual([j.position for j in path.points[0].joint_command_vec], [drift] * 7)
+                    self.assertEqual([j.position for j in path.points[0].joint_command_vec], [0.0] * 7)
+
+    def test_other_arm_readback_jitter_cannot_mix_two_fk_models_in_a_fine_rotation(self):
+        """A late nonselected-arm sample may differ while the checked 8 ms grid stays coherent."""
+        self.planner.fk_state_yaw = lambda joints: math.radians(0.02) if joints[14] else 0.0
+
+        def jitter():
+            """Refresh the inactive right arm while evaluating left-arm waypoints."""
+            self.planner.fk_hook = lambda: None
+            self.robot.joint_hook = lambda name: 0.0001 if name == "right_arm_joint1" else 0.0
+
+        self.robot.switch_hook = lambda: setattr(self.planner, "fk_hook", jitter)
+        turn = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True, True,
+                                angular=(0.0, 0.0, math.radians(1.0)))
+        self.driver.drive(turn, lambda: None)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+        fk_states = [call[2].whole_body_joint for call in self.planner.calls if call[0] == "fk"]
+        self.assertTrue(all(body[14] == 0.0 for body in fk_states))
 
     def test_speed_deferrals_cannot_keep_a_stationary_submitted_segment_alive(self):
         """A completed native segment with no feedback advance retains its original deadline."""
@@ -915,7 +938,7 @@ class IkPvtBackendTest(unittest.TestCase):
         self.now = motion.PROGRESS_DEADLINE_NS
         self.robot.pose = original
         self.robot.joint_hook = lambda _: 0.0
-        with self.assertRaisesRegex(RuntimeError, "实测起点持续无法匹配"):
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "实测起点持续无法匹配"):
             self.driver.drive(fine, lambda: None)
         self.driver.stop()
         self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "pose"])
