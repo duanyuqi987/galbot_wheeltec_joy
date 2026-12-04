@@ -70,6 +70,18 @@ class _JointStepTooLarge(ArmPlanRejected):
     """Report a finite in-range IK solution that moved too far from its seed."""
 
 
+class _MeasuredJointLimit(ArmPlanRejected):
+    """A physical selected arm angle is outside the configured hard stop."""
+
+
+class _StaleArmFeedback(RuntimeError):
+    """A position timestamp does not describe the current control window."""
+
+
+class _ArmFrameUnverified(Exception):
+    """Drop one calibrated frame without revoking the next valid arm request."""
+
+
 class ArmFeedback(NamedTuple):
     """Validated whole-body joints, selected TCP, and physical torso reference."""
 
@@ -92,7 +104,7 @@ def measured_pose(transform, wall_ns):
     if len(pose) != 7 or not all(math.isfinite(component) for component in pose):
         raise RuntimeError("TCP 位姿必须包含七个有限数值")
     if not fresh_feedback(stamp_ns, wall_ns):
-        raise RuntimeError("TCP 位姿反馈时间戳异常或过期")
+        raise _StaleArmFeedback("TCP 位姿反馈时间戳异常或过期")
     q = pose[3:]
     norm = math.hypot(*q)
     if not 0.99 <= norm <= 1.01:
@@ -134,10 +146,10 @@ def checked_joint_feedback(states, limits, wall_ns):
         if name not in limits or name in positions:
             raise RuntimeError("手臂关节反馈重复或包含未知关节")
         if not fresh_feedback(state.timestamp_ns, wall_ns):
-            raise RuntimeError(f"手臂关节 {name} 反馈时间戳异常或过期")
+            raise _StaleArmFeedback(f"手臂关节 {name} 反馈时间戳异常或过期")
         lower, upper = limits[name]
         if not math.isfinite(state.position) or not lower <= state.position <= upper:
-            raise RuntimeError(f"手臂关节 {name} 实测角度超出许可范围")
+            raise _MeasuredJointLimit(f"手臂关节 {name} 实测角度超出许可范围")
         positions[name] = state.position
     if set(positions) != set(limits):
         raise RuntimeError("手臂关节反馈缺失")
@@ -297,12 +309,11 @@ def _opposes_waypoint_request(before, after, rates):
     return False
 
 
-def _latest_matches_path(path, latest_pose, rates):
-    """Check the end pose's timing relative to the origin in the same FK model."""
+def _matches_path_timing(path, first, last, rates):
+    """Check the movement between explicit endpoints under the segment's existing time budget."""
     duration = TRAVEL_SECONDS * ((len(path.positions) - 1) / (POINT_COUNT - 1))
-    end_pose = path.poses[-1]
-    return (_tcp_intent_error(latest_pose, end_pose, rates) is None and
-            _rate_ratio(latest_pose, end_pose, rates, duration) <= 1.0 + 1e-8)
+    return (_tcp_intent_error(first, last, rates) is None and
+            _rate_ratio(first, last, rates, duration) <= 1.0 + 1e-8)
 
 
 def _defer_arm_path(trajectory, measured, verify_current):
@@ -358,7 +369,7 @@ class IkPvtBackend:
     """Plan with collision checks from explicit feedback, then submit one arm's joint segment."""
 
     def __init__(self, robot, sdk, wall_clock, grip_effort=GRIPPER_EFFORT, *,
-                 clock=time.monotonic_ns):
+                 clock=time.monotonic_ns, model=None):
         """Store bindings and track scopes without contacting physical controllers."""
         if not 0 < grip_effort <= GRIPPER_EFFORT:
             raise ValueError("夹爪力矩配置超出遥控许可范围")
@@ -366,6 +377,7 @@ class IkPvtBackend:
         self._robot = robot
         self._sdk = sdk
         self._wall_clock = wall_clock
+        self._model = model
         self._motion = None
         self._active = ARM_NONE
         self._trajectories = {
@@ -415,7 +427,12 @@ class IkPvtBackend:
         verify_current()
         transform = self._robot.get_transform("base_link", frame, 0, FEEDBACK_TIMEOUT_MS)
         verify_current()
-        return measured_pose(transform, self._wall_clock())
+        try:
+            return measured_pose(transform, self._wall_clock())
+        except _StaleArmFeedback as error:
+            if self._model is None:
+                raise
+            raise _ArmFrameUnverified(str(error)) from error
 
     def _whole_body(self, arm, verify_current):
         """Read all 21 timestamped positions and validate the selected arm's limits."""
@@ -424,7 +441,12 @@ class IkPvtBackend:
         verify_current()
         states = self._robot.get_joint_states(joint_names=list(WHOLE_BODY_NAMES))
         verify_current()
-        positions = checked_joint_feedback(states, limits, self._wall_clock())
+        try:
+            positions = checked_joint_feedback(states, limits, self._wall_clock())
+        except _StaleArmFeedback as error:
+            if self._model is None:
+                raise
+            raise _ArmFrameUnverified(str(error)) from error
         return tuple(positions[name] for name in WHOLE_BODY_NAMES)
 
     def read_pose(self, arm, verify_current):
@@ -455,21 +477,31 @@ class IkPvtBackend:
         """Read a bounded IK goal and confirm its FK against the requested endpoint."""
         whole_body = feedback.whole_body
         current = whole_body[ARM_SLICES[arm]]
-        initial = self._robot_state(whole_body)
-        solution = self._checked_query(
-            verify_current,
-            lambda: self._motion.inverse_kinematics_by_state(
-                list(desired), [SIDE_NAMES[arm]], target_frame="EndEffector", reference_frame="base_link",
-                reference_robot_states=initial, enable_collision_check=True, params=params),
-            "手臂逆解", params,
-            rejected_statuses=(self._sdk.MotionStatus.FAULT,),
-        )
+        side = SIDE_NAMES[arm]
+        if self._model is not None:
+            verify_current()
+            candidate = self._model.solve(side, whole_body, desired, ARM_LIMITS[arm],
+                                          MAX_JOINT_STEP_RAD, verify_current)
+            verify_current()
+            if candidate is None:
+                raise _ArmFrameUnverified("标定模型未得到可执行的连续逆解")
+            solution = {side: candidate}
+        else:
+            initial = self._robot_state(whole_body)
+            solution = self._checked_query(
+                verify_current,
+                lambda: self._motion.inverse_kinematics_by_state(
+                    list(desired), [side], target_frame="EndEffector", reference_frame="base_link",
+                    reference_robot_states=initial, enable_collision_check=True, params=params),
+                "手臂逆解", params,
+                rejected_statuses=(self._sdk.MotionStatus.FAULT,),
+            )
         joints = check_candidate_joints(solution, arm, current)
         pose = self._fk_at(arm, whole_body, joints, params, verify_current)
         return joints, verify_candidate_pose(pose, desired)
 
     def _plan(self, arm, feedback, model_origin, desired, rates, params, verify_current, *,
-              allow_retry=True):
+              allow_retry=True, check_collision=True):
         """Allow one shorter solve for an in-range branch jump or insufficient TF clearance."""
         retry_scale = 1.0
         try:
@@ -483,13 +515,15 @@ class IkPvtBackend:
         verify_actual_pose_step(target, model_origin, phase="候选端点对同快照 FK")
         if (allow_retry and retry_scale == 1.0 and not _within_hard_step(target, feedback.pose) and
                 _tcp_intent_error(model_origin, target, rates) is None):
-            self._check_joint_line(arm, feedback.whole_body, joints, params, verify_current)
+            if check_collision:
+                self._check_joint_line(arm, feedback.whole_body, joints, params, verify_current)
             retry_scale = _safe_step_fraction(model_origin, feedback.pose, target)
             shortened = _seam_pose(model_origin, desired, retry_scale)
             joints, target = self._solve_goal(arm, feedback, shortened, params, verify_current)
             verify_actual_pose_step(target, model_origin, phase="缩步端点对同快照 FK")
         verify_actual_pose_step(target, feedback.pose, phase="候选端点对规划 TF")
-        self._check_joint_line(arm, feedback.whole_body, joints, params, verify_current)
+        if check_collision:
+            self._check_joint_line(arm, feedback.whole_body, joints, params, verify_current)
         return joints, target, retry_scale
 
     def _check_joint_line(self, arm, whole_body, goal, params, verify_current):
@@ -503,6 +537,7 @@ class IkPvtBackend:
             verify_current,
             lambda: self._motion.check_collision(states, True, params),
             "手臂路径碰撞检查", params,
+            rejected_statuses=(self._sdk.MotionStatus.FAULT,) if self._model is not None else (),
         )
         if (not isinstance(collisions, (list, tuple)) or len(collisions) != 3 or
                 any(type(collision) is not bool for collision in collisions)):
@@ -531,7 +566,16 @@ class IkPvtBackend:
         raise ArmPlanRejected("手臂实际末端轨迹超过请求速度")
 
     def _fk_at(self, arm, whole_body, joints, params, verify_current):
-        """Read-only forward kinematics for one selected-arm waypoint in the current body state."""
+        """Evaluate the calibrated waypoint locally, or use native FK for the legacy diagnostic."""
+        if self._model is None:
+            return self._native_fk_at(arm, whole_body, joints, params, verify_current)
+        verify_current()
+        pose = self._model.pose(SIDE_NAMES[arm], whole_body, joints)
+        verify_current()
+        return _normalized_fk(pose)
+
+    def _native_fk_at(self, arm, whole_body, joints, params, verify_current):
+        """Query native FK once for an explicit whole-body anchor or endpoint."""
         body = list(whole_body)
         body[ARM_SLICES[arm]] = joints
         state = self._robot_state(body)
@@ -540,6 +584,7 @@ class IkPvtBackend:
             verify_current,
             lambda: self._motion.forward_kinematics_by_state(frame, state, "base_link", params),
             "手臂路点正解", params,
+            rejected_statuses=(self._sdk.MotionStatus.FAULT,) if self._model is not None else (),
         )
         return _normalized_fk(pose)
 
@@ -574,6 +619,9 @@ class IkPvtBackend:
         _require_workspace(current.pose, current.torso_xyz)
         _require_workspace(pose_target(current.pose, linear, angular), current.torso_xyz)
         params = self._planning_params()
+        if self._model is not None:
+            self._send_calibrated_pose(arm, current, (linear, angular), params, verify_current)
+            return
         start = current.whole_body[ARM_SLICES[arm]]
         model_origin = self._fk_at(arm, current.whole_body, start, params, verify_current)
         _verify_fk_feedback(model_origin, current.pose)
@@ -645,10 +693,91 @@ class IkPvtBackend:
                 verify_actual_pose_step(point, latest.pose, phase="起步路点对提交前 TF")
                 verify_actual_pose_step(point, latest_model, phase="起步路点对同快照 FK")
                 _require_workspace(_project_from_measured(point, latest, latest_model), latest.torso_xyz)
-        if not _latest_matches_path(path, latest_model, rates):
+        if not _matches_path_timing(path, latest_model, path.poses[-1], rates):
             _defer_arm_path(trajectory, measured, verify_current)
             return
 
+        self._send_checked_path(trajectory, start, joints, measured, path, latest, latest_model,
+                                rates, verify_current)
+
+    def _send_calibrated_pose(self, arm, current, rates, params, verify_current):
+        """Solve once on recent measured joints and validate the exact selected-arm line."""
+        trajectory = self._trajectories[arm]
+        replacing = trajectory.replacing
+        start = current.whole_body[ARM_SLICES[arm]]
+        model_origin = self._fk_at(arm, current.whole_body, start, params, verify_current)
+        self._require_model_agreement(model_origin, current.pose, "标定正解与实测 TF 不同步")
+        desired = _fit_requested_step(model_origin, current.pose, pose_target(model_origin, *rates))
+        joints, target, _ = self._plan(arm, current, model_origin, desired, rates, params,
+                                       verify_current, check_collision=False)
+        if _unresolved_ik_step(start, joints, model_origin, target):
+            trajectory.defer(start, verify_current, start_failure=False)
+            return
+        error = _tcp_intent_error(model_origin, target, rates)
+        if error:
+            raise ArmPlanRejected(error)
+        path = self._verified_path(arm, current, model_origin, joints, target, params,
+                                   rates, verify_current, replacing=replacing)
+        self._check_calibrated_line(arm, current, model_origin, joints, path, rates, params,
+                                    verify_current)
+        if self._active != arm:
+            trajectory.acquire(verify_current)
+            self._active = arm
+            verify_current()
+
+        latest = self._check_latest_start(arm, current, joints, target, verify_current,
+                                          check_cartesian=False)
+        measured = latest.whole_body[ARM_SLICES[arm]]
+        drift = MAX_SELECTED_JOINT_DRIFT_RAD if replacing else MAX_REBASE_DRIFT_RAD
+        if any(abs(before - after) > drift for before, after in zip(start, measured)):
+            raise _ArmFrameUnverified("实测关节已离开本帧规划起点")
+        if not replacing and not _within_pose_delta(
+                current.pose, latest.pose, MAX_START_TCP_DRIFT_M, MAX_START_TCP_DRIFT_RAD):
+            raise _ArmFrameUnverified("实测末端已离开本帧规划起点")
+        latest_model = (model_origin if latest.whole_body == current.whole_body else
+                        self._fk_at(arm, latest.whole_body, measured, params, verify_current))
+        self._require_model_agreement(latest_model, latest.pose, "提交前标定正解与实测 TF 不同步")
+        if not _matches_path_timing(path, latest_model, path.poses[-1], rates):
+            raise _ArmFrameUnverified("最新实测起点无法匹配已验证的时标")
+        if not replacing and not self._safe_suffix(path.poses, latest, latest_model):
+            raise _ArmFrameUnverified("起步路径已超出最新实测末端的允许范围")
+        self._send_checked_path(trajectory, start, joints, measured, path, latest, latest_model,
+                                rates, verify_current)
+
+    @staticmethod
+    def _require_model_agreement(first, second, reason):
+        """Reject this snapshot if independently timed FK/TF origins disagree."""
+        if not _within_pose_delta(first, second, FK_POSITION_ERROR_M, FK_ROTATION_ERROR_RAD):
+            raise _ArmFrameUnverified(reason)
+
+    def _check_calibrated_line(self, arm, feedback, model_origin, joints, path, rates, params,
+                               verify_current):
+        """Prove calibration at the exact anchor/endpoint and retain the native collision gate."""
+        measured = feedback.whole_body[ARM_SLICES[arm]]
+        first = self._native_fk_at(arm, feedback.whole_body, measured, params, verify_current)
+        last = self._native_fk_at(arm, feedback.whole_body, joints, params, verify_current)
+        local_goal = path.poses[-1]
+        self._require_model_agreement(model_origin, first, "标定与厂家起点正解不一致")
+        self._require_model_agreement(feedback.pose, first, "厂家起点正解与实测 TF 不同步")
+        self._require_model_agreement(local_goal, last, "标定与厂家端点正解不一致")
+        verify_actual_pose_step(last, first, phase="厂家端点对厂家起点")
+        verify_actual_pose_step(last, feedback.pose, phase="厂家端点对实测 TF")
+        _require_workspace(last, feedback.torso_xyz)
+        if not _matches_path_timing(path, first, last, rates):
+            raise ArmPlanRejected("厂家端点位移或旋转不符合本帧请求的方向和速度")
+        self._check_joint_line(arm, feedback.whole_body, joints, params, verify_current)
+
+    @staticmethod
+    def _safe_suffix(poses, latest, latest_model):
+        """Check submitted path samples against both latest references and their workspace."""
+        return all(_within_hard_step(point, latest.pose) and
+                   _within_hard_step(point, latest_model) and
+                   _in_workspace(_project_from_measured(point, latest, latest_model), latest.torso_xyz)
+                   for point in poses)
+
+    def _send_checked_path(self, trajectory, start, joints, measured, path, latest, latest_model,
+                           rates, verify_current):
+        """Use the common PVT seam and the exact prevalidated finite tail for both planners."""
         def seam_safe(bracket, fraction, next_pose):
             """Keep the first checked point within one period of the preceding TCP reference."""
             reference = _seam_pose(*bracket, fraction)
@@ -657,10 +786,7 @@ class IkPvtBackend:
 
         def suffix_safe(poses):
             """Keep the exact submitted suffix within both latest Cartesian reference limits."""
-            return all(_within_hard_step(point, latest.pose) and
-                       _within_hard_step(point, latest_model) and
-                       _in_workspace(_project_from_measured(point, latest, latest_model), latest.torso_xyz)
-                       for point in poses)
+            return self._safe_suffix(poses, latest, latest_model)
 
         trajectory.send(start, joints, verify_current,
                         measured=measured, checked=path, seam_safe=seam_safe, suffix_safe=suffix_safe)
@@ -676,6 +802,8 @@ class IkPvtBackend:
         arm_slice = ARM_SLICES[arm]
         for i, (old, new) in enumerate(zip(current.whole_body, latest)):
             if not arm_slice.start <= i < arm_slice.stop and abs(old - new) > MAX_OTHER_JOINT_DRIFT_RAD:
+                if self._model is not None:
+                    raise _ArmFrameUnverified("非选中关节已离开本帧碰撞检查起点")
                 raise RuntimeError("碰撞检查后非选中关节发生移动")
         if any(abs(goal - actual) > MAX_JOINT_STEP_RAD
                for goal, actual in zip(joints, latest[arm_slice])):
@@ -693,7 +821,14 @@ class IkPvtBackend:
 
     def hold_pose(self, arm):
         """Hold the owned controller in place or finish its scoped fallback after a failure."""
-        self._trajectories[arm].hold(lambda: self._selected_joints(arm))
+        trajectory = self._trajectories[arm]
+        try:
+            trajectory.hold(lambda: self._selected_joints(arm))
+        except _MeasuredJointLimit:
+            # An out-of-limit reading cannot be republished as a hold. Preserve the
+            # ARM rejection after a successful scoped STOP+CLEAR, or fail closed otherwise.
+            if self._model is None or trajectory.owned:
+                raise
         if self._active == arm:
             self._active = ARM_NONE
 
@@ -760,6 +895,13 @@ class IkPvtBackend:
         self._owned_tools.remove(arm)
 
 
+def _load_calibrated_model():
+    """Load the robot's official physical calibration only when arm control is enabled."""
+    from galbot_arm_kinematics import load_kinematics
+
+    return load_kinematics(WHOLE_BODY_NAMES)
+
+
 def _configured_backend(robot, sdk, wall_clock, clock):
     """Enable collision-checked arm control only by explicit deployment selection."""
     name = os.environ.get("GALBOT_JOY_ARM_BACKEND", "disabled")
@@ -768,7 +910,10 @@ def _configured_backend(robot, sdk, wall_clock, clock):
     if name != "ik_pvt":
         raise ValueError(f"未识别的手臂控制后端 {name!r}")
     effort = float(os.environ.get("GALBOT_JOY_GRIPPER_EFFORT", str(GRIPPER_EFFORT)))
-    return IkPvtBackend(robot, sdk, wall_clock, effort, clock=clock)
+    model = _load_calibrated_model()
+    if model is None:
+        raise RuntimeError("手臂标定模型加载失败")
+    return IkPvtBackend(robot, sdk, wall_clock, effort, clock=clock, model=model)
 
 
 class ArmController:
@@ -820,13 +965,17 @@ class ArmController:
         started_ns = self._clock()
         if not self._backend.ready(command.arm, verify_current):
             return
-        current = self._backend.read_pose(command.arm, verify_current)
         self._next_pose_ns = started_ns + ARM_UPDATE_NS
-        verify_current()
-        self._pose_arm = command.arm
-        self._backend.send_pose(
-            command.arm, current, command.linear, command.angular, verify_current
-        )
+        try:
+            current = self._backend.read_pose(command.arm, verify_current)
+            verify_current()
+            self._pose_arm = command.arm
+            self._backend.send_pose(
+                command.arm, current, command.linear, command.angular, verify_current
+            )
+        except _ArmFrameUnverified:
+            # This frame never grants a new write. Retain the previous already checked finite tail.
+            return
 
     def _hold_pose(self):
         """Hold only the previously commanded arm; retry via outer cleanup if this fails."""

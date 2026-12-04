@@ -8,7 +8,7 @@ import struct
 MODE_BASE, MODE_ARM, MODE_HEAD, MODE_LEAN = 0, 1, 2, 3
 ARM_NONE, ARM_LEFT, ARM_RIGHT = 0, 1, 2
 COMMAND_TIMEOUT_NS = 300_000_000
-SDK_READY = b"galbot-teleop-ready/arms-head-lean-3"
+SDK_READY = b"galbot-teleop-ready/arms-head-lean-4"
 ZERO2 = (0.0, 0.0)
 ZERO3 = (0.0, 0.0, 0.0)
 ZERO4 = (0.0, 0.0, 0.0, 0.0)
@@ -24,8 +24,8 @@ GRIPPER_FINE_MPS = 0.005
 ROS_GRIPPER_MAX_MPS = 0.010
 # Source monotonic time, epoch, mode/arm/enabled/rotation/precision,
 # then base X, waist, torso, base yaw, arm XYZ, arm RPY, gripper, head yaw/pitch, torso lean.
-# A sixth flag distinguishes source-authorized frames from cancel-only heartbeats.
-PACKET = struct.Struct("!QQ6B14d")
+# Flags distinguish source-authorized heartbeats and verified standalone physical neutral.
+PACKET = struct.Struct("!QQ7B14d")
 UINT64_MAX = (1 << 64) - 1
 
 
@@ -45,6 +45,7 @@ class Command:
     gripper: float = 0.0
     head: tuple = ZERO2
     lean: float = 0.0
+    physical_neutral: bool = False
 
     @property
     def scope(self):
@@ -70,7 +71,7 @@ class Command:
         return Command(
             self.epoch, self.mode, self.arm, self.enabled, self.rotation_mode, self.precision,
             tuple(values[:4]), tuple(values[4:7]), tuple(values[7:10]), values[10],
-            tuple(values[11:13]), values[13],
+            tuple(values[11:13]), values[13], self.physical_neutral,
         )
 
 
@@ -93,13 +94,15 @@ def validate(command, *, legacy_ros=False):
             type(command.arm) is not int or command.arm not in (ARM_NONE, ARM_LEFT, ARM_RIGHT)):
         raise ValueError("遥控模式或选臂无效")
     if any(type(flag) is not bool for flag in
-           (command.enabled, command.rotation_mode, command.precision)):
+           (command.enabled, command.rotation_mode, command.precision, command.physical_neutral)):
         raise ValueError("遥控授权标志无效")
     if (len(command.body) != 4 or len(command.linear) != 3 or len(command.angular) != 3 or
             len(command.head) != 2):
         raise ValueError("遥控速度分量数量无效")
     if not all(math.isfinite(value) for value in command.speeds):
         raise ValueError("遥控速度包含非有限数值")
+    if command.physical_neutral and (command.mode != MODE_ARM or command.enabled or command.moving):
+        raise ValueError("只有真实机械臂中立零帧可以标记物理回中")
     if not command.enabled and command.moving:
         raise ValueError("未使能的遥控指令包含运动")
     if command.mode == MODE_LEAN:
@@ -145,7 +148,7 @@ def _validate_head(command):
 
 def validate_ros_source(command):
     """Enforce original ROS arm and tool limits on the already validated SDK packet."""
-    if command.mode not in (MODE_BASE, MODE_ARM):
+    if command.mode not in (MODE_BASE, MODE_ARM) or command.physical_neutral:
         raise ValueError("ROS 遥控消息只支持底盘与手臂模式")
     linear_limit, angular_limit = ARM_FINE_LIMITS if command.precision else ROS_ARM_NORMAL_LIMITS
     if math.hypot(*command.linear) > linear_limit or math.hypot(*command.angular) > angular_limit:
@@ -180,18 +183,18 @@ def pack(sample_ns, command, live=True):
     """Encode qualified source time or an explicit cancel-only heartbeat."""
     return PACKET.pack(
         sample_ns, command.epoch, command.mode, command.arm, command.enabled,
-        command.rotation_mode, command.precision, live, *command.speeds,
+        command.rotation_mode, command.precision, live, command.physical_neutral, *command.speeds,
     )
 
 
 def unpack(packet):
     """Decode and revalidate the entire packet in the independent SDK process."""
-    sent_ns, epoch, mode, arm, enabled, rotation, precision, live, *values = PACKET.unpack(packet)
-    if any(flag not in (0, 1) for flag in (enabled, rotation, precision, live)):
+    sent_ns, epoch, mode, arm, enabled, rotation, precision, live, neutral, *values = PACKET.unpack(packet)
+    if any(flag not in (0, 1) for flag in (enabled, rotation, precision, live, neutral)):
         raise ValueError("SDK 遥控授权标志无效")
-    cmd = validate(Command(epoch, mode, arm, bool(enabled), bool(rotation), bool(precision))
-                   .with_speeds(values))
-    if not live and (sent_ns != 0 or cmd.enabled):
+    cmd = validate(Command(epoch, mode, arm, bool(enabled), bool(rotation), bool(precision),
+                           physical_neutral=bool(neutral)).with_speeds(values))
+    if not live and (sent_ns != 0 or cmd.enabled or cmd.physical_neutral):
         raise ValueError("仅取消的 SDK 心跳不能包含来源时间或授权")
     return sent_ns, cmd, bool(live)
 
@@ -245,6 +248,8 @@ class PacketBatch:
         self.scope_revoked = False
         self.latest = None
         self.zero_ns = None
+        self.physical_neutral_ns = None
+        self.oldest_arm_motion_ns = None
         self.last_sample_ns = None
         self.stopped = None
         self.cancel = False
@@ -269,11 +274,16 @@ class PacketBatch:
                 self.crossed_scope_boundary = True
                 self.stopped = None
             self.zero_ns = None
+            self.physical_neutral_ns = None
         self.previous = command
         if live:
             if self.last_sample_ns is not None and sample_ns < self.last_sample_ns:
                 raise ValueError("SDK 遥控采样时间倒退")
             self.last_sample_ns = sample_ns
+            if command.mode == MODE_ARM and command.moving and self.oldest_arm_motion_ns is None:
+                self.oldest_arm_motion_ns = sample_ns
+            if command.physical_neutral:
+                self.physical_neutral_ns = sample_ns
         else:
             self.cancel = True
         self.latest = (sample_ns, command)

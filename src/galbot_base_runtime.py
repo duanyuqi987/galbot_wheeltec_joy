@@ -199,7 +199,8 @@ class StandaloneInput:
             if self._manipulator.mode != previous_mode:
                 self._reset_shoulders()
             if self._manipulator.mode != MODE_BASE:
-                self.command = replace(command, epoch=self.epoch)
+                physical_neutral = command.mode == MODE_ARM and self._manipulator.physical_neutral
+                self.command = replace(command, epoch=self.epoch, physical_neutral=physical_neutral)
                 return self.command, sample_ns
         if self._lean is not None:
             command, boundary = self._lean.consume(joy)
@@ -579,7 +580,7 @@ def run_sdk_worker(fd):
             torso_enabled=enabled, arm_backend=arm, head_enabled=head, lean_enabled=lean,
         )
         serve_sdk(connection, session, validate_command=session.validate_command,
-                  apply_body=session.apply_buffered_body if enabled else None)
+                  apply_body=session.apply_buffered_body if enabled else None, arm_expiry_local=True)
 
 
 def main(argv=None):

@@ -59,6 +59,10 @@ class ScopedCommandInterrupted(Exception):
     """Report queued revocation while a scoped command is being prepared."""
 
 
+class ArmSourceExpired(RuntimeError):
+    """Revoke one arm epoch whose original input expired while IPC stayed connected."""
+
+
 class SdkSession:
     """在独立进程内创建 G1 SDK 实例，初始化期间只连接服务。"""
 
@@ -97,10 +101,13 @@ class SdkSession:
             self._head.prepare()
         self._log("银河 G1 SDK 已就绪。请松开 LB 和 RB 并将双摇杆归中，再使用对应肩键操作。")
 
-    def _require_current(self, sent_ns):
-        """复验原始指令及父进程连接，并提供剩余的原始时限（秒）。"""
+    def _require_current(self, sent_ns, *, arm=False):
+        """校验连接与原始时效，只有 IPC 仍在线的 ARM 单帧允许局部撤销。"""
         age = self._clock() - sent_ns
-        if not self._connected() or not 0 <= age < COMMAND_TIMEOUT_NS:
+        connected = self._connected()
+        if arm and connected and age >= COMMAND_TIMEOUT_NS:
+            raise ArmSourceExpired("银河 SDK 发送前指令已超时。")
+        if not connected or not 0 <= age < COMMAND_TIMEOUT_NS:
             raise RuntimeError("银河 SDK 发送前指令已超时或连接断开。请重启遥控入口。")
         return (COMMAND_TIMEOUT_NS - age) / 1_000_000_000
 
@@ -127,10 +134,14 @@ class SdkSession:
         if not self._connected():
             return False
 
+        arm = command.mode == MODE_ARM
+
         def verify_current():
-            """Check queued cancellations before revalidating the original source deadline."""
+            """Prioritize an already expired arm frame over buffered nonzero updates."""
+            if arm and deadline_exceeded(sent_ns, self._clock()):
+                self._require_current(sent_ns, arm=True)
             check_pending()
-            return self._require_current(sent_ns)
+            return self._require_current(sent_ns, arm=arm)
 
         if command.mode == MODE_HEAD:
             self._arms.stop()
@@ -176,6 +187,13 @@ class SdkSession:
             if status != self._sdk.ControlStatus.SUCCESS:
                 raise RuntimeError(f"银河 SDK 停车发送失败 {status!r}")
             self._stop_needed = False
+
+    def stop_arm(self):
+        """Hold the owned arm and its grasp while leaving the active SDK connection open."""
+        if self.accepted_scoped is not None and self.accepted_scoped.mode == MODE_ARM:
+            self.accepted_scoped = None
+        if self._arms is not None:
+            self._arms.stop()
 
     def stop(self):
         """Always attempt base, leg, and owned arm and head cleanup independently."""
@@ -279,7 +297,10 @@ def newest_command(connection, first_packet, ready_ns, previous=None, buffered=(
             if order == "revoke":
                 batch.cancel = True
     latest = batch.result()
-    return (*latest, batch.scope_revoked) if latest is not None else None
+    if latest is None:
+        return None
+    physical_ns = batch.physical_neutral_ns if not batch.cancel else None
+    return (*latest, batch.scope_revoked, physical_ns, batch.oldest_arm_motion_ns)
 
 
 def check_scoped_queue(connection, buffered, scan, ready_ns, validate_command, dispatched):
@@ -318,16 +339,45 @@ def apply_current_motion(session, connection, command, sample_ns, ready_ns, buff
 
 
 def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=None,
-              apply_body=None):
+              apply_body=None, arm_expiry_local=False):
     """Warm up read-only, then enforce source deadlines and new-epoch zero barriers."""
     gate = CommandGate()
     last_received_ns = None
     last_motion_ns = None
     last_scoped_sample = None
     rejected_arm_epoch = None
+    arm_release_required = False
+    arm_resume_after_ns = None
     buffered = []
     blocked_body = ()
     skip_buffered_motion = False
+
+    def reject_arm(epoch, error, *, physical_release=False):
+        """Latch arm revocation until a later real, fresh zero restores authority."""
+        nonlocal last_motion_ns, rejected_arm_epoch, arm_release_required
+        session.stop_arm()
+        last_motion_ns = None
+        gate.armed = False
+        if rejected_arm_epoch != epoch:
+            print(f"机械臂目标已停止：{error}。请松开 LB 并将摇杆归中。", flush=True)
+        rejected_arm_epoch = epoch
+        arm_release_required = arm_release_required or physical_release
+
+    def watchdog(now_ns, *, received=False):
+        """An open ARM transport can outlive an expired source, but cannot renew its motion."""
+        nonlocal last_received_ns
+        if arm_expiry_local and gate.last is not None and gate.last.mode == MODE_ARM:
+            if received:
+                # Receiving a valid IPC packet proves connectivity, even for replayed source data.
+                last_received_ns = now_ns
+            check_sdk_watchdog(session, last_received_ns, None, now_ns)
+            if deadline_exceeded(last_motion_ns, now_ns):
+                reject_arm(gate.last.epoch, "手臂原始输入已过期", physical_release=True)
+                return True
+            return False
+        check_sdk_watchdog(session, last_received_ns, last_motion_ns, now_ns)
+        return False
+
     if validate_command is None:
         validate_command = session.validate_command
     connection.settimeout(WATCHDOG_PERIOD)
@@ -344,7 +394,7 @@ def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=
                 try:
                     packet = connection.recv(PACKET.size + 1)
                 except socket.timeout:
-                    check_sdk_watchdog(session, last_received_ns, last_motion_ns, clock())
+                    watchdog(clock())
                     continue
                 remaining = ()
             if not packet:
@@ -354,11 +404,13 @@ def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=
                                     dispatched=last_scoped_sample)
             suppress_motion, skip_buffered_motion = skip_buffered_motion, False
             now_ns = clock()
-            check_sdk_watchdog(session, last_received_ns, last_motion_ns, now_ns)
+            if watchdog(now_ns, received=True):
+                now_ns = clock()
             if latest is None:
                 continue
             last_received_ns = now_ns
-            sample_ns, command, zero_ns, live, crossed_scope_boundary, scope_revoked = latest
+            (sample_ns, command, zero_ns, live, crossed_scope_boundary, scope_revoked,
+             physical_ns, oldest_arm_ns) = latest
             if blocked_body:
                 command = command.with_speeds(tuple(
                     0.0 if index in blocked_body else speed
@@ -372,6 +424,13 @@ def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=
                 session.stop()
                 last_motion_ns = None
                 now_ns = clock()
+            if arm_expiry_local and (deadline_exceeded(oldest_arm_ns, now_ns) or
+                                     (command.mode == MODE_ARM and live and
+                                      deadline_exceeded(sample_ns, now_ns))):
+                reject_arm(command.epoch, "手臂原始输入已过期", physical_release=True)
+                now_ns = clock()
+                if command.mode == MODE_ARM and live and deadline_exceeded(sample_ns, now_ns):
+                    continue
             fresh = live and 0 <= now_ns - sample_ns < COMMAND_TIMEOUT_NS
             if not fresh:
                 session.stop()
@@ -379,6 +438,16 @@ def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=
                 gate.armed = False
                 if command.moving:
                     raise RuntimeError("银河 SDK 收到过期速度。请重启遥控入口。")
+                continue
+            if arm_release_required and command.mode == MODE_ARM:
+                if physical_ns is None or not 0 <= now_ns - physical_ns < COMMAND_TIMEOUT_NS:
+                    continue
+                arm_release_required = False
+                rejected_arm_epoch = None
+                arm_resume_after_ns = sample_ns
+                suppress_motion = True
+            if (command.mode == MODE_ARM and command.moving and arm_resume_after_ns is not None and
+                    sample_ns <= arm_resume_after_ns):
                 continue
             if command.mode == MODE_ARM and command.epoch == rejected_arm_epoch:
                 if command.enabled or command.moving:
@@ -401,16 +470,16 @@ def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=
                     elif not apply_current_motion(session, connection, command, sample_ns,
                                                   ready_ns, buffered, validate_command):
                         return
+                except ArmSourceExpired:
+                    if not arm_expiry_local:
+                        raise
+                    reject_arm(command.epoch, "手臂原始输入已过期", physical_release=True)
                 except ScopedCommandInterrupted:
                     session.stop()
                     last_motion_ns = None
                     skip_buffered_motion = True
                 except ArmPlanRejected as error:
-                    session.stop()
-                    last_motion_ns = None
-                    gate.armed = False
-                    rejected_arm_epoch = command.epoch
-                    print(f"机械臂目标已停止：{error}。请松开 LB 并将摇杆归中。", flush=True)
+                    reject_arm(command.epoch, error)
             else:
                 session.stop()
     finally:
