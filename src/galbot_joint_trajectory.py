@@ -238,6 +238,7 @@ class ScopedJointTrajectory:
         self._segment = None
         self._permission = None
         self._progress_anchor = None
+        self._deferred_start_ns = None
         self._hold_failure = None
         self._pending_cleanup = set()
 
@@ -285,10 +286,17 @@ class ScopedJointTrajectory:
         """Expose whether this command may prepare a moving entry rather than a start ramp."""
         return self._permission == "replace"
 
-    def defer(self, verify_current):
-        """Release this frame's submission permission without extending a prior segment."""
+    def defer(self, measured, verify_current):
+        """Discard this frame and preserve the deadline for progress or a compatible start."""
         self._permission = None
         verify_current()
+        now_ns = self._clock()
+        if self._segment is not None:
+            self._track_progress(measured, now_ns)
+        elif self._deferred_start_ns is None:
+            self._deferred_start_ns = now_ns
+        elif now_ns - self._deferred_start_ns >= PROGRESS_DEADLINE_NS:
+            raise RuntimeError(f"{self._group} 关节轨迹实测起点持续无法匹配")
 
     def _running(self, verify_current):
         """Verify the current source around an exact-group native status read."""
@@ -423,6 +431,7 @@ class ScopedJointTrajectory:
     def _publish(self, trajectory, start, goal, measured, samples, poses, verify_current):
         """Publish one batch without the manufacturer's synchronous trajectory target RPC."""
         status = self._robot.set_joint_commands_batch(trajectory)
+        self._deferred_start_ns = None
         self._segment = _Segment(self._clock(), start, goal, measured, samples, poses)
         try:
             verify_current()
@@ -458,6 +467,7 @@ class ScopedJointTrajectory:
         self._segment = None
         self._permission = None
         self._progress_anchor = None
+        self._deferred_start_ns = None
         if self._pending_cleanup:
             self._retry_cleanup()
             return

@@ -200,15 +200,16 @@ def _tcp_delta(before, after):
             tuple(axis * factor for axis in relative))
 
 
-def _verify_tcp_intent(before, after, rates):
-    """Reject opposite motion and measurable excursion in an uncommanded TCP component."""
+def _tcp_intent_error(before, after, rates):
+    """Describe opposite motion or excursion in an uncommanded TCP component."""
     for change, request, inactive in zip(_tcp_delta(before, after), rates,
                                          (INACTIVE_TRANSLATION_M, INACTIVE_ROTATION_RAD)):
         if any(request):
             if sum(delta * command for delta, command in zip(change, request)) <= 0.0:
-                raise ArmPlanRejected("手臂实测正解方向与请求不一致")
+                return "手臂实测正解方向与请求不一致"
         elif math.hypot(*change) > inactive + 1e-9:
-            raise ArmPlanRejected("手臂未请求的末端分量发生漂移")
+            return "手臂未请求的末端分量发生漂移"
+    return None
 
 
 def _rate_ratio(before, after, rates, duration, *, noise=(0.0, 0.0)):
@@ -248,6 +249,15 @@ def _safe_first_waypoint(path, measured, latest_pose, rates):
         if delta * (axis[-1] - axis[0]) <= 0.0 or abs(delta) > peak + MIN_PROGRESS_RAD:
             return False
     return True
+
+
+def _latest_matches_path(path, measured, latest_pose, rates, replacing):
+    """Determine whether an originally valid path still fits the newly measured origin."""
+    duration = TRAVEL_SECONDS * ((len(path.positions) - 1) / (POINT_COUNT - 1))
+    end_pose = path.poses[-1]
+    return (_tcp_intent_error(latest_pose, end_pose, rates) is None and
+            _rate_ratio(latest_pose, end_pose, rates, duration) <= 1.0 + 1e-8 and
+            (replacing or _safe_first_waypoint(path, measured, latest_pose, rates)))
 
 
 def _timed_count(count, ratio):
@@ -473,7 +483,9 @@ class IkPvtBackend:
                 raise ArmPlanRejected("手臂末端超出相对躯干的工作范围")
         joints, candidate_pose, params = self._plan(arm, current, target_pose, verify_current)
         rates = linear, angular
-        _verify_tcp_intent(current.pose, candidate_pose, rates)
+        error = _tcp_intent_error(current.pose, candidate_pose, rates)
+        if error:
+            raise ArmPlanRejected(error)
         trajectory = self._trajectories[arm]
         path = self._verified_path(arm, current, joints, candidate_pose, params, rates, verify_current,
                                    replacing=trajectory.replacing)
@@ -484,15 +496,15 @@ class IkPvtBackend:
         measured, latest_pose = self._check_latest_start(
             arm, current, joints, candidate_pose, verify_current
         )
-        if not trajectory.replacing and not _safe_first_waypoint(path, measured, latest_pose, rates):
-            trajectory.defer(verify_current)
-            return
-        _verify_tcp_intent(latest_pose, candidate_pose, rates)
         for point in path.poses:
             verify_actual_pose_step(point, latest_pose)
-        duration = TRAVEL_SECONDS * ((len(path.positions) - 1) / (POINT_COUNT - 1))
-        if _rate_ratio(latest_pose, candidate_pose, rates, duration) > 1.0 + 1e-8:
-            raise ArmPlanRejected("手臂最新实测末端已使轨迹超过请求速度")
+        start = current.whole_body[ARM_SLICES[arm]]
+        origin_shifted = any(abs(old - actual) > MAX_SELECTED_JOINT_DRIFT_RAD
+                             for old, actual in zip(start, measured))
+        if origin_shifted or not _latest_matches_path(path, measured, latest_pose, rates,
+                                                      trajectory.replacing):
+            trajectory.defer(measured, verify_current)
+            return
 
         def seam_safe(bracket, fraction, next_pose):
             """Keep the first checked point within one period of the preceding TCP reference."""
@@ -500,21 +512,18 @@ class IkPvtBackend:
             return (not _opposes_waypoint_request(reference, next_pose, rates) and
                     _rate_ratio(reference, next_pose, rates, POINT_SPACING_S) <= 1.0 + 1e-8)
 
-        trajectory.send(current.whole_body[ARM_SLICES[arm]], joints, verify_current,
+        trajectory.send(start, joints, verify_current,
                         measured=measured, checked=path, seam_safe=seam_safe)
 
     def _check_latest_start(self, arm, current, joints, candidate_pose, verify_current):
-        """Fail before submission if the collision-checked origin has drifted too far."""
+        """Read the latest feedback and enforce hard step and nonselected-body limits."""
         side = SIDE_NAMES[arm]
         latest_pose = self._transform(f"{side}_end_effector_mount_link", verify_current)
         verify_actual_pose_step(candidate_pose, latest_pose)
         latest = self._whole_body(arm, verify_current)
         arm_slice = ARM_SLICES[arm]
         for i, (old, new) in enumerate(zip(current.whole_body, latest)):
-            if arm_slice.start <= i < arm_slice.stop:
-                if abs(old - new) > MAX_SELECTED_JOINT_DRIFT_RAD:
-                    raise ArmPlanRejected("手臂实测起点已偏离通过碰撞检查的路径起点")
-            elif abs(old - new) > MAX_OTHER_JOINT_DRIFT_RAD:
+            if not arm_slice.start <= i < arm_slice.stop and abs(old - new) > MAX_OTHER_JOINT_DRIFT_RAD:
                 raise RuntimeError("碰撞检查后非选中关节发生移动")
         if any(abs(goal - actual) > MAX_JOINT_STEP_RAD
                for goal, actual in zip(joints, latest[arm_slice])):
