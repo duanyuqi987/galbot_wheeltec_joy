@@ -1832,5 +1832,180 @@ class CalibratedArmTest(unittest.TestCase):
         self.assertEqual(self.robot.writes, [])
 
 
+class PointCalibratedModel(LinearCalibratedModel):
+    """Map two selected joints to base-X and local yaw for point-path tests."""
+
+    def pose(self, side, whole_body, joints):
+        """Return the expected named arm pose with an optional interior-only bow."""
+        x, y, z, *_ = super().pose(side, whole_body, joints)
+        return (x, y + self.bow(joints[0]) + joints[2], z,
+                0.0, 0.0, math.sin(joints[1] / 2), math.cos(joints[1] / 2))
+
+    def bow(self, position):
+        """Keep the default joint line straight in the uncommanded Cartesian axis."""
+        return 0.0
+
+    def solve(self, side, whole_body, desired, limits, max_step, verify_current):
+        """Preserve the selected arm seed and solve the exact requested X/yaw."""
+        solution = super().solve(side, whole_body, desired, limits, max_step, verify_current)
+        if solution is None or self.joint_override is not None:
+            return solution
+        return (solution[0], 2 * math.atan2(desired[5], desired[6]),
+                desired[1] - 0.2 - self.bow(solution[0]), *solution[3:])
+
+
+class ArmPointTest(unittest.TestCase):
+    """Check one finite point step from the ordinary ArmController entry."""
+
+    def setUp(self):
+        """Use an independent fake native FK, full arm snapshots and SDK write recorder."""
+        self.robot = NativeArmRobot()
+        self.planner = NativePlanner()
+        self.model = PointCalibratedModel()
+        self.now = 1_000_000_000
+        self.edges = {}
+        self.planner.collision_result = [False] * 9
+        self.planner.forward_kinematics_by_state = self.native_fk
+        self.sdk = fake_sdk(self.planner)
+        self.driver = arms.ArmController(
+            self.robot, self.sdk, lambda: self.now, lambda: self.robot.ns,
+            backend_factory=lambda robot, sdk, wall, clock: arms.IkPvtBackend(
+                robot, sdk, wall, clock=clock, model=self.model))
+
+    def native_fk(self, frame, state, reference, params):
+        """Check the two submitted endpoints using separate pose arithmetic."""
+        self.planner.calls.append(("fk", frame, state, reference, params))
+        index = 7 if frame.startswith("left") else 14
+        x, theta = state.whole_body_joint[index:index+2]
+        return "ok", (0.4 + 0.25 * x, 0.2, 1.0, 0, 0,
+                      math.sin(theta / 2), math.cos(theta / 2))
+
+    def move(self, point_id, *, arm=protocol.ARM_LEFT, fine=False, angular=False, sign=1,
+             edge_ns=None, verify_current=lambda: None):
+        """Send a live pulse or its same-ID keeper with a small directional joystick value."""
+        request = (0.004 * sign, 0, 0)
+        command = protocol.Command(1, protocol.MODE_ARM, arm, True, angular, fine,
+                                   linear=protocol.ZERO3 if angular else request,
+                                   angular=(0, 0, request[0]) if angular else protocol.ZERO3)
+        self.now += 1
+        edge = self.edges.setdefault(point_id, self.now if edge_ns is None else edge_ns)
+        self.driver.drive(SimpleNamespace(**{**vars(command), "point_id": edge}), verify_current)
+
+    def test_point_sizes_rates_and_exact_collision_line_for_two_arm_layers(self):
+        for arm, fine, angular, sign in ((protocol.ARM_LEFT, False, False, 1),
+                                         (protocol.ARM_RIGHT, True, False, -1),
+                                         (protocol.ARM_LEFT, False, True, -1),
+                                         (protocol.ARM_RIGHT, True, True, 1)):
+            with self.subTest(arm=arm, fine=fine, angular=angular):
+                self.setUp()
+                self.move(1, arm=arm, fine=fine, angular=angular, sign=sign)
+                self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+                trajectory = self.robot.writes[-1][1]
+                part = arms.ARM_SLICES[arm]
+                self.assertEqual(trajectory.joint_names, list(arms.WHOLE_BODY_NAMES[part]))
+                self.assertLessEqual(len(trajectory.points), 100)
+                for index, point in enumerate(trajectory.points, 1):
+                    self.assertAlmostEqual(point.time_from_start_second, index * 0.008)
+                index, conversion = (1, 180 / math.pi) if angular else (0, 0.25)
+                positions = [p.joint_command_vec[index].position for p in trajectory.points]
+                target, rate = ((0.8, 5) if fine else (3, 15)) if angular else (
+                    (0.005, 0.02) if fine else (0.02, 0.06))
+                self.assertAlmostEqual(positions[-1] * conversion, sign * target)
+                self.assertLessEqual(max(abs(b - a) for a, b in zip(positions, positions[1:]))
+                                     * conversion, rate * 0.008 + 1e-12)
+                self.assertLessEqual(max(abs(b - a) for a, b in zip(positions, positions[1:])),
+                                     0.30 * 0.008 + 1e-12)
+                checks = [(op, *args) for op, *args in self.planner.calls if op != "init"]
+                self.assertEqual([op for op, *_ in checks], ["fk", "fk", "collision"])
+                self.assertEqual(len(checks[-1][1]), 9)
+                for body in (s.whole_body_joint for s in checks[-1][1]):
+                    self.assertEqual(body[:part.start] + body[part.stop:], [0.0] * 14)
+                    self.assertTrue(any(abs(body[part.start + index] - p) < 1e-12 for p in positions))
+                self.assertGreater(len(self.model.solves), 1)
+
+    def test_same_id_and_busy_new_id_never_publish_after_completion(self):
+        self.move(1)
+        trajectory = self.robot.writes[-1][1]
+        self.now += 50_000_000
+        self.robot.execution_status = ["running"]
+        self.move(1)
+        self.move(2, sign=-1)
+        end_ns = self.edges[1] + round(trajectory.points[-1].time_from_start_second * 1e9)
+        self.now = end_ns + 1
+        goal = trajectory.points[-1].joint_command_vec[0].position
+        self.robot.joint_hook = lambda name: goal if name == "left_arm_joint1" else 0.0
+        self.robot.pose = (0.4 + 0.25 * goal, *self.robot.pose[1:])
+        self.robot.execution_status = ["completed"]
+        self.move(2, sign=-1)
+        self.move(1)
+        self.move(3, edge_ns=end_ns - 50_000_000, sign=-1)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+        self.move(4, sign=-1)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory", "trajectory"])
+
+    def test_stationary_point_reports_group_reject_and_release_holds_that_arm(self):
+        self.move(1, arm=protocol.ARM_RIGHT)
+        self.robot.execution_status = ["running"]
+        self.now += 300_000_000
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "未推进"):
+            self.move(1, arm=protocol.ARM_RIGHT)
+        self.driver.stop()
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory", "pose"])
+        self.assertEqual(tuple(self.robot.writes[-1][1].target_group_trajectory_map), ("right_arm",))
+
+    def test_trigger_between_scheduled_end_and_verified_completion_is_consumed(self):
+        self.move(1)
+        trajectory = self.robot.writes[-1][1]
+        goal = trajectory.points[-1].joint_command_vec[0].position
+        nominal = self.now + round(trajectory.points[-1].time_from_start_second * 1e9)
+        self.now = nominal - 20_000_000
+        self.robot.execution_status = ["running"]
+        self.robot.joint_hook = lambda name: goal * 0.99 if name == "left_arm_joint1" else 0.0
+        self.move(1)
+        self.now = nominal + 50_000_000
+        self.robot.execution_status = ["completed"]
+        self.robot.joint_hook = lambda name: goal if name == "left_arm_joint1" else 0.0
+        self.robot.pose = (0.4 + 0.25 * goal, *self.robot.pose[1:])
+        self.move(2, edge_ns=nominal + 10_000_000)
+        self.move(2)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+        self.move(3, sign=-1)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory", "trajectory"])
+
+    def test_other_arm_movement_invalidates_only_the_running_point(self):
+        self.move(1)
+        self.now += 50_000_000
+        self.robot.execution_status = ["running"]
+        self.robot.joint_hook = lambda name: 0.003 if name == "right_arm_joint1" else 0.0
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "非选中关节"):
+            self.move(1)
+        self.driver.stop()
+        native = self.robot.writes[-1][1]
+        self.assertEqual(tuple(native.target_group_trajectory_map), ("left_arm",))
+
+    def test_original_edge_expires_during_fresh_heartbeat_planning(self):
+        def slow_collision():
+            """Advance beyond the click deadline while a newer keeper stays authorized."""
+            self.now += 20_000_000
+
+        self.planner.collision_hook = slow_collision
+        with self.assertRaisesRegex(arms.ArmSourceExpired, "原始边沿已超时"):
+            self.move(1, edge_ns=self.now - 290_000_000, verify_current=lambda: 0.25)
+        self.assertEqual(self.robot.writes, [])
+        self.move(1, verify_current=lambda: 0.25)
+        self.assertEqual(self.robot.writes, [])
+
+    def test_collision_and_uncommanded_interior_bow_reject_before_output(self):
+        self.planner.collision_result[4] = True
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "碰撞"):
+            self.move(1)
+        self.assertEqual(self.robot.writes, [])
+        self.planner.collision_result[4] = False
+        self.model.bow = lambda q: 0.003 * math.sin(math.pi * q / 0.08)
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "偏离"):
+            self.move(2)
+        self.assertEqual(self.robot.writes, [])
+
+
 if __name__ == "__main__":
     unittest.main()

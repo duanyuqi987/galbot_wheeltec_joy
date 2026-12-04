@@ -8,6 +8,8 @@ POINT_SPACING_NS = 8_000_000
 POINT_SPACING_S = 0.008
 POINT_COUNT = 13
 MAX_POINT_COUNT = 25
+MAX_FIXED_POINT_COUNT = 100
+POINT_END_TOLERANCE_RAD = 0.00025
 TRAJECTORY_NS = POINT_COUNT * POINT_SPACING_NS
 # A 50 ms input period leaves about 34–43 ms after measured native planning latency.
 REFRESH_NS = 32_000_000
@@ -104,6 +106,10 @@ class CheckedPath(NamedTuple):
 
     positions: tuple
     poses: tuple
+
+
+class FixedPointExecutionError(RuntimeError):
+    """A finite point path failed within its own native controller group."""
 
 
 class _Segment(NamedTuple):
@@ -242,16 +248,16 @@ class ScopedJointTrajectory:
         self._hold_failure = None
         self._pending_cleanup = set()
 
-    def _check(self, status, operation):
+    def _check(self, status, operation, error_type=RuntimeError):
         """Raise a scoped error unless the SDK accepts the requested write."""
         if status != self._sdk.ControlStatus.SUCCESS:
-            raise RuntimeError(f"{self._group} {operation}失败 {status!r}")
+            raise error_type(f"{self._group} {operation}失败 {status!r}")
 
-    def acquire(self, verify_current):
+    def acquire(self, verify_current, *, error_type=RuntimeError):
         """Claim stop responsibility after a successful switch or reuse our last hold."""
         verify_current()
         if not self._held:
-            self._check(self._robot.switch_controller(self._controller), "控制器切换")
+            self._check(self._robot.switch_controller(self._controller), "控制器切换", error_type)
         self.owned = True
         self._held = False
 
@@ -302,7 +308,7 @@ class ScopedJointTrajectory:
             return False
         return True
 
-    def _running(self, verify_current):
+    def _running(self, verify_current, error_type=RuntimeError):
         """Verify the current source around an exact-group native status read."""
         verify_current()
         statuses = self._robot.check_trajectory_execution_status([self._group])
@@ -313,9 +319,9 @@ class ScopedJointTrajectory:
                 return False
             if statuses[0] == native.RUNNING:
                 return True
-        raise RuntimeError(f"{self._group} 关节轨迹执行状态异常 {statuses!r}")
+        raise error_type(f"{self._group} 关节轨迹执行状态异常 {statuses!r}")
 
-    def _track_progress(self, measured, now_ns):
+    def _track_progress(self, measured, now_ns, error_type=RuntimeError):
         """Retain the last actual forward advance and its deadline across replacements."""
         if self._progress_anchor is None:
             self._progress_anchor = (measured, now_ns)
@@ -324,7 +330,52 @@ class ScopedJointTrajectory:
         if _forward_progress(self._segment, anchor, measured):
             self._progress_anchor = (measured, now_ns)
         elif now_ns - anchor_ns >= PROGRESS_DEADLINE_NS:
-            raise RuntimeError(f"{self._group} 关节轨迹实测位置未推进")
+            raise error_type(f"{self._group} 关节轨迹实测位置未推进")
+
+    def fixed_point_ready(self, verify_current, read_positions):
+        """Observe a finite path without replacements; clear it only at its measured goal."""
+        if self._pending_cleanup:
+            raise FixedPointExecutionError(f"{self._group} 轨迹故障清理未完成")
+        segment = self._segment
+        if segment is None:
+            return True
+        running = self._running(verify_current, FixedPointExecutionError)
+        elapsed = self._clock() - segment.sent_ns
+        if running and elapsed >= segment.duration_ns + STATUS_GRACE_NS:
+            raise FixedPointExecutionError(f"{self._group} 单次关节轨迹执行超时")
+        measured = read_positions()
+        now_ns = self._clock()
+        elapsed = now_ns - segment.sent_ns
+        distance = max(map(abs, _difference(segment.goal, segment.start)))
+        tolerance = min(POINT_END_TOLERANCE_RAD, distance * 0.1)
+        at_goal = all(abs(goal - actual) <= tolerance for goal, actual in zip(segment.goal, measured))
+        if not at_goal:
+            self._track_progress(measured, now_ns, FixedPointExecutionError)
+        if elapsed < segment.duration_ns or running:
+            return False
+        if not at_goal:
+            if elapsed >= segment.duration_ns + STATUS_GRACE_NS:
+                raise FixedPointExecutionError(f"{self._group} 单次轨迹结束但实测未到达目标")
+            return False
+        self._segment = None
+        self._progress_anchor = None
+        return True
+
+    def send_fixed_point(self, path, measured, verify_current, verify_after):
+        """Publish exactly one previously checked finite path with no running predecessor."""
+        positions = path.positions
+        if (not self.owned or self._segment is not None or self._pending_cleanup or
+                not 2 <= len(positions) <= MAX_FIXED_POINT_COUNT or len(positions) != len(path.poses)):
+            raise FixedPointExecutionError(f"{self._group} 单次关节轨迹未取得执行许可")
+        _check_positions(self._names, measured)
+        for point in positions:
+            _check_positions(self._names, point)
+        trajectory = _encode_path(self._sdk, self._names, positions)
+        verify_current()
+        self._publish(trajectory, positions[0], positions[-1], measured, positions, path.poses,
+                      verify_after, error_type=FixedPointExecutionError)
+        self._progress_anchor = (measured, self._segment.sent_ns)
+        return self._segment.sent_ns + self._segment.duration_ns
 
     def _splice_still_valid(self, first, direction):
         """Recheck the live position seam and optional axis rates immediately before publishing."""
@@ -436,7 +487,8 @@ class ScopedJointTrajectory:
         lower, fraction = _sample_interval(segment, age_ns)
         return seam_safe(segment.poses[lower:lower + 2], fraction, path.poses[index])
 
-    def _publish(self, trajectory, start, goal, measured, samples, poses, verify_current):
+    def _publish(self, trajectory, start, goal, measured, samples, poses, verify_current, *,
+                 error_type=RuntimeError):
         """Publish one batch without the manufacturer's synchronous trajectory target RPC."""
         status = self._robot.set_joint_commands_batch(trajectory)
         self._deferred_start_ns = None
@@ -444,9 +496,9 @@ class ScopedJointTrajectory:
         try:
             verify_current()
         except Exception:
-            self._check(status, "关节轨迹发送")
+            self._check(status, "关节轨迹发送", error_type)
             raise
-        self._check(status, "关节轨迹发送")
+        self._check(status, "关节轨迹发送", error_type)
 
     def _retry_cleanup(self):
         """Try any unresolved group stop and CLEAR independently, retaining the hold error."""
