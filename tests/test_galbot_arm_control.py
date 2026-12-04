@@ -318,6 +318,8 @@ class NativePlanner:
         self.calls = []
         self.fail = set()
         self.result_override = None
+        self.ik_targets = []
+        self.ik_hook = lambda: None
         self.collision_result = [False, False, False]
         self.fk_offset = (0, 0, 0, 0, 0, 0, 0)
         self.fk_origin_offset = (0, 0, 0, 0, 0, 0, 0)
@@ -341,9 +343,12 @@ class NativePlanner:
         state = reference_robot_states
         self.calls.append(("ik", chains, target_frame, reference_frame, state,
                            enable_collision_check, params))
+        self.ik_targets.append(tuple(pose))
         current = state.whole_body_joint[7:14] if chains == ["left_arm"] else state.whole_body_joint[14:]
         result = {chains[0]: [position + 0.005 for position in current]}
-        if self.result_override is not None:
+        if callable(self.result_override):
+            result = self.result_override(pose, chains[0], current)
+        elif self.result_override is not None:
             result = self.result_override
         if self.ik_params is params:
             self.start_pose = tuple(self.pose_from(current))
@@ -354,6 +359,7 @@ class NativePlanner:
         self.ik_params = params
         self.start_joints = current
         self.goal_joints = result.get(chains[0])
+        self.ik_hook()
         return "fault" if "ik" in self.fail else "ok", result
 
     def origin_from_feedback(self):
@@ -675,6 +681,112 @@ class IkPvtBackendTest(unittest.TestCase):
                 goal = tuple(j.position for j in path.points[-1].joint_command_vec)
                 solved = arms._normalized_fk(self.planner.pose_from(goal))
                 arms.verify_actual_pose_step(solved, self.robot.pose)
+
+    def test_finite_redundant_joint_branch_tries_one_same_snapshot_half_step(self):
+        """A real branch jump has valid joints and an invalid distance from the seed."""
+        for direction in (1.0, -1.0):
+            with self.subTest(direction=direction):
+                self.setUp()
+
+                def branch(pose, group, seed):
+                    """Use the distant IK branch at full roll and a nearby one at half roll."""
+                    _, rotation = arms._tcp_delta(self.robot.pose, pose)
+                    first, third = (0.11, 0.05) if math.hypot(*rotation) > math.radians(0.3) else (0.00699, 0.003)
+                    delta = (direction * first, 0.0, direction * third, 0.0, 0.0, 0.0, 0.0)
+                    return {group: [position + step for position, step in zip(seed, delta)]}
+
+                self.planner.result_override = branch
+                turn = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True, True,
+                                        angular=(direction * math.radians(7.0), 0, 0))
+                self.driver.drive(turn, lambda: None)
+                paths = [call for call in self.planner.calls if call[0] == "ik"]
+                self.assertEqual(len(paths), 2)
+                self.assertEqual(paths[0][4].whole_body_joint, paths[1][4].whole_body_joint)
+                full, half = (arms._tcp_delta(self.robot.pose, pose)[1][0]
+                              for pose in self.planner.ik_targets)
+                self.assertAlmostEqual(half, full * 0.5)
+                self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+                final = self.robot.writes[-1][1].points[-1].joint_command_vec
+                self.assertAlmostEqual(final[0].position, direction * 0.00699)
+                self.assertEqual(sum(call[0] == "collision" for call in self.planner.calls), 1)
+                self.driver.stop()
+                self.assertEqual(tuple(self.robot.writes[-1][1].target_group_trajectory_map), ("left_arm",))
+
+    def test_bad_ik_limit_or_shape_never_uses_a_shorter_request(self):
+        """A large but finite first axis cannot hide a hard failure in a later joint."""
+        low, high = arms.ARM_LIMITS[protocol.ARM_LEFT][-1]
+        cases = ((high - 0.0001, high + 0.0001), (low + 0.0001, low - 0.0001),
+                 (0.0, float("nan")))
+        for seed, value in cases:
+            with self.subTest(value=value):
+                self.setUp()
+                self.robot.joint_hook = lambda name: seed if name == "left_arm_joint7" else 0.0
+                self.planner.result_override = {"left_arm": [0.095, 0, 0, 0, 0, 0, value]}
+                with self.assertRaises(RuntimeError):
+                    self.move(protocol.ARM_LEFT)
+                self.assertEqual(len(self.planner.ik_targets), 1)
+                self.assertEqual(self.robot.writes, [])
+
+    def test_native_ik_fault_is_not_a_recoverable_joint_branch(self):
+        """A native motion failure must not consume the geometry retry budget."""
+        self.planner.fail = {"ik"}
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "逆解拒绝本次目标"):
+            self.move(protocol.ARM_LEFT)
+        self.assertEqual(len(self.planner.ik_targets), 1)
+        self.assertEqual(self.robot.writes, [])
+
+    def test_reanchor_does_not_expand_shortened_intent_or_retry_a_second_jump(self):
+        """Refreshing the noise-level snapshot preserves one shrink budget for the source frame."""
+        self.robot.switch_hook = lambda: setattr(
+            self.robot, "joint_hook", lambda name: 0.0001 if name == "right_arm_joint1" else 0.0
+        )
+
+        def branch(pose, group, seed):
+            """Jump on the full request and again after reanchoring, outside the only retry."""
+            _, rotation = arms._tcp_delta(self.robot.pose, pose)
+            step = 0.095 if math.hypot(*rotation) > math.radians(0.3) or len(self.planner.ik_targets) >= 3 else 0.005
+            return {group: [seed[0] + step, *seed[1:]]}
+
+        self.planner.result_override = branch
+        turn = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True, True,
+                                angular=(math.radians(7), 0, 0))
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "关节单步范围"):
+            self.driver.drive(turn, lambda: None)
+        self.assertEqual(len(self.planner.ik_targets), 3)
+        full, half, rebased = (arms._tcp_delta(self.robot.pose, pose)[1][0]
+                               for pose in self.planner.ik_targets)
+        self.assertAlmostEqual(half, full * 0.5)
+        self.assertAlmostEqual(rebased, half)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch"])
+
+    def test_cancel_returning_from_branch_jump_preserves_owned_arm_hold(self):
+        """A release queued during the native query prevents even the read-only half-step retry."""
+        self.move(protocol.ARM_LEFT)
+        segment = self.robot.writes[-1][1]
+        measured = tuple(j.position for j in segment.points[-1].joint_command_vec)
+        self.robot.pose = tuple(self.planner.pose_from(measured))
+        self.robot.position = measured[0]
+        self.now = motion.TRAJECTORY_NS
+        self.planner.result_override = {"left_arm": [0.095] * 7}
+        canceled = [False]
+        self.planner.ik_hook = lambda: canceled.__setitem__(0, True)
+
+        def verify():
+            """Fail the post-query authorization check as soon as release is available."""
+            if canceled[0]:
+                raise RuntimeError("queued release")
+
+        command = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                                   linear=(0.02, 0, 0))
+        with self.assertRaisesRegex(RuntimeError, "queued release"):
+            self.driver.drive(command, verify)
+        self.assertEqual(len(self.planner.ik_targets), 2)
+        self.driver.stop()
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory", "pose"])
+        hold = self.robot.writes[-1][1].target_group_trajectory_map
+        self.assertEqual(tuple(hold), ("left_arm",))
+        self.assertEqual(tuple(j.position for j in hold["left_arm"].group_commands[0].joint_commands),
+                         measured)
 
     def test_shortened_live_candidate_still_requires_a_new_collision_check(self):
         """A smaller inverse solution must not inherit the earlier path's collision result."""
@@ -1321,6 +1433,8 @@ class IkPvtBackendTest(unittest.TestCase):
             self.driver.drive(cmd, lambda: 0.08)
         calls = [call for call in self.planner.calls if call[0] == "ik"]
         self.assertEqual(len(calls), 2)
+        initial, shortened = (pose[0] - self.robot.pose[0] for pose in self.planner.ik_targets)
+        self.assertAlmostEqual(shortened, initial * 0.5)
         self.assertEqual(calls[-1][-1].timeout, 0.08)
         self.assertEqual(self.robot.writes, [])
 

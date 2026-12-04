@@ -66,6 +66,10 @@ class ArmPlanRejected(RuntimeError):
     """Reject an unsafe or unsolved arm target without invalidating the body transport."""
 
 
+class _JointStepTooLarge(ArmPlanRejected):
+    """Report a finite in-range IK solution that moved too far from its seed."""
+
+
 class ArmFeedback(NamedTuple):
     """Validated whole-body joints, selected TCP, and physical torso reference."""
 
@@ -166,9 +170,16 @@ def check_candidate_joints(solution, arm, current):
     candidate = solution[side]
     if not isinstance(candidate, (list, tuple)) or len(candidate) != 7:
         raise RuntimeError("手臂逆解必须包含七个关节角度")
-    for proposed, previous, limits in zip(candidate, current, ARM_LIMITS[arm]):
-        if not limits[0] <= proposed <= limits[1] or abs(proposed - previous) > MAX_JOINT_STEP_RAD:
-            raise ArmPlanRejected("手臂逆解超过关节限位或单步范围")
+    for proposed, (lower, upper) in zip(candidate, ARM_LIMITS[arm]):
+        if isinstance(proposed, bool) or not isinstance(proposed, (int, float)):
+            raise RuntimeError("手臂逆解包含无效关节角度")
+        if not math.isfinite(proposed):
+            raise ArmPlanRejected("手臂逆解包含非有限关节角度")
+        if not lower <= proposed <= upper:
+            raise ArmPlanRejected("手臂逆解超过关节硬限")
+    if any(abs(proposed - previous) > MAX_JOINT_STEP_RAD
+           for proposed, previous in zip(candidate, current)):
+        raise _JointStepTooLarge("手臂逆解超过关节单步范围")
     return tuple(candidate)
 
 
@@ -317,11 +328,10 @@ def _seam_pose(before, after, fraction):
     return (*xyz, *(component / norm for component in quaternion))
 
 
-def _fit_requested_step(model_origin, measured, desired, *, observed=None):
-    """Shorten the original intent using the clearance of the desired or solved endpoint."""
-    endpoint = desired if observed is None else observed
+def _safe_step_fraction(model_origin, measured, endpoint):
+    """Calculate how far an intended or solved endpoint fits measured clearance."""
     if _within_hard_step(endpoint, measured):
-        return desired
+        return 1.0
     lower, upper = 0.0, 1.0
     for _ in range(20):
         fraction = (lower + upper) * 0.5
@@ -329,7 +339,13 @@ def _fit_requested_step(model_origin, measured, desired, *, observed=None):
             lower = fraction
         else:
             upper = fraction
-    return _seam_pose(model_origin, desired, lower * POSE_REQUEST_FRACTION)
+    return lower * POSE_REQUEST_FRACTION
+
+
+def _fit_requested_step(model_origin, measured, desired):
+    """Shorten the original intent using the available measured clearance."""
+    scale = _safe_step_fraction(model_origin, measured, desired)
+    return desired if scale == 1.0 else _seam_pose(model_origin, desired, scale)
 
 
 def _project_from_measured(point, feedback, model_origin):
@@ -439,24 +455,42 @@ class IkPvtBackend:
         """Read a bounded IK goal and confirm its FK against the requested endpoint."""
         whole_body = feedback.whole_body
         current = whole_body[ARM_SLICES[arm]]
-        joints = self._solve(SIDE_NAMES[arm], arm, desired, self._robot_state(whole_body), current,
-                             params, verify_current)
+        initial = self._robot_state(whole_body)
+        solution = self._checked_query(
+            verify_current,
+            lambda: self._motion.inverse_kinematics_by_state(
+                list(desired), [SIDE_NAMES[arm]], target_frame="EndEffector", reference_frame="base_link",
+                reference_robot_states=initial, enable_collision_check=True, params=params),
+            "手臂逆解", params,
+            rejected_statuses=(self._sdk.MotionStatus.FAULT,),
+        )
+        joints = check_candidate_joints(solution, arm, current)
         pose = self._fk_at(arm, whole_body, joints, params, verify_current)
         return joints, verify_candidate_pose(pose, desired)
 
-    def _plan(self, arm, feedback, model_origin, desired, rates, params, verify_current):
-        """Permit one smaller solve if a valid model step exceeds measured TF clearance."""
-        joints, target = self._solve_goal(arm, feedback, desired, params, verify_current)
+    def _plan(self, arm, feedback, model_origin, desired, rates, params, verify_current, *,
+              allow_retry=True):
+        """Allow one shorter solve for an in-range branch jump or insufficient TF clearance."""
+        retry_scale = 1.0
+        try:
+            joints, target = self._solve_goal(arm, feedback, desired, params, verify_current)
+        except _JointStepTooLarge:
+            if not allow_retry:
+                raise
+            retry_scale = 0.5
+            shortened = _seam_pose(model_origin, desired, retry_scale)
+            joints, target = self._solve_goal(arm, feedback, shortened, params, verify_current)
         verify_actual_pose_step(target, model_origin, phase="候选端点对同快照 FK")
-        if (not _within_hard_step(target, feedback.pose) and
+        if (allow_retry and retry_scale == 1.0 and not _within_hard_step(target, feedback.pose) and
                 _tcp_intent_error(model_origin, target, rates) is None):
             self._check_joint_line(arm, feedback.whole_body, joints, params, verify_current)
-            shortened = _fit_requested_step(model_origin, feedback.pose, desired, observed=target)
+            retry_scale = _safe_step_fraction(model_origin, feedback.pose, target)
+            shortened = _seam_pose(model_origin, desired, retry_scale)
             joints, target = self._solve_goal(arm, feedback, shortened, params, verify_current)
             verify_actual_pose_step(target, model_origin, phase="缩步端点对同快照 FK")
         verify_actual_pose_step(target, feedback.pose, phase="候选端点对规划 TF")
         self._check_joint_line(arm, feedback.whole_body, joints, params, verify_current)
-        return joints, target
+        return joints, target, retry_scale
 
     def _check_joint_line(self, arm, whole_body, goal, params, verify_current):
         """Check the exact collision sample set for either the planned or reanchored line."""
@@ -529,23 +563,6 @@ class IkPvtBackend:
             peak = max(peak, _rate_ratio(first, second, rates, POINT_SPACING_S))
         return peak
 
-    def _solve(self, side, arm, desired, initial, current, params, verify_current):
-        """Retry at most once for no solution or an excessive step under the same deadline."""
-        for attempt in range(2):
-            try:
-                solution = self._checked_query(
-                    verify_current,
-                    lambda: self._motion.inverse_kinematics_by_state(
-                        list(desired), [side], target_frame="EndEffector", reference_frame="base_link",
-                        reference_robot_states=initial, enable_collision_check=True, params=params),
-                    "手臂逆解", params,
-                    rejected_statuses=(self._sdk.MotionStatus.FAULT,),
-                )
-                return check_candidate_joints(solution, arm, current)
-            except ArmPlanRejected:
-                if attempt == 1:
-                    raise
-
     def ready(self, arm, verify_current):
         """Check the selected segment before performing any new arm planning or readback."""
         if self._active not in (ARM_NONE, arm):
@@ -564,8 +581,9 @@ class IkPvtBackend:
         target_pose = _fit_requested_step(
             model_origin, current.pose, pose_target(model_origin, linear, angular)
         )
-        joints, candidate_pose = self._plan(arm, current, model_origin, target_pose, rates, params,
-                                            verify_current)
+        joints, candidate_pose, retry_scale = self._plan(
+            arm, current, model_origin, target_pose, rates, params, verify_current
+        )
         trajectory = self._trajectories[arm]
         if _unresolved_ik_step(start, joints, model_origin, candidate_pose):
             trajectory.defer(start, verify_current, start_failure=False)
@@ -598,8 +616,12 @@ class IkPvtBackend:
                 target_pose = _fit_requested_step(
                     latest_model, latest.pose, pose_target(latest_model, linear, angular)
                 )
-                joints, candidate_pose = self._plan(arm, latest, latest_model, target_pose, rates,
-                                                    params, verify_current)
+                if retry_scale < 1.0:
+                    target_pose = _seam_pose(latest_model, target_pose, retry_scale)
+                joints, candidate_pose, _ = self._plan(
+                    arm, latest, latest_model, target_pose, rates, params, verify_current,
+                    allow_retry=retry_scale == 1.0,
+                )
                 if _unresolved_ik_step(measured, joints, latest_model, candidate_pose):
                     trajectory.defer(measured, verify_current, start_failure=False)
                     return
