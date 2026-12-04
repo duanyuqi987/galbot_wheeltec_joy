@@ -121,4 +121,8 @@
 <tr><td>车端纯字节码和厂家只读查询</td><td>候选 <code>118073200aada6bd5deafdeb8379a0136bf9a947</code>，目标 Linux 285/285，全包 SHA-256 <code>7840b074ec8635c9f6659c5de46c6677e240b9e7f463a17546decc797ea33d59</code>。两方向各八份实际姿态共 16 组回放，80 个真实 SDK 碰撞样点通过。正式包仍为 <code>9831d947</code>。本次验证没有实物运动。</td></tr>
 <tr><td>高度边界与停持</td><td>本机标定模型与真实 joydev/SDK 路由替身。模拟从 0.980000 m 前倾，在约 0.964425 m 拦住向外目标，松键回中再反向可升回约 0.965020 m。覆盖另一侧高度边缘、不同腰角导致高度方向变化、段内极值、读枢纽期间松键、USB 取消和按组保持。实际动作与带载状况待现场验收。</td></tr>
 </tbody></table></section>
+<section><h2>2026-12-04 17:31:32　腰下第二关节版正式部署</h2>
+<p>按用户要求将 <code>118073200aada6bd5deafdeb8379a0136bf9a947</code> 切换为 <code>.191</code> 正式版本。归档 SHA-256 为 <code>7840b074ec8635c9f6659c5de46c6677e240b9e7f463a17546decc797ea33d59</code>。切换前用真实接收器确认肩键、摇杆、扳机和十字中立。17:30:43 启动 <code>/opt/galbot-joy/releases/sdk-lower-lean-11807320</code>，17:30:49 独立 SDK 及指定 USB 接收器就绪，默认进入底盘模式。</p>
+<p>复核主进程 1402663、SDK 子进程 1402675、服务自启且在线，自动重启计数为 0。现网单元和配置哈希与备份一致，10 个项目模块为字节码，项目源码文件计数为 0。上传暂存已清理。回退备份为 <code>/var/backups/galbot-joy-lower-lean-20261204-173015.I3yJNEaW</code>，对应 <code>9831d947</code>。</p>
+<p>从底盘模式按 LB＋十字左或右将分别前倾或后仰，控制 <code>leg_joint2</code>。现场由操作者验收新增方向与松肩后的停持。</p></section>
 </body></html>
