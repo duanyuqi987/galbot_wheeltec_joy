@@ -2263,6 +2263,42 @@ class NativeLeanTest(unittest.TestCase):
                 self.assertLess(sign * (restored[2] - angles[2]), 0.0)
                 self.assertEqual(restored[:2] + restored[3:], angles[:2] + angles[3:])
 
+    def test_lower_lean_holds_at_either_height_edge_without_limiting_upper_lean(self):
+        """只有下轴需要额外高度余量，已持有的腿组在近硬边时覆盖为保持。"""
+        for height in (torso.SDK_MIN_HEIGHT + 0.003, torso.SDK_MAX_HEIGHT - 0.003):
+            with self.subTest(height=height):
+                self.robot = LeanRobot()
+                self.robot.now = lambda: WALL_NS + self.now
+                self.robot.pose[2] = height
+                driver = self.controller()
+                driver.lean(0.02, lambda: None, lower=True)
+                self.assertEqual(self.calls("switch") + self.calls("leg_pvt"), [])
+                self.robot.pose[2] = 1.41
+                driver.lean(0.02, lambda: None, lower=True)
+                self.robot.pose[2] = height
+                self.now += 150_000_000
+                driver.lean(0.02, lambda: None, lower=True)
+                self.assertEqual(len(self.calls("leg_pvt")), 1)
+                self.assertEqual(len(self.calls("leg_hold")), 1)
+                driver.lean(0.04, lambda: None)
+                self.assertEqual(len(self.calls("leg_pvt")), 2)
+                self.assertEqual(self.calls("switch"), [torso.PVT_CONTROLLER])
+
+    def test_lower_lean_requires_a_fresh_independent_head_height(self):
+        """旧的头高 TF 即使和有效腿部姿态同批返回也不能授权下轴切换。"""
+        transform = self.robot.get_transform
+
+        def stale_height(*args):
+            """使 head_base_link 的时间刚超限，保持其余 TF 时间正常。"""
+            pose, stamp = transform(*args)
+            return (pose, stamp - torso.LEAN_FEEDBACK_NS) if args[1] == "head_base_link" else (pose, stamp)
+
+        self.robot.get_transform = stale_height
+        driver = self.controller()
+        with self.assertRaisesRegex(RuntimeError, "已过期"):
+            driver.lean(-0.02, lambda: None, lower=True)
+        self.assertEqual(self.calls("switch") + self.calls("leg_pvt") + self.calls("leg_hold"), [])
+
     def test_lower_to_upper_handover_holds_then_resumes_from_new_measurement(self):
         """换轴先撤上一有限段，再由新鲜五轴快照发新的单轴段。"""
         driver = self.controller()

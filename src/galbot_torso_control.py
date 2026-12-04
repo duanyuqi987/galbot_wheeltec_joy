@@ -39,6 +39,7 @@ HEIGHT_ANGLE_RAD = math.radians(1.0)
 HEIGHT_CURVE_TOLERANCE_RAD = 0.010
 HANDOVER_SPEED_RAD_S = 0.020
 LOWER_LEAN_OFFSET_RAD = 0.04
+LOWER_LEAN_HEIGHT_MARGIN_M = 0.004
 # 即使两个俯仰轴相互抵消，总俯仰的余量也不能被反复用于累计上轴偏移。
 UPPER_LEAN_OFFSET_RAD = LEAN_PITCH_RAD - LEAN_MARGIN_RAD + HEIGHT_CURVE_TOLERANCE_RAD
 
@@ -246,7 +247,14 @@ class TorsoController:
         def goal(positions):
             """在每次实测五轴位置上计算已选轴的俯仰单步。"""
             pitch, roll = self._leg_attitude(verify_current)
-            return lean_goal(positions, pitch, roll, rate, lower=lower)
+            candidate = lean_goal(positions, pitch, roll, rate, lower=lower)
+            if lower and candidate != positions:
+                transform = self._leg_transform("head_base_link", verify_current)
+                height, _ = _height_feedback(transform, self._wall_clock(), LEAN_FEEDBACK_NS)
+                if not (SDK_MIN_HEIGHT + LOWER_LEAN_HEIGHT_MARGIN_M <= height <=
+                        SDK_MAX_HEIGHT - LOWER_LEAN_HEIGHT_MARGIN_M):
+                    return positions
+            return candidate
 
         self._move_pvt("lower_lean" if lower else "lean", goal, verify_current)
 
