@@ -897,6 +897,63 @@ class IkPvtBackendTest(unittest.TestCase):
         fk_states = [call[2].whole_body_joint for call in self.planner.calls if call[0] == "fk"]
         self.assertTrue(all(body[14] == 0.0 for body in fk_states))
 
+    def test_final_nonselected_drift_is_measured_from_snapshot_used_for_collision(self):
+        """A 3.8 mrad change after replanning cannot hide behind the older initial zero."""
+        def final_drift():
+            """Move the unscheduled joint across zero while the rebuilt grid is evaluated."""
+            self.planner.fk_hook = lambda: None
+            self.robot.joint_hook = lambda name: -0.0019 if name == "right_arm_joint1" else 0.0
+
+        def switching():
+            """Make the rebuilt collision path start with a positive opposite-arm sample."""
+            self.robot.joint_hook = lambda name: 0.0019 if name == "right_arm_joint1" else 0.0
+            self.planner.collision_hook = lambda: setattr(self.planner, "fk_hook", final_drift)
+
+        self.robot.switch_hook = switching
+        with self.assertRaisesRegex(RuntimeError, "非选中关节"):
+            self.move(protocol.ARM_LEFT)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch"])
+
+    def test_final_tcp_motion_outside_noise_does_not_pull_back_to_the_checked_start(self):
+        """Small per-joint changes cannot hide a substantive net translation or rotation."""
+        cases = ((0.00009, math.radians(0.01), ["switch", "trajectory"]),
+                 (0.00021, 0.0, ["switch"]),
+                 (0.0, math.radians(0.04), ["switch"]))
+        for translation, angle, writes in cases:
+            with self.subTest(translation=translation, angle=angle):
+                self.setUp()
+                original = self.robot.pose
+
+                def drift():
+                    """Move the live TCP beyond static noise after its path snapshot."""
+                    self.planner.fk_hook = lambda: None
+                    self.robot.joint_hook = lambda name: 0.0001 if name.startswith("left_arm") else 0.0
+                    self.robot.pose = (original[0] + translation, *original[1:3],
+                                       0.0, 0.0, math.sin(angle / 2), math.cos(angle / 2))
+
+                self.robot.switch_hook = lambda: setattr(self.planner, "fk_hook", drift)
+                self.move(protocol.ARM_LEFT)
+                self.assertEqual([op for op, *_ in self.robot.writes], writes)
+
+    def test_unstable_restart_after_completed_segment_rejects_only_the_arm(self):
+        """A completed segment cannot turn a later bad start into an SDK execution fault."""
+        self.move(protocol.ARM_RIGHT)
+
+        def drift():
+            """Keep producing an unstable next start without actual forward progress."""
+            self.robot.joint_hook = lambda name: -0.0002 if name.startswith("right_arm") else 0.0
+
+        self.planner.collision_hook = drift
+        for self.now in range(104_000_000, 404_000_000, 50_000_000):
+            self.robot.joint_hook = lambda _: 0.0
+            self.move(protocol.ARM_RIGHT)
+        self.now = 404_000_000
+        self.robot.joint_hook = lambda _: 0.0
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "实测起点持续无法匹配"):
+            self.move(protocol.ARM_RIGHT)
+        self.driver.stop()
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory", "pose"])
+
     def test_speed_deferrals_cannot_keep_a_stationary_submitted_segment_alive(self):
         """A completed native segment with no feedback advance retains its original deadline."""
         fine = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True,

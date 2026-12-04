@@ -287,11 +287,12 @@ class ScopedJointTrajectory:
         return self._permission == "replace"
 
     def defer(self, measured, verify_current):
-        """Discard this frame and report whether an unissued start may keep trying."""
+        """Discard this frame and keep new-start mismatch separate from active execution."""
+        replacing = self.replacing
         self._permission = None
         verify_current()
         now_ns = self._clock()
-        if self._segment is not None:
+        if replacing and self._segment is not None:
             self._track_progress(measured, now_ns)
         elif self._deferred_start_ns is None:
             self._deferred_start_ns = now_ns

@@ -50,6 +50,9 @@ MAX_OTHER_JOINT_DRIFT_RAD = 0.002
 MAX_SELECTED_JOINT_DRIFT_RAD = 0.003
 # Bound the small joint-feedback variation on a stationary G1 (measured peak 118.7 µrad).
 MAX_REBASE_DRIFT_RAD = 0.000125
+# Keep a margin above the observed stationary FK/TF discrepancy of 0.0924 mm and 0.01046°.
+MAX_START_TCP_DRIFT_M = 0.00015
+MAX_START_TCP_DRIFT_RAD = math.radians(0.025)
 FK_POSITION_ERROR_M = 0.0008
 FK_ROTATION_ERROR_RAD = math.radians(0.3)
 INACTIVE_TRANSLATION_M = 0.00015
@@ -522,9 +525,13 @@ class IkPvtBackend:
             path = self._verified_path(arm, latest, latest_model, joints, candidate_pose, params,
                                        rates, verify_current, replacing=False)
             start = measured
-            latest = self._check_latest_start(arm, current, joints, candidate_pose, verify_current)
+            checked_start = latest
+            latest = self._check_latest_start(arm, checked_start, joints, candidate_pose, verify_current)
             measured = latest.whole_body[ARM_SLICES[arm]]
-            if any(abs(old - actual) > MAX_REBASE_DRIFT_RAD for old, actual in zip(start, measured)):
+            translation, rotation = _tcp_delta(checked_start.pose, latest.pose)
+            if (any(abs(old - actual) > MAX_REBASE_DRIFT_RAD for old, actual in zip(start, measured)) or
+                    math.hypot(*translation) > MAX_START_TCP_DRIFT_M or
+                    math.hypot(*rotation) > MAX_START_TCP_DRIFT_RAD):
                 _defer_arm_path(trajectory, measured, verify_current)
                 return
             _verify_fk_feedback(latest_model, latest.pose)
