@@ -705,6 +705,11 @@ class IkPvtBackendTest(unittest.TestCase):
         self.assertEqual(calls[-1][-1].timeout, 0.08)
         self.assertEqual(self.robot.writes, [])
 
+    def _timestamp_gripper_feedback(self, elapsed_ns):
+        """Advance the SDK wall clock and supply a newly timestamped aperture measurement."""
+        self.robot.ns += elapsed_ns
+        self.robot.gripper.timestamp_ns = self.robot.ns
+
     def test_gripper_open_freezes_measured_width_but_closing_and_idle_preserve_grasp(self):
         """Release freezes only our opening and does not reset existing effort or close goals."""
         self.robot.gripper.width = 0.1
@@ -724,6 +729,7 @@ class IkPvtBackendTest(unittest.TestCase):
         self.assertEqual(self.robot.writes[-1],
                          ("grip", "right_gripper", 0.051, 0.01, arms.GRIPPER_EFFORT, False))
         self.robot.gripper.is_moving = False
+        self._timestamp_gripper_feedback(50_000_000)
         close = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True, gripper=-0.01)
         self.driver.drive(close, lambda: None)
         self.assertAlmostEqual(self.robot.writes[-1][2], 0.0485)
@@ -745,14 +751,17 @@ class IkPvtBackendTest(unittest.TestCase):
         self.driver.drive(left, lambda: None)
         self.assertEqual(len(self.robot.writes), 1)
         self.now = 50_000_000
+        self._timestamp_gripper_feedback(50_000_000)
         self.driver.drive(left, lambda: None)
         self.assertAlmostEqual(self.robot.writes[-1][2], 0.0535)
         self.assertEqual(len(self.robot.writes), 2)
         self.now += 190_000_000
+        self._timestamp_gripper_feedback(190_000_000)
         self.driver.drive(left, lambda: None)
         self.assertEqual(len(self.robot.writes), 2)
         self.robot.gripper.width = 0.0515
         self.now += 350_000_000
+        self._timestamp_gripper_feedback(350_000_000)
         self.driver.drive(left, lambda: None)
         self.assertAlmostEqual(self.robot.writes[-1][2], 0.054)
         self.robot.gripper.width = 0.052
@@ -776,11 +785,131 @@ class IkPvtBackendTest(unittest.TestCase):
         self.robot.gripper.width = 0.049
         self.robot.gripper.is_moving = True
         self.now += 60_000_000
+        self._timestamp_gripper_feedback(60_000_000)
         self.driver.drive(right, lambda: None)
         self.assertAlmostEqual(self.robot.writes[-1][2], 0.0465)
         count = len(self.robot.writes)
         self.driver.stop()
         self.assertEqual(len(self.robot.writes), count)
+
+    def test_gripper_pressure_drop_cannot_reverse_a_goal_on_delayed_feedback(self):
+        """Fresh-but-delayed width must not make reduced trigger pressure move the jaws backward."""
+        for arm, direction in ((protocol.ARM_LEFT, -1), (protocol.ARM_RIGHT, 1)):
+            with self.subTest(arm=arm):
+                robot = NativeArmRobot()
+                steady_ns = [0]
+                clock = lambda: steady_ns[0]
+                backend = arms.IkPvtBackend(robot, self.sdk, lambda: robot.ns, clock=clock)
+                driver = arms.ArmController(robot, self.sdk, clock,
+                                            backend_factory=lambda *_: backend)
+                feedback = robot.gripper
+                feedback.width = 0.050
+                feedback.is_moving = False
+                feedback.timestamp_ns = robot.ns
+                full = protocol.Command(1, protocol.MODE_ARM, arm, True,
+                                        gripper=direction * 0.020)
+                reduced = protocol.Command(1, protocol.MODE_ARM, arm, True,
+                                           gripper=direction * 0.005)
+                driver.drive(full, lambda: None)
+                first = robot.writes[-1]
+                self.assertAlmostEqual(first[2], 0.050 + direction * 0.0025)
+
+                # Under the age limit, but physical aperture may already have moved.
+                steady_ns[0] += 100_000_000
+                robot.ns += 100_000_000
+                feedback.is_moving = True
+                count = len(robot.writes)
+                driver.drive(reduced, lambda: None)
+                self.assertEqual(robot.writes[-1], first)
+                self.assertEqual(len(robot.writes), count)
+
+                steady_ns[0] += 50_000_000
+                robot.ns += 50_000_000
+                feedback.width = 0.050 + direction * 0.002
+                feedback.timestamp_ns = robot.ns - 25_000_000
+                driver.drive(reduced, lambda: None)
+                self.assertEqual(len(robot.writes), count + 1)
+                self.assertAlmostEqual(robot.writes[-1][2], feedback.width + direction * 0.00125)
+                self.assertEqual(robot.writes[-1][3], 0.005)
+
+                driver.stop()
+                if direction > 0:
+                    self.assertEqual(robot.writes[-1][2], feedback.width)
+                else:
+                    self.assertEqual(len(robot.writes), count + 1)
+
+    def test_gripper_rearm_keeps_the_closing_goal_and_feedback_fence(self):
+        """A new LB cycle cannot undo a goal still held by the gripper controller."""
+        feedback = self.robot.gripper
+        sent_wall = self.robot.ns
+        feedback.timestamp_ns = sent_wall - 20_000_000
+        full = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True, gripper=-0.020)
+        reduced = protocol.Command(2, protocol.MODE_ARM, protocol.ARM_RIGHT, True, gripper=-0.005)
+        self.driver.drive(full, lambda: None)
+        self.driver.stop()
+        first = self.robot.writes[-1]
+        self.assertAlmostEqual(first[2], 0.0475)
+        self.now = 170_000_000
+        self.robot.ns += self.now
+        self.driver.drive(reduced, lambda: None)
+        self.assertEqual(self.robot.writes, [first])
+
+        # A different timestamp can also predate the write. Its width would otherwise advance.
+        self.now += 50_000_000
+        self.robot.ns += 50_000_000
+        feedback.width = 0.048
+        feedback.timestamp_ns = sent_wall - 1_000_000
+        self.driver.drive(reduced, lambda: None)
+        self.assertEqual(self.robot.writes, [first])
+
+        # A newer sample that shows the closing goal still unfulfilled cannot widen the jaw.
+        self.now += 50_000_000
+        self.robot.ns += 50_000_000
+        feedback.width = 0.0495
+        feedback.timestamp_ns = self.robot.ns
+        self.driver.drive(reduced, lambda: None)
+        self.assertEqual(self.robot.writes, [first])
+
+        # Once the jaw reaches its prior target, the new cycle can keep closing.
+        self.now += 50_000_000
+        self._timestamp_gripper_feedback(50_000_000)
+        feedback.width = 0.0475
+        self.driver.drive(reduced, lambda: None)
+        self.assertEqual(len(self.robot.writes), 2)
+        self.assertAlmostEqual(self.robot.writes[-1][2], 0.04625)
+
+        # An intentional opposite direction may use fresh, stationary feedback on rearm.
+        self.driver.stop()
+        self.now += 50_000_000
+        self._timestamp_gripper_feedback(50_000_000)
+        opening = protocol.Command(3, protocol.MODE_ARM, protocol.ARM_RIGHT, True, gripper=0.005)
+        self.driver.drive(opening, lambda: None)
+        self.assertEqual(len(self.robot.writes), 3)
+        self.assertAlmostEqual(self.robot.writes[-1][2], 0.04875)
+
+    def test_gripper_honors_fresh_aperture_before_opening_freeze_or_reversal(self):
+        """Reject expired feedback and freeze an opening before a genuine closing request."""
+        opening = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True, gripper=0.020)
+        closing = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True, gripper=-0.020)
+        self.driver.drive(opening, lambda: None)
+        feedback = self.robot.gripper
+        feedback.width = 0.051
+        feedback.is_moving = True
+        self.robot.ns += 300_000_000
+        with self.assertRaisesRegex(RuntimeError, "反馈"):
+            self.driver.stop()
+        self.assertEqual(len(self.robot.writes), 1)
+
+        feedback.timestamp_ns = self.robot.ns - 10_000_000
+        self.now = 50_000_000
+        self.driver.drive(closing, lambda: None)
+        self.assertEqual(len(self.robot.writes), 2)
+        self.assertEqual(self.robot.writes[-1][2], 0.051)
+        feedback.is_moving = False
+        self.now += 50_000_000
+        self._timestamp_gripper_feedback(50_000_000)
+        self.driver.drive(closing, lambda: None)
+        self.assertAlmostEqual(self.robot.writes[-1][2], 0.0485)
 
     def test_gripper_freeze_is_attempted_if_arm_hold_fails(self):
         """A pose cleanup error cannot bypass cancellation of an outstanding jaw opening."""

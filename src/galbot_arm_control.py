@@ -64,6 +64,14 @@ class ArmFeedback(NamedTuple):
     torso_xyz: tuple
 
 
+class GripperGoal(NamedTuple):
+    """Remember the submitted direction, aperture, and feedback barrier across LB cycles."""
+
+    width: float
+    rate: float
+    feedback_floor_ns: int
+
+
 def measured_pose(transform, wall_ns):
     """Validate a fresh TCP pose and normalize its xyzw quaternion."""
     pose, stamp_ns = transform
@@ -200,7 +208,8 @@ class IkPvtBackend:
                                        WHOLE_BODY_NAMES[ARM_SLICES[arm]])
             for arm, side in SIDE_NAMES.items()
         }
-        self._tool_goals = {}
+        self._tool_history = {}
+        self._owned_tools = set()
 
     def _check(self, status, operation):
         """Require SDK acceptance of an individual controller or target write."""
@@ -391,36 +400,53 @@ class IkPvtBackend:
                                                    is_blocking=False), f"{tool} 夹爪目标发送")
 
     def move_tool(self, arm, rate, verify_current):
-        """Refresh an owned, same-direction jaw goal from fresh measured aperture."""
+        """Authorize only bounded targets consistent with the latest owned or retained jaw goal."""
         verify_current()
-        previous = self._tool_goals.get(arm)
-        if previous is not None and previous[1] > 0 and rate < 0:
+        previous = self._tool_history.get(arm)
+        owned = arm in self._owned_tools
+        if owned and previous.rate > 0 and rate < 0:
             self.hold_tool(arm)
             return
         tool, state = self._gripper_feedback(arm)
         verify_current()
-        same_direction = previous is not None and (previous[1] > 0) == (rate > 0)
-        if state.is_moving and not same_direction:
+        if previous is not None and state.timestamp_ns <= previous.feedback_floor_ns:
+            return
+        same_direction = previous is not None and (
+            previous.rate > 0 if rate > 0 else previous.rate < 0
+        )
+        if state.is_moving and not (owned and same_direction):
             return
         target = gripper_target(state.width, rate, *GRIPPER_LIMITS)
-        if target is None or (target, rate) == previous:
+        if target is None or (same_direction and self._skip_tool_goal(previous, target, rate)):
             return
         verify_current()
-        self._tool_goals[arm] = (target, rate)
+        self._tool_history[arm] = GripperGoal(
+            target, rate, max(state.timestamp_ns, self._wall_clock())
+        )
+        self._owned_tools.add(arm)
         self._send_gripper(tool, target, abs(rate))
         verify_current()
 
+    @staticmethod
+    def _skip_tool_goal(previous, target, rate):
+        """Suppress redundant output and backwards goals along a still-commanded direction."""
+        if target == previous.width:
+            return rate == previous.rate
+        return target < previous.width if rate > 0 else target > previous.width
+
     def hold_tool(self, arm):
-        """Freeze a locally commanded opening at live width and leave a closing goal in place."""
-        if arm not in self._tool_goals:
+        """Freeze an owned opening and preserve the most recent feedback fence across release."""
+        if arm not in self._owned_tools:
             return
-        goal, rate = self._tool_goals[arm]
-        if rate > 0:
+        goal = self._tool_history[arm]
+        if goal.rate > 0:
             tool, state = self._gripper_feedback(arm)
             width = _bounded_gripper_width(state.width, *GRIPPER_LIMITS)
-            if state.is_moving or abs(width - goal) > 1e-6:
-                self._send_gripper(tool, width, rate)
-        del self._tool_goals[arm]
+            if state.is_moving or abs(width - goal.width) > 1e-6:
+                feedback_floor_ns = max(state.timestamp_ns, self._wall_clock())
+                self._send_gripper(tool, width, goal.rate)
+                self._tool_history[arm] = GripperGoal(width, 0.0, feedback_floor_ns)
+        self._owned_tools.remove(arm)
 
 
 def _configured_backend(robot, sdk, wall_clock, clock):
