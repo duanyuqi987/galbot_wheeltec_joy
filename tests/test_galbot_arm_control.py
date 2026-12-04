@@ -296,11 +296,14 @@ class NativePlanner:
         self.result_override = None
         self.collision_result = [False, False, False]
         self.fk_offset = (0, 0, 0, 0, 0, 0, 0)
+        self.fk_origin_offset = (0, 0, 0, 0, 0, 0, 0)
         self.fk_hook = lambda: None
         self.fk_curve = lambda _: 0.0
         self.actual_pose = lambda: (0.4, 0.2, 1.0, 0, 0, 0, 1)
         self.collision_hook = lambda: None
         self.desired = None
+        self.origin_params = None
+        self.ik_params = None
 
     def init(self):
         """Expose deferred planner startup without commanding any motion."""
@@ -318,10 +321,16 @@ class NativePlanner:
         result = {chains[0]: [position + 0.005 for position in current]}
         if self.result_override is not None:
             result = self.result_override
-        self.start_pose = self.actual_pose()
+        self.start_pose = (self.model_origin if self.origin_params is params
+                           else self.origin_from_feedback())
+        self.ik_params = params
         self.start_joints = current
         self.goal_joints = result.get(chains[0])
         return "fault" if "ik" in self.fail else "ok", result
+
+    def origin_from_feedback(self):
+        """Simulate an independent stable FK zero offset from the live TF origin."""
+        return tuple(actual + bias for actual, bias in zip(self.actual_pose(), self.fk_origin_offset))
 
     def pose_from(self, joints):
         """Map the checked joint line to a deterministic FK curve for each test request."""
@@ -337,6 +346,10 @@ class NativePlanner:
         """Record each native FK request and interpolate its simulated Cartesian position."""
         self.calls.append(("fk", frame, state, reference_frame, params))
         self.fk_hook()
+        if self.ik_params is not params:
+            self.origin_params = params
+            self.model_origin = self.origin_from_feedback()
+            return "fault" if "fk" in self.fail else "ok", self.model_origin
         segment = slice(7, 14) if frame.startswith("left") else slice(14, 21)
         return "fault" if "fk" in self.fail else "ok", self.pose_from(state.whole_body_joint[segment])
 
@@ -816,11 +829,16 @@ class IkPvtBackendTest(unittest.TestCase):
             self.move(protocol.ARM_LEFT)
         self.assertEqual(self.robot.writes, [("switch", "left_arm_pvt_ctrl")])
 
-    def test_recent_fine_speed_mismatch_leaves_same_scope_available_for_a_fresh_plan(self):
-        """A 37 µm origin change fits the first 8 ms budget but invalidates the old net timing."""
+    def test_recent_fine_origin_change_leaves_same_scope_available_for_a_fresh_plan(self):
+        """An actual origin shift beyond stationary feedback noise requires a new plan."""
         original = self.robot.pose
-        self.robot.switch_hook = lambda: setattr(self.robot, "pose",
-                                                 (original[0] - 0.000037, *original[1:]))
+
+        def drift():
+            """Move TF and matching selected joints while switching the controller."""
+            self.robot.pose = (original[0] - 0.000037, *original[1:])
+            self.robot.joint_hook = lambda name: -0.000571 if name.startswith("left_arm") else 0.0
+
+        self.robot.switch_hook = drift
         fine = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
                                 linear=(0.005, 0, 0))
         self.driver.drive(fine, lambda: None)
@@ -828,6 +846,38 @@ class IkPvtBackendTest(unittest.TestCase):
         self.now += arms.ARM_UPDATE_NS
         self.driver.drive(fine, lambda: None)
         self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+
+    def test_stationary_tf_and_fk_zero_bias_is_not_motion_at_first_waypoint(self):
+        """Static TF/FK offset across the first point must not consume 8 ms of motion budget."""
+        self.planner.fk_origin_offset = (0.00012, 0.0, 0.0, 0, math.sin(math.radians(0.006) / 2), 0, 0)
+        arm = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                               linear=(0.005, 0, 0))
+        self.driver.drive(arm, lambda: None)
+        _, path = self.robot.writes[-1]
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+        self.assertEqual([joint.position for joint in path.points[0].joint_command_vec], [0.0] * 7)
+
+    def test_latest_feedback_after_grid_fk_is_checked_and_is_the_first_point(self):
+        """Reanchor small noise exactly and defer a real drift during expensive grid preparation."""
+        for drift in (0.0001, 0.0028):
+            with self.subTest(drift=drift):
+                self.setUp()
+                original = self.robot.pose
+
+                def move_during_grid():
+                    """Change the measured position after the start grid has already been prepared."""
+                    self.planner.fk_hook = lambda: None
+                    self.robot.joint_hook = lambda name: drift if name.startswith("left_arm") else 0.0
+                    self.robot.pose = (original[0] + drift * 0.2592, *original[1:])
+
+                self.robot.switch_hook = lambda: setattr(self.planner, "fk_hook", move_during_grid)
+                self.move(protocol.ARM_LEFT)
+                if drift > arms.MAX_REBASE_DRIFT_RAD:
+                    self.assertEqual([op for op, *_ in self.robot.writes], ["switch"])
+                else:
+                    self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+                    path = self.robot.writes[-1][1]
+                    self.assertEqual([j.position for j in path.points[0].joint_command_vec], [drift] * 7)
 
     def test_speed_deferrals_cannot_keep_a_stationary_submitted_segment_alive(self):
         """A completed native segment with no feedback advance retains its original deadline."""
@@ -852,13 +902,19 @@ class IkPvtBackendTest(unittest.TestCase):
         fine = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True,
                                 linear=(0.005, 0, 0))
         original = self.robot.pose
-        self.planner.collision_hook = lambda: setattr(self.robot, "pose",
-                                                     (original[0] - 0.000037, *original[1:]))
+        def drift():
+            """Simulate a physical movement during every planned first segment."""
+            self.robot.pose = (original[0] - 0.000037, *original[1:])
+            self.robot.joint_hook = lambda name: -0.000571 if name.startswith("right_arm") else 0.0
+
+        self.planner.collision_hook = drift
         for self.now in range(0, motion.PROGRESS_DEADLINE_NS, 50_000_000):
             self.robot.pose = original
+            self.robot.joint_hook = lambda _: 0.0
             self.driver.drive(fine, lambda: None)
         self.now = motion.PROGRESS_DEADLINE_NS
         self.robot.pose = original
+        self.robot.joint_hook = lambda _: 0.0
         with self.assertRaisesRegex(RuntimeError, "实测起点持续无法匹配"):
             self.driver.drive(fine, lambda: None)
         self.driver.stop()
