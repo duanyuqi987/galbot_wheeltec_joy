@@ -5,8 +5,9 @@ import os
 import time
 from typing import NamedTuple
 
-from galbot_joint_trajectory import (MAX_POINT_COUNT, POINT_COUNT, POINT_SPACING_S, CheckedPath,
-                                     ScopedJointTrajectory, TRAVEL_SECONDS, joint_positions)
+from galbot_joint_trajectory import (MAX_POINT_COUNT, MIN_PROGRESS_RAD, POINT_COUNT,
+                                     POINT_SPACING_S, CheckedPath, ScopedJointTrajectory,
+                                     TRAVEL_SECONDS, joint_positions)
 from galbot_teleop_protocol import ARM_LEFT, ARM_NONE, ARM_RIGHT
 from galbot_torso_control import fresh_feedback
 
@@ -51,6 +52,9 @@ MAX_OTHER_JOINT_DRIFT_RAD = 0.002
 MAX_SELECTED_JOINT_DRIFT_RAD = 0.003
 # Bound the small joint-feedback variation on a stationary G1 (measured peak 118.7 µrad).
 MAX_REBASE_DRIFT_RAD = 0.000125
+# Keep a margin above the observed stationary FK/TF discrepancy of 0.0924 mm and 0.01046°.
+MAX_START_TCP_DRIFT_M = 0.00015
+MAX_START_TCP_DRIFT_RAD = math.radians(0.025)
 FK_POSITION_ERROR_M = 0.0008
 FK_ROTATION_ERROR_RAD = math.radians(0.3)
 INACTIVE_TRANSLATION_M = 0.00015
@@ -235,6 +239,13 @@ def _tcp_intent_error(before, after, rates):
         elif math.hypot(*change) > inactive + 1e-9:
             return "手臂未请求的末端分量发生漂移"
     return None
+
+
+def _unresolved_ik_step(seed, joints, origin, target):
+    """Recognize native quantization only when both the joint and full TCP changes are tiny."""
+    return (all(abs(new - old) <= MIN_PROGRESS_RAD for old, new in zip(seed, joints)) and
+            all(math.hypot(*change) <= noise for change, noise in
+                zip(_tcp_delta(origin, target), WAYPOINT_DIRECTION_NOISE)))
 
 
 def _rate_ratio(before, after, rates, duration):
@@ -501,10 +512,13 @@ class IkPvtBackend:
         target_pose = pose_target(model_origin, linear, angular)
         joints, candidate_pose = self._plan(arm, current, target_pose, params, verify_current)
         rates = linear, angular
+        trajectory = self._trajectories[arm]
+        if _unresolved_ik_step(start, joints, model_origin, candidate_pose):
+            trajectory.defer(start, verify_current, start_failure=False)
+            return
         error = _tcp_intent_error(model_origin, candidate_pose, rates)
         if error:
             raise ArmPlanRejected(error)
-        trajectory = self._trajectories[arm]
         replacing = trajectory.replacing
         if replacing:
             path = self._verified_path(arm, current, model_origin, joints, candidate_pose, params,
@@ -529,15 +543,22 @@ class IkPvtBackend:
             if latest.whole_body != current.whole_body:
                 target_pose = pose_target(latest_model, linear, angular)
                 joints, candidate_pose = self._plan(arm, latest, target_pose, params, verify_current)
+                if _unresolved_ik_step(measured, joints, latest_model, candidate_pose):
+                    trajectory.defer(measured, verify_current, start_failure=False)
+                    return
             if _tcp_intent_error(latest_model, candidate_pose, rates):
                 _defer_arm_path(trajectory, measured, verify_current)
                 return
             path = self._verified_path(arm, latest, latest_model, joints, candidate_pose, params,
                                        rates, verify_current, replacing=False)
             start = measured
-            latest = self._check_latest_start(arm, current, joints, candidate_pose, verify_current)
+            checked_start = latest
+            latest = self._check_latest_start(arm, checked_start, joints, candidate_pose, verify_current)
             measured = latest.whole_body[ARM_SLICES[arm]]
-            if any(abs(old - actual) > MAX_REBASE_DRIFT_RAD for old, actual in zip(start, measured)):
+            translation, rotation = _tcp_delta(checked_start.pose, latest.pose)
+            if (any(abs(old - actual) > MAX_REBASE_DRIFT_RAD for old, actual in zip(start, measured)) or
+                    math.hypot(*translation) > MAX_START_TCP_DRIFT_M or
+                    math.hypot(*rotation) > MAX_START_TCP_DRIFT_RAD):
                 _defer_arm_path(trajectory, measured, verify_current)
                 return
             _verify_fk_feedback(latest_model, latest.pose)

@@ -286,13 +286,16 @@ class ScopedJointTrajectory:
         """Expose whether this command may prepare a moving entry rather than a start ramp."""
         return self._permission == "replace"
 
-    def defer(self, measured, verify_current):
-        """Discard this frame and report whether an unissued start may keep trying."""
+    def defer(self, measured, verify_current, *, start_failure=True):
+        """Discard this frame; count bad starts, but not native no-ops below resolution."""
+        replacing = self.replacing
         self._permission = None
         verify_current()
         now_ns = self._clock()
-        if self._segment is not None:
+        if replacing and self._segment is not None:
             self._track_progress(measured, now_ns)
+        elif not start_failure:
+            return True
         elif self._deferred_start_ns is None:
             self._deferred_start_ns = now_ns
         elif now_ns - self._deferred_start_ns >= PROGRESS_DEADLINE_NS:

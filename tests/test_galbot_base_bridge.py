@@ -644,6 +644,46 @@ class BridgeTest(unittest.TestCase):
             bridge.serve_sdk(FakeConnection(packets()), session, lambda: now[0])
         self.assertEqual([op for op, *_ in robot.writes], ["switch", "trajectory", "pose"])
 
+    def test_one_held_lb_can_ramp_from_native_zero_solution_to_resolved_motion(self):
+        """Live near-dead-zone frames must not lock a later intentional move in the same epoch."""
+        from test_galbot_arm_control import NativeArmRobot, NativePlanner, fake_sdk
+
+        for rotating, rates in ((False, (0.000227, 0.00040, 0.00065) * 3 + (0.01,)),
+                                (True, tuple(math.radians(v)
+                                             for v in (0.01, 0.025, 0.05) * 3 + (2.5,)))):
+            with self.subTest(rotating=rotating):
+                robot, planner = NativeArmRobot(), NativePlanner()
+                planner.actual_pose = lambda: robot.pose
+                robot.init = lambda _: True
+                robot.is_running = lambda: True
+                robot.request_shutdown = robot.wait_for_shutdown = robot.destroy = lambda: None
+                sdk = fake_sdk(planner)
+                sdk.GalbotRobot = SimpleNamespace(get_instance=lambda _: robot)
+                now = [1_000_000_000]
+
+                def packets():
+                    """Release once, then keep LB down while native IK starts returning motion."""
+                    neutral = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT,
+                                               rotation_mode=rotating)
+                    yield protocol.pack(now[0], neutral)
+                    for index, rate in enumerate(rates):
+                        now[0] += 50_000_000
+                        planner.result_override = ({"left_arm": [0.0] * 7}
+                                                   if index < len(rates) - 1 else None)
+                        kwargs = ({"angular": (rate, 0, 0)} if rotating else {"linear": (rate, 0, 0)})
+                        moving = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                                                  rotation_mode=rotating, **kwargs)
+                        yield protocol.pack(now[0], moving)
+                        if index < len(rates) - 1:
+                            self.assertEqual(robot.writes, [])
+                    yield b""
+
+                session = bridge.SdkSession(lambda: sdk, clock=lambda: now[0], log=lambda _: None,
+                                            wall_clock=lambda: robot.ns)
+                with patch.dict(os.environ, {"GALBOT_JOY_ARM_BACKEND": "ik_pvt"}):
+                    bridge.serve_sdk(FakeConnection(packets()), session, lambda: now[0])
+                self.assertEqual([op for op, *_ in robot.writes], ["switch", "trajectory", "pose"])
+
     def test_persistent_arm_start_mismatch_stays_in_session_and_rearms_after_lb_release(self):
         """A localized start rejection holds the arm and accepts real release and new motion."""
         from test_galbot_arm_control import NativeArmRobot, NativePlanner, fake_sdk
