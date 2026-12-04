@@ -23,6 +23,7 @@ MODULES = (
     "galbot_torso_control",
     "galbot_joint_trajectory",
     "galbot_arm_control",
+    "galbot_arm_kinematics",
     "galbot_head_control",
 )
 UNIT_FILES = {
