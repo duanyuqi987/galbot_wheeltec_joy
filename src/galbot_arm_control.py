@@ -5,9 +5,8 @@ import os
 import time
 from typing import NamedTuple
 
-from galbot_joint_trajectory import (MAX_POINT_COUNT, MIN_PROGRESS_RAD, POINT_COUNT,
-                                     POINT_SPACING_S, CheckedPath, ScopedJointTrajectory,
-                                     TRAVEL_SECONDS, joint_positions)
+from galbot_joint_trajectory import (MAX_POINT_COUNT, POINT_COUNT, POINT_SPACING_S, CheckedPath,
+                                     ScopedJointTrajectory, TRAVEL_SECONDS, joint_positions)
 from galbot_teleop_protocol import ARM_LEFT, ARM_NONE, ARM_RIGHT
 from galbot_torso_control import fresh_feedback
 
@@ -226,16 +225,13 @@ def _tcp_intent_error(before, after, rates):
     return None
 
 
-def _rate_ratio(before, after, rates, duration, *, noise=(0.0, 0.0)):
+def _rate_ratio(before, after, rates, duration):
     """Compare actual model displacement and angle to the live request's timed budgets."""
     inactive = (INACTIVE_TRANSLATION_M, INACTIVE_ROTATION_RAD)
     result = 0.0
-    for change, request, tolerance, floor in zip(_tcp_delta(before, after), rates, inactive, noise):
-        distance = math.hypot(*change)
-        if distance <= floor:
-            continue
+    for change, request, tolerance in zip(_tcp_delta(before, after), rates, inactive):
         speed = math.hypot(*request) or tolerance / TRAVEL_SECONDS
-        result = max(result, distance / (speed * duration))
+        result = max(result, math.hypot(*change) / (speed * duration))
     return result
 
 
@@ -248,30 +244,18 @@ def _opposes_waypoint_request(before, after, rates):
     return False
 
 
-def _safe_first_waypoint(path, measured, latest_pose, rates, *, joint_noise=MIN_PROGRESS_RAD):
-    """Treat entry at rest as one 8 ms step from fresh feedback, including every joint."""
-    first_pose = path.poses[0]
-    if (_opposes_waypoint_request(latest_pose, first_pose, rates) or
-            _rate_ratio(latest_pose, first_pose, rates, POINT_SPACING_S,
-                        noise=WAYPOINT_DIRECTION_NOISE) > 1.0 + 1e-8):
-        return False
-    for axis, actual in zip(zip(*path.positions), measured):
-        delta = axis[0] - actual
-        if abs(delta) <= joint_noise:
-            continue
-        peak = max(abs(right - left) for left, right in zip(axis, axis[1:]))
-        if delta * (axis[-1] - axis[0]) <= 0.0 or abs(delta) > peak + joint_noise:
-            return False
-    return True
-
-
-def _latest_matches_path(path, measured, latest_pose, rates, replacing):
-    """Determine whether an originally valid path still fits the newly measured origin."""
+def _latest_matches_path(path, latest_pose, rates):
+    """Check the end pose's timing relative to the origin in the same FK model."""
     duration = TRAVEL_SECONDS * ((len(path.positions) - 1) / (POINT_COUNT - 1))
     end_pose = path.poses[-1]
     return (_tcp_intent_error(latest_pose, end_pose, rates) is None and
-            _rate_ratio(latest_pose, end_pose, rates, duration) <= 1.0 + 1e-8 and
-            (replacing or _safe_first_waypoint(path, measured, latest_pose, rates)))
+            _rate_ratio(latest_pose, end_pose, rates, duration) <= 1.0 + 1e-8)
+
+
+def _defer_arm_path(trajectory, measured, verify_current):
+    """Discard a transient mismatch and keep a persistent bad start isolated to the arm."""
+    if not trajectory.defer(measured, verify_current):
+        raise ArmPlanRejected("手臂实测起点持续无法匹配")
 
 
 def _timed_count(count, ratio):
@@ -522,7 +506,7 @@ class IkPvtBackend:
         measured = latest.whole_body[ARM_SLICES[arm]]
         max_drift = MAX_SELECTED_JOINT_DRIFT_RAD if replacing else MAX_REBASE_DRIFT_RAD
         if any(abs(old - actual) > max_drift for old, actual in zip(start, measured)):
-            trajectory.defer(measured, verify_current)
+            _defer_arm_path(trajectory, measured, verify_current)
             return
         latest_model = model_origin
         if latest.whole_body != current.whole_body:
@@ -530,30 +514,28 @@ class IkPvtBackend:
         _verify_fk_feedback(latest_model, latest.pose)
         if not replacing:
             if latest.whole_body != current.whole_body:
-                candidate_pose = self._fk_at(arm, latest.whole_body, joints, params, verify_current)
-                verify_candidate_pose(candidate_pose, target_pose)
-                self._check_joint_line(arm, latest.whole_body, joints, params, verify_current)
+                target_pose = pose_target(latest_model, linear, angular)
+                joints, candidate_pose = self._plan(arm, latest, target_pose, params, verify_current)
             if _tcp_intent_error(latest_model, candidate_pose, rates):
-                trajectory.defer(measured, verify_current)
+                _defer_arm_path(trajectory, measured, verify_current)
                 return
             path = self._verified_path(arm, latest, latest_model, joints, candidate_pose, params,
                                        rates, verify_current, replacing=False)
-            latest, latest_model, path = self._confirm_start(
-                arm, current, latest, path, params, rates, verify_current
-            )
-            measured = latest.whole_body[ARM_SLICES[arm]]
-            if path is None:
-                trajectory.defer(measured, verify_current)
-                return
             start = measured
+            latest = self._check_latest_start(arm, current, joints, candidate_pose, verify_current)
+            measured = latest.whole_body[ARM_SLICES[arm]]
+            if any(abs(old - actual) > MAX_REBASE_DRIFT_RAD for old, actual in zip(start, measured)):
+                _defer_arm_path(trajectory, measured, verify_current)
+                return
+            _verify_fk_feedback(latest_model, latest.pose)
         for point in path.poses:
             verify_actual_pose_step(point, latest.pose)
             verify_actual_pose_step(point, latest_model)
             translation, _ = _tcp_delta(latest_model, point)
             _require_workspace((actual + delta for actual, delta in zip(latest.pose, translation)),
                                latest.torso_xyz)
-        if not _latest_matches_path(path, measured, latest_model, rates, replacing):
-            trajectory.defer(measured, verify_current)
+        if not _latest_matches_path(path, latest_model, rates):
+            _defer_arm_path(trajectory, measured, verify_current)
             return
 
         def seam_safe(bracket, fraction, next_pose):
@@ -564,37 +546,6 @@ class IkPvtBackend:
 
         trajectory.send(start, joints, verify_current,
                         measured=measured, checked=path, seam_safe=seam_safe)
-
-    def _confirm_start(self, arm, original, prepared, path, params, rates, verify_current):
-        """Confirm feedback after grid FK and use exact latest joints for the first point."""
-        latest = self._check_latest_start(arm, original, path.positions[-1], path.poses[-1],
-                                          verify_current)
-        measured = latest.whole_body[ARM_SLICES[arm]]
-        if any(abs(old - actual) > MAX_REBASE_DRIFT_RAD
-               for old, actual in zip(path.positions[0], measured)):
-            return latest, None, None
-        if latest.whole_body == prepared.whole_body:
-            _verify_fk_feedback(path.poses[0], latest.pose)
-            return latest, path.poses[0], path
-        model = self._fk_at(arm, latest.whole_body, measured, params, verify_current)
-        _verify_fk_feedback(model, latest.pose)
-        part = ARM_SLICES[arm]
-        other_changed = (latest.whole_body[:part.start] != prepared.whole_body[:part.start] or
-                         latest.whole_body[part.stop:] != prepared.whole_body[part.stop:])
-        for index in range(1, 4):
-            positions = path.positions[index:]
-            poses = path.poses[index:]
-            if other_changed:
-                first = self._fk_at(arm, latest.whole_body, positions[0], params, verify_current)
-                if (_opposes_waypoint_request(first, poses[1], rates) or
-                        _rate_ratio(first, poses[1], rates, POINT_SPACING_S) > 1.0 + 1e-8):
-                    continue
-                poses = (first, *poses[1:])
-            tail = CheckedPath(positions, poses)
-            if _safe_first_waypoint(tail, measured, model, rates, joint_noise=MAX_REBASE_DRIFT_RAD):
-                self._check_joint_line(arm, latest.whole_body, tail.positions[0], params, verify_current)
-                return latest, model, CheckedPath((measured, *tail.positions), (model, *tail.poses))
-        return latest, model, None
 
     def _check_latest_start(self, arm, current, joints, candidate_pose, verify_current):
         """Read the latest feedback and enforce hard step and nonselected-body limits."""

@@ -287,7 +287,7 @@ class ScopedJointTrajectory:
         return self._permission == "replace"
 
     def defer(self, measured, verify_current):
-        """Discard this frame and preserve the deadline for progress or a compatible start."""
+        """Discard this frame and report whether an unissued start may keep trying."""
         self._permission = None
         verify_current()
         now_ns = self._clock()
@@ -296,7 +296,8 @@ class ScopedJointTrajectory:
         elif self._deferred_start_ns is None:
             self._deferred_start_ns = now_ns
         elif now_ns - self._deferred_start_ns >= PROGRESS_DEADLINE_NS:
-            raise RuntimeError(f"{self._group} 关节轨迹实测起点持续无法匹配")
+            return False
+        return True
 
     def _running(self, verify_current):
         """Verify the current source around an exact-group native status read."""
