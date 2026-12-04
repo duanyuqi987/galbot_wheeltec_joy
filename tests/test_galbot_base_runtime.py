@@ -14,7 +14,7 @@ from galbot_base_runtime import BaseOnlySession, BaseOnlyWorker, Runtime, Runtim
 from galbot_joy_device_guard import JoySnapshot
 from galbot_teleop_protocol import (
     ARM_LEFT, COMMAND_TIMEOUT_NS, MODE_ARM, MODE_HEAD, MODE_LEAN, MODE_LEAN_LOWER, Command,
-    verify_order,
+    pack, verify_order,
 )
 
 PATH = "/dev/input/by-id/usb-Flydigi_Dune_Fox-event-joystick"
@@ -293,6 +293,231 @@ class RuntimeTest(unittest.TestCase):
         with self.assertRaises(bridge.ScopedCommandInterrupted):
             session.apply(lower, self.now, pending)
         self.assertEqual(len(outputs), 2)
+
+    def _raw_body_source(self):
+        """通过真实 joydev 事件推进 BASE 的双肩和右杆授权。"""
+        from galbot_joy_device_guard import (
+            AXIS, BUTTON, FACE_BUTTONS, INITIAL, LB_BUTTON, RB_BUTTON, JoyState,
+        )
+        from test_galbot_standalone_input import raw_event
+
+        state = JoyState(8, 6, check_hat_at_press=True)
+        axes = (0, 0, -32767, 0, 0, -32767, 0, 0)
+        state.ingest(b"".join(raw_event(AXIS | INITIAL, index, value)
+                              for index, value in enumerate(axes)) +
+                     b"".join(raw_event(BUTTON | INITIAL, index, 0) for index in range(6)))
+        source = app.StandaloneInput(RuntimeConfig.from_env({
+            "GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_TORSO_ENABLED": "1",
+            "GALBOT_JOY_LEAN_ENABLED": "1",
+        }))
+
+        def frame(*events):
+            """以实际输入解码并保留采样时效，交给 SDK 桥接层。"""
+            state.ingest(b"".join(events))
+            self.now += 50_000_000
+            self.wall += 50_000_000
+            joy = JoySnapshot(tuple(state.axes), tuple(state.buttons),
+                              state.release_generation[LB_BUTTON], state.release_generation[RB_BUTTON],
+                              tuple(state.press_generation[button] for button in FACE_BUTTONS),
+                              state.eligible_mask, self.wall, state.lb_pressed_with_trigger)
+            return source.consume(joy, self.now, self.wall)
+
+        return frame
+
+    def test_height_recovery_is_enabled_only_for_independent_torso_with_lean(self):
+        """仅同时启用原生升降和俯仰的独立入口能读取自动回正配置。"""
+        for torso, lean in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(torso=torso, lean=lean), patch.object(app, "TorsoController") as factory:
+                session = BaseOnlySession(lambda: None, torso_enabled=torso, lean_enabled=lean)
+                session._torso_factory(None, None)
+                factory.assert_called_once_with(None, None, native_height=torso, lean_enabled=lean,
+                                                auto_height_recovery=torso and lean)
+
+    def test_raw_height_recovery_stops_the_base_until_normal_height_control_resumes(self):
+        """真实双肩同时请求，回正或等待期间底盘静止，完成后保留原升降方向。"""
+        from galbot_joy_device_guard import LB_BUTTON, RB_BUTTON
+        from test_galbot_base_bridge import FakeConnection, FakeRobot
+        from test_galbot_standalone_input import shoulder, stick
+
+        robot = FakeRobot()
+        session = BaseOnlySession(robot.sdk, clock=lambda: self.now,
+                                  torso_enabled=True, lean_enabled=True)
+        session._robot, session._sdk = robot, robot.sdk()
+        session._torso = Mock()
+        frame = self._raw_body_source()
+        frame()
+        simulated_recovery = iter((True, True, False))
+        connection = FakeConnection([])
+        ready = self.now
+
+        def move(height, waist, verify_current, *, before_switch):
+            """模拟一个回正段、等待交接和原生升降，回正首段前停底盘。"""
+            verify_current()
+            if not height:
+                return None
+            self.assertEqual(height, 0.01)
+            self.assertEqual(waist, 0.10)
+            recovering = next(simulated_recovery)
+            if recovering:
+                before_switch()
+                verify_current()
+            return recovering
+
+        session._torso.move.side_effect = move
+        base, stamp = frame(shoulder(LB_BUTTON, 1), stick(1, 1))
+        self.assertEqual(session.apply_buffered_body(connection, base, stamp, ready, []), ())
+        active, stamp = frame(shoulder(RB_BUTTON, 1), stick(3, 1), stick(4, 1))
+        self.assertEqual(active.body, (0.35, 0.10, 0.01, 0.0))
+        self.assertEqual(session.apply_buffered_body(connection, active, stamp, ready, []), ())
+        waiting, stamp = frame()
+        self.assertEqual(session.apply_buffered_body(connection, waiting, stamp, ready, []), ())
+        self.assertEqual([op for op, *_ in robot.calls], ["velocity", "stop"])
+        aligned, stamp = frame()
+        self.assertEqual(session.apply_buffered_body(connection, aligned, stamp, ready, []), ())
+        self.assertEqual([op for op, *_ in robot.calls], ["velocity", "stop", "velocity"])
+        self.assertEqual(session.height_recovery_rate, 0.0)
+
+    def test_height_recovery_obeys_pending_raw_release_center_reversal_and_disconnect(self):
+        """原回调优先锁存撤销并停止高度，两侧仍获授权的独立操作按旧语义处理。"""
+        from galbot_joy_device_guard import LB_BUTTON, RB_BUTTON
+        from test_galbot_base_bridge import FakeRobot, QueuedConnection
+        from test_galbot_standalone_input import shoulder, stick
+
+        for reason in ("release-repress", "center", "reversal", "cancel", "disconnect"):
+            with self.subTest(reason=reason):
+                robot = FakeRobot()
+                session = BaseOnlySession(robot.sdk, clock=lambda: self.now,
+                                          torso_enabled=True, lean_enabled=True)
+                session._robot, session._sdk = robot, robot.sdk()
+                session._torso = Mock()
+                connection = QueuedConnection([])
+                frame = self._raw_body_source()
+                _, ready = frame()
+                command, sent = frame(shoulder(LB_BUTTON, 1), stick(1, 1),
+                                      shoulder(RB_BUTTON, 1), stick(4, 1))
+                if reason == "release-repress":
+                    stopped, stamp = frame(shoulder(RB_BUTTON, 0), shoulder(RB_BUTTON, 1))
+                    self.assertGreater(stopped.epoch, command.epoch)
+                    self.assertEqual(stopped.body, (0.35, 0, 0, 0))
+                    rebound, new_stamp = frame()
+                    self.assertEqual(rebound.body[2], 0.0)
+                    queue = (pack(stamp, stopped), pack(new_stamp, rebound))
+                elif reason in ("reversal", "center"):
+                    changed, stamp = frame(stick(4, -1 if reason == "reversal" else 0))
+                    rebound, new_stamp = frame(stick(4, 1))
+                    queue = (pack(stamp, changed), pack(new_stamp, rebound))
+                elif reason == "cancel":
+                    queue = (pack(0, command.stopped(), False),)
+                else:
+                    queue = (b"",)
+
+                wrote = Mock()
+
+                def move(height, waist, verify_current, *, before_switch):
+                    """把新数据放进 SDK 读回期间的真实协议队列后尝试发布。"""
+                    connection.pending.extend(queue)
+                    verify_current()
+                    before_switch()
+                    wrote(height)
+                    return True
+
+                session._torso.move.side_effect = move
+                buffered = []
+                blocked = session.apply_buffered_body(connection, command, sent, ready, buffered)
+                self.assertEqual(tuple(buffered), queue)
+                expected = {0, 1, 2, 3} if reason in ("cancel", "disconnect") else {2}
+                self.assertEqual(blocked, expected)
+                session._torso.stop.assert_called_with(height=True, waist=1 in expected)
+                wrote.assert_not_called()
+                self.assertEqual(robot.calls, [])
+
+    def test_late_left_release_keeps_the_first_recovery_write_visible_to_outer_drain(self):
+        """首次 PVT 已发送但后验仅见左肩松开，外层仍需监视有效的右侧高度授权。"""
+        from galbot_joy_device_guard import LB_BUTTON, RB_BUTTON
+        from test_galbot_base_bridge import FakeRobot, QueuedConnection
+        from test_galbot_standalone_input import shoulder, stick
+
+        robot = FakeRobot()
+        session = BaseOnlySession(robot.sdk, clock=lambda: self.now,
+                                  torso_enabled=True, lean_enabled=True)
+        session._robot, session._sdk = robot, robot.sdk()
+        session._torso = Mock(height_recovery_active=False)
+        connection = QueuedConnection([])
+        frame = self._raw_body_source()
+        _, ready = frame()
+        command, stamp = frame(shoulder(LB_BUTTON, 1), stick(1, 1),
+                               shoulder(RB_BUTTON, 1), stick(4, 1))
+
+        def move(height, waist, verify_current, *, before_switch):
+            """模拟局部 PVT 已接管，后验读到左侧真实松键而右侧仍有效。"""
+            verify_current()
+            before_switch()
+            session._torso.height_recovery_active = True
+            later, later_stamp = frame(shoulder(LB_BUTTON, 0), stick(1, 0))
+            connection.pending.append(pack(later_stamp, later))
+            verify_current()
+
+        session._torso.move.side_effect = move
+        blocked = session.apply_buffered_body(connection, command, stamp, ready, [])
+        self.assertEqual(blocked, {0})
+        session._torso.stop.assert_called_with(height=False, waist=False)
+        self.assertEqual(session.height_recovery_rate, 0.01)
+
+    def test_raw_recovery_reversal_is_latched_before_outer_drain_can_restore_it(self):
+        """回正已活动时同批反向再拨回，先停高度且保留合法的底盘请求。"""
+        from galbot_joy_device_guard import LB_BUTTON, RB_BUTTON
+        from test_galbot_base_bridge import FakeRobot, QueuedConnection
+        from test_galbot_standalone_input import shoulder, stick
+
+        for recovering in (False, True):
+            with self.subTest(recovering=recovering):
+                robot = FakeRobot()
+                session = BaseOnlySession(robot.sdk, clock=lambda: self.now,
+                                          torso_enabled=True, lean_enabled=True)
+                session._robot, session._sdk = robot, robot.sdk()
+                session._torso = Mock()
+                session.connect = Mock()
+                heights = []
+                frame = self._raw_body_source()
+
+                def move(height, waist, verify_current, *, before_switch):
+                    """模拟现有 PVT 回正或普通腿高路径，保留真实排队回调。"""
+                    verify_current()
+                    heights.append(height)
+                    if recovering and height:
+                        before_switch()
+                        return True
+                    return None
+
+                def packet(*events):
+                    """在桥接侧使用与生产相同的真实来源包。"""
+                    cmd, stamp = frame(*events)
+                    return pack(stamp, cmd)
+
+                def packets():
+                    """比较物理左肩释放和同批右杆反向证据。"""
+                    yield packet()
+                    yield packet(shoulder(LB_BUTTON, 1), stick(1, 1),
+                                 shoulder(RB_BUTTON, 1), stick(4, 1))
+                    yield packet(shoulder(LB_BUTTON, 0), stick(1, 0))
+                    self.assertEqual(heights, [0.01, 0.01])
+                    reversed_frame = packet(shoulder(LB_BUTTON, 1), stick(1, 1), stick(4, -1))
+                    connection.pending.append(packet(stick(4, 1)))
+                    yield reversed_frame
+                    self.assertEqual(heights[-1], 0.0 if recovering else 0.01)
+                    if recovering:
+                        session._torso.stop.assert_called_with(height=True, waist=True)
+                        self.assertEqual(session.height_recovery_rate, 0.0)
+                        self.assertEqual(robot.calls, [("velocity", [0.35, 0, 0], [0, 0, 0.0], 0.0)])
+                    yield packet()
+                    self.assertEqual(heights[-1], 0.01)
+                    yield b""
+
+                session._torso.move.side_effect = move
+                connection = QueuedConnection(packets())
+                bridge.serve_sdk(connection, session, lambda: self.now,
+                                 apply_body=session.apply_buffered_body)
+                self.assertEqual(session.height_recovery_rate, 0.0)
 
     def test_sdk_worker_path_and_backend_are_forced(self):
         """子进程必须执行当前底盘字节码，且不可继承打开双臂的设置。"""

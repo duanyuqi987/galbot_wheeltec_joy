@@ -289,9 +289,10 @@ def _scoped_sample_order(command, sample_ns, live, dispatched):
 
 
 def newest_command(connection, first_packet, ready_ns, previous=None, buffered=(), active=None,
-                   *, validate_command=None, dispatched=None):
-    """Coalesce ready packets and report a latched stop against an accepted arm or head vector."""
+                   *, validate_command=None, dispatched=None, height_recovery_rate=0.0):
+    """Coalesce packets while preserving scoped and active height recovery revocation."""
     batch = PacketBatch(previous, active)
+    height_revoked = False
     packets = [first_packet, *buffered]
     if packets[-1]:
         packets.extend(queued_packets(connection, COMMAND_BATCH_LIMIT - len(packets)))
@@ -306,13 +307,22 @@ def newest_command(connection, first_packet, ready_ns, previous=None, buffered=(
             if order == "repeat":
                 continue
             batch.add(sample_ns, command, live)
+            if height_recovery_rate and live and command.mode == MODE_BASE:
+                height = command.body[2]
+                if not height or (height < 0) != (height_recovery_rate < 0):
+                    height_revoked = True
             if order == "revoke":
                 batch.cancel = True
     latest = batch.result()
     if latest is None:
         return None
+    sample_ns, command, zero_ns, live, crossed = latest
+    if height_revoked and command.mode == MODE_BASE:
+        x, waist, _, yaw = command.body
+        command = replace(command, body=(x, waist, 0.0, yaw))
     physical_ns = batch.physical_neutral_ns if not batch.cancel else None
-    return (*latest, batch.scope_revoked, physical_ns, batch.oldest_arm_motion_ns)
+    return (sample_ns, command, zero_ns, live, crossed, batch.scope_revoked, physical_ns,
+            batch.oldest_arm_motion_ns)
 
 
 def check_scoped_queue(connection, buffered, scan, ready_ns, validate_command, dispatched):
@@ -414,7 +424,8 @@ def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=
                 return
             latest = newest_command(connection, packet, ready_ns, gate.last, remaining,
                                     session.accepted_scoped, validate_command=validate_command,
-                                    dispatched=last_scoped_sample)
+                                    dispatched=last_scoped_sample,
+                                    height_recovery_rate=getattr(session, "height_recovery_rate", 0.0))
             suppress_motion, skip_buffered_motion = skip_buffered_motion, False
             now_ns = clock()
             if watchdog(now_ns, received=True):

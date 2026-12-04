@@ -252,9 +252,21 @@ class BaseOnlySession(SdkSession):
         self._torso_enabled = torso_enabled
         self._arm_enabled = arm_backend == "ik_pvt"
         self._lean_enabled = lean_enabled
-        super().__init__(*args, torso_factory=partial(TorsoController, native_height=torso_enabled,
-                                                      lean_enabled=lean_enabled),
-                         head_enabled=head_enabled, **kwargs)
+        self._height_recovery_rate = 0.0
+        torso_factory = partial(TorsoController, native_height=torso_enabled,
+                                lean_enabled=lean_enabled,
+                                auto_height_recovery=torso_enabled and lean_enabled)
+        super().__init__(*args, torso_factory=torso_factory, head_enabled=head_enabled, **kwargs)
+
+    @property
+    def height_recovery_rate(self):
+        """返回当前独占回正的已授权高度方向，供外层队列保留撤销证据。"""
+        return self._height_recovery_rate
+
+    def stop(self):
+        """清除回正方向，按原有会话流程撤销所有已持有的作用域。"""
+        self._height_recovery_rate = 0.0
+        super().stop()
 
     def validate_command(self, command):
         """拒绝本子进程未授权的手臂、夹爪、头部或躯干指令。"""
@@ -268,6 +280,8 @@ class BaseOnlySession(SdkSession):
     def apply(self, command, sent_ns, check_pending=lambda: None):
         """保留旧底盘入口，躯干启用时把可能阻塞的准备移到新运动之前。"""
         self.validate_command(command)
+        if command.mode != MODE_BASE:
+            self._height_recovery_rate = 0.0
         if command.mode in LEAN_LIMITS:
             return self._apply_lean(validate(command), sent_ns, check_pending)
         if command.mode != MODE_BASE or not self._torso_enabled:
@@ -288,8 +302,12 @@ class BaseOnlySession(SdkSession):
         if not base_requested:
             self._stop_base()
         self._torso.stop(height=not height_rate, waist=not waist_rate)
-        self._torso.move(height_rate, waist_rate, verify_current, before_switch=self._stop_base)
-        if base_requested:
+        recovering = self._torso.move(height_rate, waist_rate, verify_current,
+                                      before_switch=self._stop_base)
+        self._height_recovery_rate = height_rate if recovering else 0.0
+        if recovering:
+            self._stop_base()
+        elif base_requested:
             verify_current()
             self._drive_base(linear_x, angular_z, sent_ns)
         return True
@@ -350,7 +368,12 @@ class BaseOnlySession(SdkSession):
             blocked = error.args[0]
             if 0 in blocked or 3 in blocked:
                 self._stop_base()
-            self._torso.stop(height=2 in blocked, waist=1 in blocked)
+            height_blocked = 2 in blocked
+            self._torso.stop(height=height_blocked, waist=1 in blocked)
+            # A first recovery write can succeed before a later check sees unrelated release.
+            self._height_recovery_rate = (
+                command.body[2] if not height_blocked and self._torso.height_recovery_active else 0.0
+            )
             return blocked
         return () if applied else None
 
