@@ -342,7 +342,8 @@ class ScopedJointTrajectory:
                     return False
         return True
 
-    def send(self, start, goal, verify_current, *, measured=None, checked=None, seam_safe=None):
+    def send(self, start, goal, verify_current, *, measured=None, checked=None, seam_safe=None,
+             suffix_safe=None):
         """Submit only a checked, live segment; a missed splice leaves the old finite tail."""
         if not self.owned or self._permission is None or self._pending_cleanup:
             raise RuntimeError(f"{self._group} 关节轨迹未取得新的执行许可")
@@ -361,7 +362,8 @@ class ScopedJointTrajectory:
         if checked is not None:
             if replacing and not self._running(verify_current):
                 return
-            self._send_checked(start, goal, measured, checked, replacing, seam_safe, verify_current)
+            self._send_checked(start, goal, measured, checked, replacing, seam_safe, suffix_safe,
+                               verify_current)
             return
         offset, entry = 0.0, None
         if replacing:
@@ -383,12 +385,13 @@ class ScopedJointTrajectory:
                 return
         self._publish(trajectory, start, goal, measured, samples, None, verify_current)
 
-    def _send_checked(self, start, goal, measured, path, replacing, seam_safe, verify_current):
+    def _send_checked(self, start, goal, measured, path, replacing, seam_safe, suffix_safe,
+                      verify_current):
         """Select only validated position points at publication, after expensive native FK reads."""
         verify_current()
         index = 0
         if replacing:
-            index = self._checked_suffix(start, goal, measured, path, seam_safe)
+            index = self._checked_suffix(start, goal, measured, path, seam_safe, suffix_safe)
             if index is None:
                 return
         samples, poses = path.positions[index:], path.poses[index:]
@@ -400,13 +403,14 @@ class ScopedJointTrajectory:
             return
         self._publish(trajectory, start, goal, measured, samples, poses, verify_current)
 
-    def _checked_suffix(self, start, goal, measured, path, seam_safe):
-        """Pick a moving suffix after the reserved splice time, retaining a finite brake tail."""
+    def _checked_suffix(self, start, goal, measured, path, seam_safe, suffix_safe):
+        """Pick a safe live suffix and retain a finite brake tail."""
         segment = self._segment
         if _dot(_difference(goal, start), _difference(segment.goal, segment.start)) <= 0.0:
             return None
         for index in range(len(path.positions) - MIN_ARM_TAIL_POINTS + 1):
-            if self._arm_seam(path, index, measured, seam_safe):
+            if (self._arm_seam(path, index, measured, seam_safe) and
+                    (suffix_safe is None or suffix_safe(path.poses[index:]))):
                 return index
         return None
 

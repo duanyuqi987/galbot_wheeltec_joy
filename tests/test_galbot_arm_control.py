@@ -630,6 +630,141 @@ class IkPvtBackendTest(unittest.TestCase):
             self.assertGreater(current.points[0].joint_command_vec[0].position, lagged[0])
             sent_ns = self.now
 
+    def test_full_request_fits_measured_headroom_without_relaxing_hard_limits(self):
+        """A valid FK/TF offset must not turn a 30 mm/s or 7 degree/s request into a lockout."""
+        for arm, rotation in ((protocol.ARM_LEFT, False), (protocol.ARM_RIGHT, True)):
+            with self.subTest(arm=arm, rotation=rotation):
+                self.setUp()
+                if rotation:
+                    self.planner.fk_origin_offset = (0, 0, 0, math.sin(math.radians(0.065) / 2), 0, 0, 0)
+                else:
+                    self.planner.fk_origin_offset = (0.00025, 0, 0, 0, 0, 0, 0)
+                motion_kw = ({"angular": (math.radians(7), 0, 0)} if rotation
+                             else {"linear": (0.03, 0, 0)})
+                command = protocol.Command(1, protocol.MODE_ARM, arm, True,
+                                           rotation_mode=rotation, **motion_kw)
+                self.driver.drive(command, lambda: None)
+                self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+                planned_tcp = arms._normalized_fk(self.planner.desired)
+                arms.verify_actual_pose_step(planned_tcp, self.robot.pose)
+                linear, angular = arms._tcp_delta(self.planner.start_pose, planned_tcp)
+                self.assertGreater(math.hypot(*(angular if rotation else linear)), 0.0)
+
+    def test_actual_ik_residual_replans_once_inside_measured_limit(self):
+        """Recheck a shortened request when nominal geometry fits but the solved endpoint does not."""
+        for direction, rotation in ((1.0, False), (1.0, True), (-1.0, True)):
+            with self.subTest(direction=direction, rotation=rotation):
+                self.setUp()
+                if rotation:
+                    bias = math.sin(direction * math.radians(0.038) / 2)
+                    excess = math.sin(direction * math.radians(0.03) / 2)
+                    self.planner.fk_origin_offset = (0, 0, 0, bias, 0, 0, 0)
+                    self.planner.fk_offset = (0, 0, 0, excess, 0, 0, 0)
+                else:
+                    self.planner.fk_origin_offset = (0.0001, 0, 0, 0, 0, 0, 0)
+                    self.planner.fk_offset = (0.00015, 0, 0, 0, 0, 0, 0)
+                rates = ({"angular": (direction * math.radians(7), 0, 0)} if rotation
+                         else {"linear": (0.03, 0, 0)})
+                cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                                       rotation_mode=rotation, **rates)
+                self.driver.drive(cmd, lambda: None)
+                self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+                self.assertEqual(sum(call[0] == "ik" for call in self.planner.calls), 2)
+                self.assertEqual(sum(call[0] == "collision" for call in self.planner.calls), 2)
+                path = self.robot.writes[-1][1]
+                goal = tuple(j.position for j in path.points[-1].joint_command_vec)
+                solved = arms._normalized_fk(self.planner.pose_from(goal))
+                arms.verify_actual_pose_step(solved, self.robot.pose)
+
+    def test_shortened_live_candidate_still_requires_a_new_collision_check(self):
+        """A smaller inverse solution must not inherit the earlier path's collision result."""
+        self.planner.fk_origin_offset = (0.0001, 0, 0, 0, 0, 0, 0)
+        self.planner.fk_offset = (0.00015, 0, 0, 0, 0, 0, 0)
+
+        def collide_on_recheck():
+            """Reject the midpoint of the second independently planned joint line."""
+            if sum(call[0] == "collision" for call in self.planner.calls) == 2:
+                self.planner.collision_result = [False, True, False]
+
+        self.planner.collision_hook = collide_on_recheck
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True, linear=(0.03, 0, 0))
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "存在模型碰撞"):
+            self.driver.drive(cmd, lambda: None)
+        self.assertEqual(self.robot.writes, [])
+
+    def test_full_stick_late_tcp_change_defers_only_the_overlapping_frame(self):
+        """A newer but lagged TF may make one replacement unsafe without invalidating the next."""
+        for arm in (protocol.ARM_LEFT, protocol.ARM_RIGHT):
+            with self.subTest(arm=arm):
+                self.setUp()
+                command = protocol.Command(1, protocol.MODE_ARM, arm, True, linear=(0.03, 0, 0))
+                self.driver.drive(command, lambda: None)
+                previous = self.robot.writes[-1][1]
+                selected = arms.SIDE_NAMES[arm]
+                current = tuple(j.position for j in previous.points[4].joint_command_vec)
+                live_pose = tuple(self.planner.pose_from(current))
+                self.robot.pose = live_pose
+                self.robot.joint_hook = lambda name: current[0] if name.startswith(selected) else 0.0
+
+                def lagged_recency():
+                    """A different fresh stamp can refer to a slightly older physical trajectory pose."""
+                    self.robot.pose = (live_pose[0] - 0.00025, *live_pose[1:])
+
+                self.planner.collision_hook = lagged_recency
+                self.robot.execution_status = ["running"]
+                self.now = 50_000_000
+                self.driver.drive(command, lambda: None)
+                self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+                self.planner.collision_hook = lambda: None
+                self.robot.execution_status = ["completed"]
+                self.robot.pose = live_pose
+                self.now = motion.TRAJECTORY_NS
+                self.driver.drive(command, lambda: None)
+                self.assertEqual([op for op, *_ in self.robot.writes],
+                                 ["switch", "trajectory", "trajectory"])
+                self.driver.stop()
+                self.assertEqual(tuple(self.robot.writes[-1][1].target_group_trajectory_map),
+                                 (selected,))
+
+    def test_both_arms_sustain_full_input_and_freeze_only_the_selected_arm(self):
+        """Run each scope at 20 Hz and keep real planned positions inside the hard span."""
+        for arm, direction in ((protocol.ARM_LEFT, 1.0), (protocol.ARM_RIGHT, -1.0)):
+            with self.subTest(arm=arm):
+                self.setUp()
+                self.robot.execution_status = ["running"]
+                self.planner.fk_hook = lambda: setattr(self, "now", self.now + 1_400_000)
+                self.planner.collision_hook = lambda: setattr(self, "now", self.now + 6_000_000)
+                cmd = protocol.Command(1, protocol.MODE_ARM, arm, True, linear=(direction * 0.03, 0, 0))
+                self.driver.drive(cmd, lambda: None)
+                last_sent = self.now
+                for stamp_ms in (50, 100, 150, 200, 250, 300, 350, 400):
+                    self.now = stamp_ms * 1_000_000
+                    previous = self.robot.writes[-1][1]
+                    age_ns = max(8_000_000, self.now - last_sent - 8_000_000)
+                    slot = min(len(previous.points) - 2, age_ns // 8_000_000 - 1)
+                    lagged = tuple(j.position for j in previous.points[slot].joint_command_vec)
+                    self.robot.position = lagged[0]
+                    self.robot.pose = tuple(self.planner.pose_from(lagged))
+                    self.driver.drive(cmd, lambda: None)
+                    latest = self.robot.writes[-1][1]
+                    self.assertTrue(latest is not previous, f"no continuing target at {stamp_ms} ms")
+                    end = self.planner.pose_from(tuple(j.position for j in latest.points[-1].joint_command_vec))
+                    arms.verify_actual_pose_step(arms._normalized_fk(end), self.robot.pose)
+                    last_sent = self.now
+                self.driver.drive(cmd.stopped(), lambda: None)
+                group, = self.robot.writes[-1][1].target_group_trajectory_map
+                self.assertEqual(group, arms.SIDE_NAMES[arm])
+
+    def test_full_stick_at_workspace_limit_still_rejects_before_ownership(self):
+        """The measured work radius still rejects an outward request near its boundary."""
+        self.robot.torso = (0.1, 0.2, 1.0, 0, 0, 0, 1)
+        self.robot.pose = (1.0993, 0.2, 1.0, 0, 0, 0, 1)
+        command = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                                   linear=(0.03, 0, 0))
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "工作范围"):
+            self.driver.drive(command, lambda: None)
+        self.assertEqual(self.robot.writes, [])
+
     def test_positive_joint_space_alignment_does_not_hide_single_axis_reversal(self):
         """An IK branch that reverses a significant joint must wait for the old finite tail."""
         self.robot.execution_status = ["running"]
