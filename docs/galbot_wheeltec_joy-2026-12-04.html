@@ -113,4 +113,12 @@
 <p>按用户要求，将已通过 272 项目标机测试及 32 组只读回放的 <code>9831d9476fe1ba34aa51cd5f6d06cf23fbe0440a</code> 部署到 <code>.191</code>。校验发布归档 SHA-256 <code>20298338d2e5c68a28a91d28eaf4a79f00948f56b5141e49526ebc1e4b75e8d1</code>。16:48:45 切换独立 SDK 入口 <code>/opt/galbot-joy/current</code> 指向 <code>/opt/galbot-joy/releases/sdk-point-9831d947</code>，16:48:48 SDK 报就绪。发布目录含 10 个字节码模块和运行配置，项目 <code>.py</code> 文件计数为 0。</p>
 <p>16:49:42 复核服务开机自启、在线，主进程 1088660、SDK 子进程 1088666，自动重启为 0。服务单元和环境文件的前后哈希一致，底盘速度上限 0.35 m/s，腰部、升降、身体前后倾、双臂和夹爪、头部均沿用配置。切换前后指定 USB 接收器缺席，入口从底盘模式启动并持续等待设备。传输暂存目录已清理。</p>
 <p>回退备份 <code>/var/backups/galbot-joy-point-20261204-164617.oBQj9Bok</code> 指向 <code>59a8dbe9</code>。本次确认的是发布、SDK 运行和 USB 等待状态。新版实物步距、停距和带载保持待首次现场验收。</p></section>
+<section><h2>2026-12-04 17:25:06　新增腰下第二关节前后倾</h2>
+<p>按用户要求在 BASE 中新增 LB＋十字左前倾、LB＋十字右后仰。标定 URDF 中，<code>leg_joint2</code> 连接 <code>leg_link1</code> 和 <code>leg_link2</code>，正位于原上、下键所控 <code>leg_joint3</code> 下方。八份现场姿态的标定正解显示，<code>leg_joint2</code> 减少 0.01 rad 时，机身前倾约 0.573°，头基座向前约 9.29 mm；加角方向相反。</p>
+<p>新增独立控制路由，横帽只改变 <code>leg_joint2</code>，纵帽控制 <code>leg_joint3</code>。共用腿部 <code>leg_pvt_ctrl</code>；每次运动只调整一个关节。下轴峰值 0.02 rad/s，相对厂家升降曲线的偏移限制为 ±0.04 rad，机身总俯仰约束 ±4.75°。松键、断联及轴切换先停持；斜按和直接换向需要重新松肩回中。运行时用新鲜 <code>leg_link2</code> 枢纽轴与 <code>head_base_link</code> 数据预测一段内的高度，软边外但仍在硬范围内只许可趋内，可避免低位前倾后无法反向回正。</p>
+<p>改动涉及 <code>src/galbot_standalone_input.py</code>、<code>src/galbot_teleop_protocol.py</code>、<code>src/galbot_base_runtime.py</code>、<code>src/galbot_base_bridge.py</code>、<code>src/galbot_torso_control.py</code>、配置注释及对应四组测试。SDK 接口见<a href="https://developer.galbot.com/docs/SDK/1.10.0/g1/en/api_python_reference/#set_joint_commands_batch">厂家批量关节命令</a>。</p>
+<table><thead><tr><th>验证入口</th><th>结果</th></tr></thead><tbody>
+<tr><td>车端纯字节码和厂家只读查询</td><td>候选 <code>118073200aada6bd5deafdeb8379a0136bf9a947</code>，目标 Linux 285/285，全包 SHA-256 <code>7840b074ec8635c9f6659c5de46c6677e240b9e7f463a17546decc797ea33d59</code>。两方向各八份实际姿态共 16 组回放，80 个真实 SDK 碰撞样点通过。正式包仍为 <code>9831d947</code>。本次验证没有实物运动。</td></tr>
+<tr><td>高度边界与停持</td><td>本机标定模型与真实 joydev/SDK 路由替身。模拟从 0.980000 m 前倾，在约 0.964425 m 拦住向外目标，松键回中再反向可升回约 0.965020 m。覆盖另一侧高度边缘、不同腰角导致高度方向变化、段内极值、读枢纽期间松键、USB 取消和按组保持。实际动作与带载状况待现场验收。</td></tr>
+</tbody></table></section>
 </body></html>
