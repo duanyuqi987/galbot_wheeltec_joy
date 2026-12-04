@@ -868,6 +868,8 @@ class BridgeTest(unittest.TestCase):
         """Inject real sequenced packets during an operation or before the next batch read."""
         from test_galbot_arm_control import NativeArmRobot, NativePlanner, fake_sdk
 
+        tool_feedback_reads = []
+
         class Robot(NativeArmRobot):
             """Supply the bridge lifecycle without any hardware."""
 
@@ -889,7 +891,9 @@ class BridgeTest(unittest.TestCase):
             def get_gripper_state(self, side):
                 if inject_at == "grip":
                     inject_updates()
-                return super().get_gripper_state(side)
+                feedback = super().get_gripper_state(side)
+                tool_feedback_reads.append((side, feedback.width, feedback.timestamp_ns))
+                return feedback
 
             def set_gripper_command(self, *args, **kwargs):
                 status = super().set_gripper_command(*args, **kwargs)
@@ -897,7 +901,7 @@ class BridgeTest(unittest.TestCase):
                 return status
 
         neutral_processed, first_grip, updates_sent, idle = (Event() for _ in range(4))
-        waiting_for_recovery, recovery_read = Event(), Event()
+        recovery_events = None
         robot, planner = Robot(), NativePlanner()
         sdk = fake_sdk(planner)
         sdk.GalbotRobot = SimpleNamespace(get_instance=lambda _machine: robot)
@@ -922,14 +926,26 @@ class BridgeTest(unittest.TestCase):
                     inject_updates()
                 try:
                     packet = receiver.recv(size)
-                    if packet and waiting_for_recovery.is_set():
-                        recovery_read.set()
+                    events = recovery_events
+                    if packet and events is not None:
+                        events[0].set()
                     return packet
                 except socket.timeout:
-                    if updates_sent.is_set() and (
-                            not waiting_for_recovery.is_set() or recovery_read.is_set()):
+                    events = recovery_events
+                    if events is None and updates_sent.is_set():
                         idle.set()
+                    elif events is not None and events[0].is_set():
+                        events[1].set()
                     raise
+
+        def send_recovery():
+            """Wait for this particular packet to be consumed before observing native writes."""
+            nonlocal recovery_events
+            read, processed = recovery_events = Event(), Event()
+            now[0] += 60_000_000
+            sender.sendall(protocol.pack(now[0], recover))
+            self.assertTrue(processed.wait(2))
+            self.assertTrue(read.is_set())
 
         def inject_updates():
             """Queue an ordinary update first and all later changes while native work is pending."""
@@ -974,11 +990,26 @@ class BridgeTest(unittest.TestCase):
                     future.result(timeout=2)
                 writes = list(robot.writes)
                 if recover:
-                    waiting_for_recovery.set()
-                    idle.clear()
-                    now[0] += 60_000_000
-                    sender.sendall(protocol.pack(now[0], recover))
-                    self.assertTrue(idle.wait(2))
+                    grip_reads_before = len(tool_feedback_reads)
+                    robot.ns += 60_000_000
+                    send_recovery()
+                    if owned and recover.gripper < 0:
+                        # Confirm the old sample was read, but authorized only arm recovery.
+                        stale_end = len(robot.writes)
+                        grasp, = [entry for entry in writes if entry[0] == "grip"]
+                        self.assertEqual(tool_feedback_reads[grip_reads_before:],
+                                         [(grasp[1], 0.05, robot.gripper.timestamp_ns)])
+                        self.assertEqual([op for op, *_ in robot.writes[len(writes):stale_end]],
+                                         ["trajectory"])
+                        # Model completion of the retained grasp before supplying new feedback.
+                        robot.gripper.width = grasp[2]
+                        robot.gripper.is_moving = False
+                        robot.ns += 60_000_000
+                        robot.gripper.timestamp_ns = robot.ns
+                        send_recovery()
+                        fresh, = [entry for entry in robot.writes[stale_end:] if entry[0] == "grip"]
+                        self.assertEqual(fresh[1], grasp[1])
+                        self.assertAlmostEqual(fresh[2], grasp[2] + recover.gripper * 0.25)
                     return writes, list(robot.writes)
                 return writes
             finally:
