@@ -89,6 +89,7 @@ class ManipulatorInput:
         self._seen_neutral = False
         self._was_neutral = False
         self._arm_ready = False
+        self._grip_ready = False
         self._rotation = False
         self._layer_pending = False
         self._head_active = False
@@ -103,7 +104,7 @@ class ManipulatorInput:
         self._seen_neutral = seen_neutral or inputs.neutral
         if (seen_neutral and inputs.neutral and not (self._head_active or self._head_locked)
                 and self._face_press(presses)):
-            self._arm_ready = self.arm != ARM_NONE
+            self._arm_ready = self._grip_ready = self.arm != ARM_NONE
             self._rotation = self._layer_pending = False
             return self._idle(), True
         if self.mode == MODE_BASE:
@@ -113,12 +114,12 @@ class ManipulatorInput:
         if self._head_locked:
             if inputs.neutral:
                 self._head_locked = False
-                self._arm_ready = self.arm != ARM_NONE
+                self._arm_ready = self._grip_ready = self.arm != ARM_NONE
             return self._idle(), lb_released or rb_released
         if self._head_enabled and inputs.rb and not inputs.lb:
             return self._enter_head(was_neutral and inputs.centered and
                                     not (lb_released or rb_released))
-        return self._arm(inputs, lb_released, rb_released)
+        return self._arm(inputs, lb_released, rb_released, joy.lb_pressed_with_trigger)
 
     def _edges(self, joy):
         """消耗原始代次，每个快照只认一个有资格的单次面键按下沿。"""
@@ -166,7 +167,7 @@ class ManipulatorInput:
 
     def _enter_head(self, qualified):
         """RB 从完全中立单独按下才进入 HEAD。其他 RB 持按需重新松开回中。"""
-        self._arm_ready = self._rotation = self._layer_pending = False
+        self._arm_ready = self._grip_ready = self._rotation = self._layer_pending = False
         self._head_active = qualified
         self._head_locked = not qualified
         return (Command(mode=MODE_HEAD) if qualified else self._idle()), True
@@ -176,15 +177,19 @@ class ManipulatorInput:
         if shoulder_released or inputs.lb or not inputs.rb or not inputs.sticks_triggers_centered:
             self._head_active = False
             self._head_locked = not inputs.neutral
-            self._arm_ready = inputs.neutral and self.arm != ARM_NONE
+            self._arm_ready = self._grip_ready = inputs.neutral and self.arm != ARM_NONE
             return self._idle(), True
         rates = tuple(axis * limit for axis, limit in zip(inputs.hat, HEAD_LIMITS))
         return Command(mode=MODE_HEAD, enabled=any(rates), head=rates), False
 
-    def _arm(self, inputs, lb_released, rb_released):
-        """LB 从中立取得资格，肩键代次和姿态层变化先清零再重新授权。"""
+    def _arm(self, inputs, lb_released, rb_released, lb_pressed_with_trigger):
+        """普通 LB 周期保留末端控制，扳机先按的周期单独处理夹爪。"""
         if self.arm == ARM_NONE:
             return self._idle(), lb_released or rb_released
+        grip_centered = not (inputs.rb or any(inputs.sticks) or any(inputs.hat))
+        self._update_grip_ready(inputs, grip_centered, lb_released or rb_released)
+        if inputs.lb and lb_pressed_with_trigger:
+            self._arm_ready = False
         rotation = inputs.lb and inputs.rb
         layer_changed = rotation != self._rotation or (rotation and rb_released)
         self._rotation = rotation
@@ -198,14 +203,36 @@ class ManipulatorInput:
             self._layer_pending = False
             return self._idle(), False
         boundary = layer_changed or lb_released or rb_released
-        if boundary or not inputs.lb or not self._arm_ready or self._layer_pending:
+        if boundary or not inputs.lb or self._layer_pending:
             return self._idle(), boundary
-        return self._arm_motion(inputs), False
+        if self._arm_ready:
+            return self._arm_motion(inputs), False
+        if self._grip_ready and grip_centered:
+            return Command(mode=MODE_ARM, arm=self.arm, enabled=True, precision=self.precision,
+                           gripper=self._gripper_rate(inputs.triggers)), False
+        return self._idle(), False
+
+    def _update_grip_ready(self, inputs, centered, shoulder_released):
+        """一次全中立可随后预扣一个扳机，松肩撤销本次夹爪授权。"""
+        if shoulder_released:
+            self._grip_ready = inputs.neutral
+        elif not inputs.lb:
+            self._grip_ready = inputs.neutral or (
+                self._grip_ready and centered and not all(inputs.triggers)
+            )
+        elif centered and not any(inputs.triggers):
+            # 选臂后保持 LB 的干净零帧只恢复后续扳机权限。
+            self._grip_ready = True
+
+    def _gripper_rate(self, triggers):
+        """按档位转换扳机压力，双扳机同按时请求零速。"""
+        lt, rt = triggers
+        limit = GRIPPER_FINE_MPS if self.precision else GRIPPER_NORMAL_MPS
+        return (lt - rt) * limit if not (lt and rt) else 0.0
 
     def _arm_motion(self, inputs):
         """按普通或精细档限制单臂 XYZ/RPY 合成速度，双扳机冲突时停止夹爪。"""
         left_x, left_y, right_x, right_y = inputs.sticks
-        lt, rt = inputs.triggers
         fine = self.precision
         linear_limit, angular_limit = ARM_FINE_LIMITS if fine else ARM_NORMAL_LIMITS
         motion = (
@@ -213,7 +240,6 @@ class ManipulatorInput:
             if self._rotation else
             {"linear": bounded((left_y, left_x, right_y), linear_limit)}
         )
-        gripper_limit = GRIPPER_FINE_MPS if fine else GRIPPER_NORMAL_MPS
-        gripper_rate = (lt - rt) * gripper_limit if not (lt and rt) else 0.0
         return Command(mode=MODE_ARM, arm=self.arm, enabled=True, precision=fine,
-                       rotation_mode=self._rotation, gripper=gripper_rate, **motion)
+                       rotation_mode=self._rotation, gripper=self._gripper_rate(inputs.triggers),
+                       **motion)
