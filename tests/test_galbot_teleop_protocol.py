@@ -29,14 +29,18 @@ class ProtocolTest(unittest.TestCase):
         cases = (
             replace(quiet, mode=3), replace(quiet, arm=protocol.ARM_NONE),
             replace(quiet, epoch=-1), replace(quiet, body=(0.10, 0, 0, 0)),
-            replace(quiet, linear=(0.015, 0.015, 0)),
+            replace(quiet, linear=(0.022, 0.022, 0)),
+            replace(quiet, linear=(0.030001, 0, 0)),
             replace(quiet, linear=(0.006, 0, 0), precision=True),
             replace(quiet, angular=(0.001, 0, 0)),
             replace(quiet, linear=(0.001, 0, 0), rotation_mode=True),
             replace(quiet, gripper=0.020001), replace(quiet, gripper=0.007, precision=True),
             replace(quiet, linear=(0.001, 0, 0), enabled=False),
             replace(quiet, linear=(float("nan"), 0, 0)),
-            replace(quiet, angular=(0.06, 0.07, 0), rotation_mode=True),
+            replace(quiet, angular=(0.09, 0.10, 0), rotation_mode=True),
+            replace(quiet, angular=(math.radians(7.001), 0, 0), rotation_mode=True),
+            replace(quiet, angular=(math.radians(1.001), 0, 0), rotation_mode=True,
+                    precision=True),
             protocol.Command(arm=protocol.ARM_LEFT),
         )
         for cmd in cases:
@@ -44,7 +48,7 @@ class ProtocolTest(unittest.TestCase):
                 protocol.validate(cmd)
 
     def test_standalone_accepts_fast_gripper_but_ros_ingress_rejects_it(self):
-        """Native packets are wider only at the gripper channel, ROS stays capped at 0.010."""
+        """Standalone grip reaches 0.020 m/s, while the ROS cap remains 0.010 m/s."""
         vector = SimpleNamespace(x=0.0, y=0.0, z=0.0)
         for arm, sign in ((protocol.ARM_LEFT, 1), (protocol.ARM_RIGHT, -1)):
             cmd = protocol.Command(2, protocol.MODE_ARM, arm, True, gripper=sign * 0.020)
@@ -66,6 +70,38 @@ class ProtocolTest(unittest.TestCase):
                                       validate_command=protocol.validate_ros_source)
             with self.assertRaisesRegex(ValueError, "夹爪速度"):
                 protocol.unpack(protocol.pack(123, replace(cmd, precision=True)))
+
+    def test_native_arm_caps_do_not_relax_ros_velocity_authorization(self):
+        """Faster TCP requests are native-only, including verification in the legacy worker."""
+        zero = SimpleNamespace(x=0.0, y=0.0, z=0.0)
+        for channel, native_cap, ros_cap, fine_cap in (
+                ("linear", 0.030, 0.020, 0.005),
+                ("angular", math.radians(7), math.radians(5), math.radians(1))):
+            with self.subTest(channel=channel):
+                msg = SimpleNamespace(epoch=2, mode=protocol.MODE_ARM, arm=protocol.ARM_RIGHT,
+                                      enabled=True, rotation_mode=channel == "angular",
+                                      precision=False, base_linear=0, waist_rate=0, torso_rate=0,
+                                      base_yaw=0, gripper_rate=0,
+                                      arm_velocity=SimpleNamespace(linear=zero, angular=zero))
+                setattr(msg.arm_velocity, channel, SimpleNamespace(x=ros_cap, y=0.0, z=0.0))
+                legacy = protocol.from_ros(msg)
+                self.assertEqual(getattr(legacy, channel)[0], ros_cap)
+                self.assertEqual(protocol.validate_ros_source(legacy), legacy)
+                for speed in (ros_cap * 1.01, native_cap, -native_cap):
+                    native = replace(legacy, **{channel: (speed, 0.0, 0.0)})
+                    packet = protocol.pack(123, native)
+                    self.assertEqual(protocol.unpack(packet), (123, native, True))
+                    setattr(msg.arm_velocity, channel, SimpleNamespace(x=speed, y=0.0, z=0.0))
+                    with self.assertRaisesRegex(ValueError, "手臂速度"):
+                        protocol.from_ros(msg)
+                    with patch.object(bridge, "queued_packets", return_value=[]), \
+                            self.assertRaisesRegex(ValueError, "手臂速度"):
+                        bridge.newest_command(None, packet, 100,
+                                              validate_command=protocol.validate_ros_source)
+                msg.precision = True
+                setattr(msg.arm_velocity, channel, SimpleNamespace(x=fine_cap, y=0.0, z=0.0))
+                fine = protocol.from_ros(msg)
+                self.assertEqual(protocol.unpack(protocol.pack(123, fine)), (123, fine, True))
 
     def test_cancellation_wire_rejects_source_time_or_motion(self):
         """Cancel-only heartbeat cannot smuggle a source timestamp or a nonzero request."""
@@ -235,11 +271,26 @@ class ProtocolTest(unittest.TestCase):
 
     def test_hard_caps_remain_hard_when_source_rounds_over_boundary(self):
         """A representational overshoot is projected back, never passed to the SDK."""
-        rate = (math.nextafter(0.02, 1.0), 0.0, 0.0) if hasattr(math, "nextafter") else (
-            0.020000000000000004, 0.0, 0.0)
-        cmd = protocol.Command(mode=protocol.MODE_ARM, arm=protocol.ARM_LEFT,
-                               enabled=True, linear=rate)
-        self.assertLessEqual(math.hypot(*protocol.validate(cmd).linear), 0.02)
+        for channel, legacy, limit in (
+                ("linear", False, 0.03), ("linear", True, 0.02),
+                ("angular", False, math.radians(7)), ("angular", True, math.radians(5))):
+            with self.subTest(channel=channel, legacy=legacy):
+                rate = (limit * (1.0 + 4e-16), 0.0, 0.0)
+                cmd = protocol.Command(mode=protocol.MODE_ARM, arm=protocol.ARM_LEFT,
+                                       enabled=True, rotation_mode=channel == "angular",
+                                       **{channel: rate})
+                if legacy:
+                    xyz = lambda vector: SimpleNamespace(x=vector[0], y=vector[1], z=vector[2])
+                    data = SimpleNamespace(epoch=0, mode=cmd.mode, arm=cmd.arm, enabled=True,
+                                           rotation_mode=cmd.rotation_mode, precision=False,
+                                           base_linear=0, waist_rate=0, torso_rate=0, base_yaw=0,
+                                           gripper_rate=0, arm_velocity=SimpleNamespace(
+                                               linear=xyz(cmd.linear), angular=xyz(cmd.angular)))
+                    bounded = protocol.from_ros(data)
+                    self.assertEqual(protocol.validate_ros_source(bounded), bounded)
+                else:
+                    bounded = protocol.unpack(protocol.pack(123, cmd))[1]
+                self.assertLessEqual(math.hypot(*getattr(bounded, channel)), limit)
 
 
 if __name__ == "__main__":

@@ -8,8 +8,8 @@ from galbot_joy_device_guard import (
     TRIGGER_AXES, TRIGGER_DEADZONE, X_BUTTON, Y_BUTTON,
 )
 from galbot_teleop_protocol import (
-    ARM_LEFT, ARM_NONE, ARM_RIGHT, GRIPPER_FINE_MPS, GRIPPER_NORMAL_MPS, HEAD_LIMITS,
-    MODE_ARM, MODE_BASE, MODE_HEAD, Command,
+    ARM_FINE_LIMITS, ARM_LEFT, ARM_NONE, ARM_NORMAL_LIMITS, ARM_RIGHT,
+    GRIPPER_FINE_MPS, GRIPPER_NORMAL_MPS, HEAD_LIMITS, MODE_ARM, MODE_BASE, MODE_HEAD, Command,
 )
 
 DEADZONE = 0.12
@@ -203,14 +203,15 @@ class ManipulatorInput:
         return self._arm_motion(inputs), False
 
     def _arm_motion(self, inputs):
-        """沿用单臂 XYZ/RPY 映射与速率范数，双扳机冲突时停止夹爪。"""
+        """按普通或精细档限制单臂 XYZ/RPY 合成速度，双扳机冲突时停止夹爪。"""
         left_x, left_y, right_x, right_y = inputs.sticks
         lt, rt = inputs.triggers
         fine = self.precision
+        linear_limit, angular_limit = ARM_FINE_LIMITS if fine else ARM_NORMAL_LIMITS
         motion = (
-            {"angular": bounded((right_x, left_y, left_x), math.radians(1.0 if fine else 5.0))}
+            {"angular": bounded((right_x, left_y, left_x), angular_limit)}
             if self._rotation else
-            {"linear": bounded((left_y, left_x, right_y), 0.005 if fine else 0.02)}
+            {"linear": bounded((left_y, left_x, right_y), linear_limit)}
         )
         gripper_limit = GRIPPER_FINE_MPS if fine else GRIPPER_NORMAL_MPS
         gripper_rate = (lt - rt) * gripper_limit if not (lt and rt) else 0.0

@@ -14,6 +14,10 @@ ZERO3 = (0.0, 0.0, 0.0)
 ZERO4 = (0.0, 0.0, 0.0, 0.0)
 BODY_LIMITS = (0.35, 0.20, 0.02, 0.30)
 HEAD_LIMITS = (0.12, 0.08)
+# Cartesian and rotation rate norms in m/s and rad/s.
+ARM_NORMAL_LIMITS = (0.030, math.radians(7.0))
+ARM_FINE_LIMITS = (0.005, math.radians(1.0))
+ROS_ARM_NORMAL_LIMITS = (0.020, math.radians(5.0))
 GRIPPER_NORMAL_MPS = 0.020
 GRIPPER_FINE_MPS = 0.005
 ROS_GRIPPER_MAX_MPS = 0.010
@@ -79,8 +83,8 @@ def _limit_vector(values, limit):
     return tuple(value * scale for value in values)
 
 
-def validate(command):
-    """Reject malformed, unsafe and inconsistent commands on both process boundaries."""
+def validate(command, *, legacy_ros=False):
+    """Validate shared limits, using the original rate norms during ROS conversion."""
     if type(command.epoch) is not int or not 0 <= command.epoch <= UINT64_MAX:
         raise ValueError("遥控 epoch 超出范围")
     if (type(command.mode) is not int or command.mode not in (MODE_BASE, MODE_ARM, MODE_HEAD) or
@@ -111,8 +115,8 @@ def validate(command):
         raise ValueError("手臂模式包含底盘动作，或在未选臂时使能")
     if any(command.linear if command.rotation_mode else command.angular):
         raise ValueError("手臂速度与当前平移或姿态层不符")
-    linear_limit = 0.005 if command.precision else 0.02
-    angular_limit = math.radians(1.0 if command.precision else 5.0)
+    normal_limits = ROS_ARM_NORMAL_LIMITS if legacy_ros else ARM_NORMAL_LIMITS
+    linear_limit, angular_limit = ARM_FINE_LIMITS if command.precision else normal_limits
     if abs(command.gripper) > (GRIPPER_FINE_MPS if command.precision else GRIPPER_NORMAL_MPS):
         raise ValueError("夹爪速度超限")
     linear = _limit_vector(command.linear, linear_limit)
@@ -131,9 +135,12 @@ def _validate_head(command):
 
 
 def validate_ros_source(command):
-    """Retain the ROS route and aperture-rate limits after common protocol validation."""
+    """Enforce original ROS arm and tool limits on the already validated SDK packet."""
     if command.mode not in (MODE_BASE, MODE_ARM):
         raise ValueError("ROS 遥控消息只支持底盘与手臂模式")
+    linear_limit, angular_limit = ARM_FINE_LIMITS if command.precision else ROS_ARM_NORMAL_LIMITS
+    if math.hypot(*command.linear) > linear_limit or math.hypot(*command.angular) > angular_limit:
+        raise ValueError("ROS 手臂速度超限")
     if abs(command.gripper) > ROS_GRIPPER_MAX_MPS:
         raise ValueError("ROS 夹爪速度超限")
     return command
@@ -148,7 +155,7 @@ def from_ros(message):
         message.precision, (message.base_linear, message.waist_rate, message.torso_rate,
                             message.base_yaw),
         (linear.x, linear.y, linear.z), (angular.x, angular.y, angular.z), message.gripper_rate,
-    ))
+    ), legacy_ros=True)
     return validate_ros_source(command)
 
 
