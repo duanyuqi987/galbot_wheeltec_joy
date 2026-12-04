@@ -733,8 +733,7 @@ class IkPvtBackendTest(unittest.TestCase):
             self.robot.joint_hook = lambda name: 0.037 if name.startswith("left_arm") else 0.0
 
         self.robot.switch_hook = cross_target
-        with self.assertRaisesRegex(arms.ArmPlanRejected, "路径起点"):
-            self.move(protocol.ARM_LEFT)
+        self.move(protocol.ARM_LEFT)
         self.assertEqual(self.robot.writes, [("switch", "left_arm_pvt_ctrl")])
 
     def test_fk_agreement_with_intent_cannot_exceed_actual_cartesian_range(self):
@@ -816,6 +815,54 @@ class IkPvtBackendTest(unittest.TestCase):
         with self.assertRaisesRegex(arms.ArmPlanRejected, "末端相对实测位姿"):
             self.move(protocol.ARM_LEFT)
         self.assertEqual(self.robot.writes, [("switch", "left_arm_pvt_ctrl")])
+
+    def test_recent_fine_speed_mismatch_leaves_same_scope_available_for_a_fresh_plan(self):
+        """A 37 µm origin change fits the first 8 ms budget but invalidates the old net timing."""
+        original = self.robot.pose
+        self.robot.switch_hook = lambda: setattr(self.robot, "pose",
+                                                 (original[0] - 0.000037, *original[1:]))
+        fine = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                                linear=(0.005, 0, 0))
+        self.driver.drive(fine, lambda: None)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch"])
+        self.now += arms.ARM_UPDATE_NS
+        self.driver.drive(fine, lambda: None)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+
+    def test_speed_deferrals_cannot_keep_a_stationary_submitted_segment_alive(self):
+        """A completed native segment with no feedback advance retains its original deadline."""
+        fine = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True,
+                                linear=(0.005, 0, 0))
+        self.driver.drive(fine, lambda: None)
+        original = self.robot.pose
+        self.planner.collision_hook = lambda: setattr(self.robot, "pose",
+                                                     (original[0] - 0.000037, *original[1:]))
+        for self.now in (104_000_000, 154_000_000, 204_000_000, 254_000_000):
+            self.robot.pose = original
+            self.driver.drive(fine, lambda: None)
+        self.now = motion.PROGRESS_DEADLINE_NS
+        self.robot.pose = original
+        with self.assertRaisesRegex(RuntimeError, "实测位置未推进"):
+            self.driver.drive(fine, lambda: None)
+        self.driver.stop()
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory", "pose"])
+
+    def test_persistently_incompatible_first_origin_expires_without_submitting(self):
+        """Time bound retries even when no arm segment has ever made measurable progress."""
+        fine = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True,
+                                linear=(0.005, 0, 0))
+        original = self.robot.pose
+        self.planner.collision_hook = lambda: setattr(self.robot, "pose",
+                                                     (original[0] - 0.000037, *original[1:]))
+        for self.now in range(0, motion.PROGRESS_DEADLINE_NS, 50_000_000):
+            self.robot.pose = original
+            self.driver.drive(fine, lambda: None)
+        self.now = motion.PROGRESS_DEADLINE_NS
+        self.robot.pose = original
+        with self.assertRaisesRegex(RuntimeError, "实测起点持续无法匹配"):
+            self.driver.drive(fine, lambda: None)
+        self.driver.stop()
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "pose"])
 
     def test_first_checked_point_cannot_pull_back_after_controller_switch(self):
         """A permissible feedback drift can still make the first 8 ms command unsafe."""

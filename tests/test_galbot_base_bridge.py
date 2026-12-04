@@ -606,6 +606,38 @@ class BridgeTest(unittest.TestCase):
                          [("arm", protocol.ARM_LEFT)])
         self.assertIn(("stop",), fake.calls)
 
+    def test_transient_latest_arm_feedback_allows_next_fresh_frame_without_new_neutral(self):
+        """Exercise the real worker gate with a single-frame fine-speed deferral and retry."""
+        from test_galbot_arm_control import NativeArmRobot, NativePlanner, fake_sdk
+
+        robot, planner = NativeArmRobot(), NativePlanner()
+        planner.actual_pose = lambda: robot.pose
+        robot.init = lambda _: True
+        robot.is_running = lambda: True
+        robot.request_shutdown = robot.wait_for_shutdown = robot.destroy = lambda: None
+        sdk = fake_sdk(planner)
+        sdk.GalbotRobot = SimpleNamespace(get_instance=lambda _: robot)
+        original = robot.pose
+        robot.switch_hook = lambda: setattr(robot, "pose", (original[0] - 0.000037, *original[1:]))
+        now = [1_000_000_000]
+        fine = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                                linear=(0.005, 0, 0))
+
+        def packets():
+            """Provide two distinct live stamps and one neutral frame, then disconnect."""
+            yield protocol.pack(now[0], fine.stopped())
+            yield protocol.pack(now[0], fine)
+            self.assertEqual([op for op, *_ in robot.writes], ["switch"])
+            now[0] += 50_000_000
+            yield protocol.pack(now[0], fine)
+            yield b""
+
+        session = bridge.SdkSession(lambda: sdk, clock=lambda: now[0], log=lambda _: None,
+                                    wall_clock=lambda: robot.ns)
+        with patch.dict(os.environ, {"GALBOT_JOY_ARM_BACKEND": "ik_pvt"}):
+            bridge.serve_sdk(FakeConnection(packets()), session, lambda: now[0])
+        self.assertEqual([op for op, *_ in robot.writes], ["switch", "trajectory", "pose"])
+
     def test_rejected_arm_stays_locked_until_fresh_release_and_body_stays_available(self):
         """启用零帧与取消心跳都不能解除手臂闭锁，之后仍可操作底盘。"""
         fake = FakeRobot()
