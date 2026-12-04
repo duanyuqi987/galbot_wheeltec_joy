@@ -2110,6 +2110,7 @@ class LeanRobot(FakeRobot):
         self.pitch = self.roll = 0.0
         self.joint_velocities = dict.fromkeys(torso.LEG_JOINTS, 0.0)
         self.lower_pivot = [0.0, 0.0, 0.55, math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)]
+        self.upper_pivot = [0.0, 0.0, 0.90, -math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)]
 
     def get_active_controller(self, group):
         """提供与真 SDK 相同的按组控制器查询。"""
@@ -2128,6 +2129,9 @@ class LeanRobot(FakeRobot):
         if child == "leg_link2":
             self.calls.append(("tf", parent, child, query_stamp, timeout_ms))
             return self.lower_pivot, self.now()
+        if child == "leg_link3":
+            self.calls.append(("tf", parent, child, query_stamp, timeout_ms))
+            return self.upper_pivot, self.now()
         if child != "leg_link4":
             return super().get_transform(parent, child, query_stamp, timeout_ms)
         self.calls.append(("tf", parent, child, query_stamp, timeout_ms))
@@ -2189,15 +2193,180 @@ class NativeLeanTest(unittest.TestCase):
         bridge.serve_sdk(connection, session, lambda: self.now,
                          apply_body=session.apply_buffered_body)
 
-    def controller(self):
+    def controller(self, **kwargs):
         """构造和生产同配置的腿部控制器，用于独立姿态与组交接校验。"""
         return torso.TorsoController(self.robot, self.robot.sdk(), lambda: self.now,
                                      lambda: WALL_NS + self.now, native_height=True,
-                                     lean_enabled=True)
+                                     lean_enabled=True, **kwargs)
 
     def calls(self, operation):
         """按操作筛选测试与实际腿组相关的 SDK 调用。"""
         return [call[1] for call in self.robot.calls if call[0] == operation]
+
+    def recovery_feedback(self, positions):
+        """把所发关节末点当作下一帧的假实测，保持两个俯仰轴的实际符号。"""
+        self.robot.joints.update(zip(torso.LEG_JOINTS, positions))
+        q1, q2, q3, _, _ = positions
+        self.robot.pitch = (q3 - 2 * q1) - (q2 - 3 * q1) + 0.0017
+
+    def test_height_recovery_aligns_both_axes_then_hands_off_from_measured_stillness(self):
+        """只改 q2/q3，保持比例和峰速，到位且静止后的下一帧才升降。"""
+        for initial in ((0.4994, 1.474, 0.997, -0.2, 0.01),
+                        (0.4994, 1.5242, 0.980, -0.2, 0.01)):
+            with self.subTest(initial=initial):
+                self.robot = LeanRobot()
+                self.robot.now = lambda: WALL_NS + self.now
+                self.recovery_feedback(initial)
+                driver = self.controller(auto_height_recovery=True)
+
+                def brake():
+                    """记录调用方在新腿控制输出前制动的时序。"""
+                    self.robot.calls.append(("brake",))
+
+                measured = initial
+                for _ in range(40):
+                    count = len(self.calls("leg_pvt"))
+                    self.assertIs(driver.move(0.02, 0.1, lambda: None, before_switch=brake), True)
+                    self.assertEqual(self.calls("height_task") + self.calls("waist"), [])
+                    if len(self.calls("leg_pvt")) == count:
+                        break
+                    batch = self.calls("leg_pvt")[-1]
+                    self.assertEqual(batch.joint_names, list(torso.LEG_JOINTS))
+                    previous = measured
+                    for point in batch.points:
+                        values = tuple(cmd.position for cmd in point.joint_command_vec)
+                        self.assertEqual((values[0], *values[3:]), (initial[0], *initial[3:]))
+                        angular = tuple(abs(a - b) for a, b in zip(values[1:3], previous[1:3]))
+                        self.assertLessEqual(angular[0], 0.02 * 0.008 + 1e-12)
+                        self.assertLessEqual(angular[1], 0.04 * 0.008 + 1e-12)
+                        self.assertLessEqual(sum(angular), 0.04 * 0.008 + 1e-12)
+                        previous = values
+                    reference = (3 * initial[0], 2 * initial[0])
+                    fractions = tuple((new - old) / (target - old)
+                                      for new, old, target in zip(previous[1:3], measured[1:3], reference))
+                    self.assertAlmostEqual(*fractions)
+                    self.assertTrue(0.0 < fractions[0] <= 1.0)
+                    measured = previous
+                    self.recovery_feedback(measured)
+                    self.now += 150_000_000
+                    if max(abs(q - ref) for q, ref in zip(measured[1:3], reference)) <= 0.004:
+                        self.robot.joint_velocities["leg_joint4"] = 0.03
+                        self.assertIs(driver.move(0.02, 0.1, lambda: None, before_switch=brake), True)
+                        self.assertEqual(self.calls("height_task"), [])
+                        self.assertEqual(self.calls("leg_hold"), [])
+                        self.robot.joint_velocities["leg_joint4"] = 0.0
+                        self.now += 50_000_000
+                self.assertGreater(len(self.calls("leg_pvt")), 1)
+                self.assertEqual(len(self.calls("leg_hold")), 1)
+                self.assertEqual(self.calls("switch"), [torso.PVT_CONTROLLER])
+                self.now += 50_000_000
+                self.assertIsNot(driver.move(0.02, 0.0, lambda: None, before_switch=brake), True)
+                self.assertEqual(self.calls("switch"), [torso.PVT_CONTROLLER, torso.HEIGHT_CONTROLLER])
+                self.assertEqual(len(self.calls("height_task")), 1)
+                operations = [op for op, *_ in self.robot.calls]
+                self.assertLess(operations.index("brake"), operations.index("leg_pvt"))
+                self.assertLess(operations.index("leg_hold"), operations.index("height_task"))
+
+    def test_height_recovery_safe_height_keeps_existing_feedback_path(self):
+        """已在厂家曲线上直接升降，没有回正PVT或两个轴枢纽读回。"""
+        driver = self.controller(auto_height_recovery=True)
+        self.assertIsNot(driver.move(0.02, 0.0, lambda: None), True)
+        self.assertEqual(len(self.calls("height_task")), 1)
+        self.assertEqual(self.calls("leg_pvt") + self.calls("leg_hold"), [])
+        children = {call[2] for call in self.robot.calls if call[0] == "tf"}
+        self.assertEqual(children, {"leg_link4", "head_base_link"})
+
+    def test_height_recovery_just_height_release_clears_axis_ownership(self):
+        """腰转和俯仰通道撤销不能误停回正，真实高度松键覆盖五轴。"""
+        self.recovery_feedback((0.4994, 1.474, 0.997, -0.2, 0.01))
+        driver = self.controller(auto_height_recovery=True)
+        self.assertIs(driver.move(0.02, 0.0, lambda: None), True)
+        self.assertTrue(driver.height_recovery_active)
+        driver.stop(height=False, waist=True, lean=True)
+        self.assertTrue(driver.height_recovery_active)
+        self.assertEqual(self.calls("leg_hold"), [])
+        self.robot.joints["leg_joint2"] += 0.0006
+        driver.stop(height=True, waist=False, lean=False)
+        self.assertFalse(driver.height_recovery_active)
+        hold, = self.calls("leg_hold")
+        group = hold.target_group_trajectory_map["leg"]
+        self.assertEqual(tuple(joint.position for joint in group.group_commands[0].joint_commands),
+                         tuple(self.robot.joints[name] for name in torso.LEG_JOINTS))
+        self.assertEqual(len(self.calls("leg_pvt")), 1)
+        self.assertEqual(self.calls("height_task"), [])
+
+    def test_height_recovery_near_height_edge_allows_only_an_inward_checked_pair(self):
+        """同一组待回正关节按实际轴和头位判断，不靠固定方向猜测高度。"""
+        self.recovery_feedback((0.4994, 1.474, 0.997, -0.2, 0.01))
+        self.robot.pose[2] = 0.963962
+        driver = self.controller(auto_height_recovery=True)
+        self.robot.pose[0] = -0.1
+        self.assertIs(driver.move(0.02, 0.0, lambda: None), True)
+        self.assertEqual(self.calls("switch") + self.calls("leg_pvt"), [])
+        self.robot.pose[0] = 0.1
+        self.assertIs(driver.move(0.02, 0.0, lambda: None), True)
+        self.assertEqual(len(self.calls("leg_pvt")), 1)
+        self.assertEqual(self.calls("height_task"), [])
+
+    def test_height_recovery_rechecks_all_joints_after_four_transform_reads(self):
+        """在切至 PVT 后规划期间移动的任一轴都不能被拉回旧起点。"""
+        for name in ("leg_joint2", "leg_joint4"):
+            with self.subTest(name=name):
+                self.robot = LeanRobot()
+                self.robot.now = lambda: WALL_NS + self.now
+                self.recovery_feedback((0.4994, 1.474, 0.997, -0.2, 0.01))
+                transform = self.robot.get_transform
+
+                def drift_after_plan(*args):
+                    """第一次规划后正常切组，第二次 TF 后注入新的实际位置。"""
+                    feedback = transform(*args)
+                    if args[1] == "head_base_link" and self.robot.active == torso.PVT_CONTROLLER:
+                        self.robot.joints[name] += 0.003
+                    return feedback
+
+                self.robot.get_transform = drift_after_plan
+                driver = self.controller(auto_height_recovery=True)
+                self.assertIs(driver.move(0.02, 0.0, lambda: None), True)
+                self.assertEqual(self.calls("switch"), [torso.PVT_CONTROLLER])
+                self.assertEqual(self.calls("leg_pvt") + self.calls("height_task"), [])
+                hold, = self.calls("leg_hold")
+                group = hold.target_group_trajectory_map["leg"]
+                expected = tuple(self.robot.joints[joint] for joint in torso.LEG_JOINTS)
+                self.assertEqual(tuple(joint.position for joint in group.group_commands[0].joint_commands),
+                                 expected)
+
+    def test_height_recovery_revocation_after_switch_never_publishes_motion(self):
+        """SDK 切组期间松键，刚取得的 leg 控权只允许实测保持。"""
+        self.recovery_feedback((0.4994, 1.474, 0.997, -0.2, 0.01))
+        driver = self.controller(auto_height_recovery=True)
+
+        def verify_current():
+            """新控制组读回前拒绝继续原帧。"""
+            if self.robot.active == torso.PVT_CONTROLLER:
+                raise RuntimeError("release")
+
+        with self.assertRaisesRegex(RuntimeError, "release"):
+            driver.move(0.02, 0.0, verify_current)
+        self.assertEqual(self.calls("leg_pvt") + self.calls("height_task"), [])
+        driver.stop(height=True, waist=False, lean=False)
+        self.assertEqual(len(self.calls("leg_hold")), 1)
+
+    def test_height_recovery_outside_pose_or_stationary_sdk_does_not_late_start(self):
+        """越界与完成信号未带来实测进展时保持，不补发升降。"""
+        self.recovery_feedback((0.4994, 1.474, 0.997, -0.2, 0.01))
+        self.robot.roll = math.radians(3.2)
+        driver = self.controller(auto_height_recovery=True)
+        self.assertIs(driver.move(-0.02, 0.1, lambda: None), True)
+        self.assertEqual(self.calls("switch") + self.calls("leg_pvt"), [])
+        self.robot.roll = 0.0
+        self.assertIs(driver.move(-0.02, 0.1, lambda: None), True)
+        self.now += 350_000_000
+        self.assertIs(driver.move(-0.02, 0.1, lambda: None), True)
+        self.assertEqual(len(self.calls("leg_hold")), 1)
+        self.now += 300_000_000
+        self.assertIs(driver.move(-0.02, 0.1, lambda: None), True)
+        self.assertEqual(len(self.calls("leg_pvt")), 1)
+        self.assertEqual(self.calls("height_task"), [])
 
     def test_lower_lean_updates_only_q2_and_releases_to_actual_five_axis_hold(self):
         """正向下轴减角，反向加角，两边均按 0.02 rad/s 校验并用实测保持。"""
