@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>银河 G1 手柄连续运动验证记录 · 2026-12-04</title>
+<style>body{font:16px/1.6 system-ui,sans-serif;max-width:1050px;margin:32px auto;padding:0 20px;color:#182831}table{border-collapse:collapse;width:100%}th,td{border:1px solid #b7c4cc;padding:8px;text-align:left;vertical-align:top}th{background:#eff4f6}code{overflow-wrap:anywhere}</style></head>
+<body><h1>银河 G1 手柄连续运动验证记录</h1>
+<section><h2>2026-12-04 10:10:57　轨迹、夹爪与厂家诊断</h2>
+<p>目标是在原底盘、躯干和腰部遥控上，让选中的机械臂持续跟随推杆，加快头部和夹爪响应，并在松肩或断联时停车、保持抓握。现场已确认充电线拔除、有急停操作人员及承接托盘。正式服务运行旧版本 <code>torso-6d59fdfb</code>。</p>
+<table><thead><tr><th>检查时间与对象</th><th>入口或条件</th><th>结果与边界</th></tr></thead><tbody>
+<tr><td>09:41　两台机器的轨迹实现</td><td>只读检查同事网页 <code>web_manual_cartesian.py</code> 和 <code>web_manual_continuous_line.py</code>。复核旧手柄分段代码及前一日右臂记录。</td><td>网页从规划路径生成间隔 8 ms 的位置点。旧手柄每个 200 ms 小段到零速再开始规划。此前三个有效右臂推杆区间的净速度约 6.27、6.32、7.50 mm/s，三个区间的推杆幅度并非固定。</td></tr>
+<tr><td>09:47　接收器无线关机</td><td>两肩松开，右杆偏转，操作者关掉手柄再开机，USB 留在机器人上。</td><td>独立输入记录收到摇杆变化，09:47:47 设备断开，短暂枚举后再次离开，09:48:32 接回。原服务一直运行，回中后输入就绪。本项验证接收器生命周期。</td></tr>
+<tr><td>09:47–09:58　厂家只读规划</td><td>新鲜关节与 TCP、IK、FK、三点模型碰撞、起点复核。另对两臂各单独计时 65 次 FK。</td><td>基础规划左右各 12/12 成功，中位 6.73 / 6.89 ms。连续 13 次 FK 左侧约 16.1–23.5 ms，右侧约 15.4–27.4 ms。全部为读取及规划操作。</td></tr>
+<tr><td>10:04　整机模式与诊断</td><td>厂家 <code>embosa_topic_tool echo</code> 同时观察 <code>/galbot/mission_manager/status</code> 和 <code>/galbot/diagnose/evaluation_result</code> 约 70 秒。</td><td>68/68 帧为 <code>WORKING_MODE</code>，整机就绪布尔量为默认的 false。对应 68 份诊断均有电池指标，工作模式评分均缺失。诊断进程上报 RUNNING。厂家关节控制器报告两臂和头部已初始化，错误码均为 0。</td></tr>
+<tr><td>10:07　首个合并版</td><td>在目标机以隔离的 CPython 3.8.10 运行候选字节码及 8 个替身测试模块。</td><td>187 项中有 4 个恢复断言失败，替身在重新按键后仍给出命令前的开度和时间戳。新版拒绝重复夹爪目标。追加最新实测开度的场景后需在同一平台重跑。</td></tr>
+</tbody></table>
+<p>代码涉及 <code>src/galbot_joint_trajectory.py</code>、<code>galbot_arm_control.py</code>、<code>galbot_head_control.py</code>、<code>galbot_standalone_input.py</code>、<code>galbot_teleop_protocol.py</code>、<code>galbot_base_bridge.py</code> 及对应测试。SDK 批量位置轨迹只作用于选中关节组。夹爪普通满扳机请求为 20 mm/s，精细为 5 mm/s，最大力矩配置及单次 2.5 mm 前视约束继续生效。减压或重新按住同向扳机时，旧开度不能产生反向目标。</p>
+<p>待验项目为新版左右臂和头部实物速度与停顿、两臂带软样品运动中松 LB 与断联后的停止和夹持，以及正式版本切换。厂家的 <a href="https://developer.galbot.com/docs/SDK/1.10.0/g1/zh/installation_version_compatibility/">SDK/GBS 兼容表</a>给出大版本范围，现场使用的 rc68 诊断评分还需厂家恢复或说明。</p>
+</section>
+<section><h2>2026-12-04 10:18:28　SDK 实机试动</h2>
+<p>厂家手册以 <code>WORKING_MODE</code> 和 <code>SUCCESS</code> 检查正常工作模式。任务管理器评分和本项目的单组 SDK 轨迹各自提供不同的信息。按操作者对本机的说明，核对工作模式、厂家控制器零错误、实际关节与规划反馈后进入试动。验收依据见 <code>docs/acceptance-checks.md</code>。<a href="https://developer.galbot.com/docs/SDK/1.10.0/g1/zh/troubleshooting/">银河通用 G1 故障排除</a></p>
+<table><thead><tr><th>检查对象</th><th>条件</th><th>实测或复现结果</th></tr></thead><tbody>
+<tr><td>头部四方向</td><td>10:17 实机。RB 加十字键，独立读取两轴角度与手柄事件。</td><td>俯仰两次行程约 −6.54° 和 +6.06°，持续按键时约 1.91 和 1.69°/s。偏航两次约 +4.01° 和 −5.02°，持续段约 2.10 和 2.00°/s。操作者观察到动作连贯，松 RB 停稳。</td></tr>
+<tr><td>双臂起步</td><td>使用真实 SDK 关节读回、IK、FK、三点碰撞，独立拦截所有电机写入。对照合并版本 <code>e4552ee</code> 与 <code>11ab5646</code>。</td><td>严查 8 ms 首点后，第一次只生成 1/48 个起步目标。再次测得静止时两个位置来源偏差中位约 0.041 mm，前后两份实测关节角最大分量偏差中位约 49 µrad。判断发送窗口时须让规划起点与首点使用同一份实测关节数据。</td></tr>
+</tbody></table></section>
+<section><h2>2026-12-04 10:28:19　右夹爪与双臂起点复核</h2>
+<p>现场用 LB＋RT 将软样品夹在右爪，操作者确认松键后样品仍在夹口。独立开度记录显示活动段中位速度约 16.8 mm/s。带载松 LB 停臂和运动中断联还需单独验收。</p>
+<p>候选 <code>11ab5646</code> 在 10:24:30 因多次起点不匹配退出。恢复原正式服务后，SDK、底盘输入和躯干输入均已就绪。合并修正 <code>16f628b9</code> 在目标机通过全部 196 项字节码回归。随后以真实关节读数、厂家 IK 和 FK 在静止时计算 48 个平移与旋转目标，拦截全部执行器写入，只有 15 个生成了首段。逐帧跟踪定位到取样时刻不同的关节或坐标数据混入同一 8 ms 速度检查，精细移动和旋转受影响最明显。</p>
+<p>修复方向为按一次整身关节快照生成完整轨迹，并将可恢复的起点变化限制在所选臂的这次操作内。保留单组保持、碰撞检查和源指令时限。待验为修复方向覆盖、双臂带载与正式切换。</p>
+</section>
+<section><h2>2026-12-04 10:37:04　连续推杆的实际起步</h2>
+<p>现场上一轮按 Y、B 选右臂，10:30:48.392 按下 LB。摇杆刚越过 12% 死区，10:30:49.054 触发方向拒绝，直到 10:30:57.174 松 LB。末端净变化约 0.01 mm，夹口开度没有变化。以阶跃方式检查的 48 个目标全部有解，但用实际摇杆从中立逐步越过死区时，旧版只有 1/48 组产生首段。</p>
+<p>以原生 SDK 独立查询，在此次姿态下，±X 平移请求 0.23、0.40、0.65 mm/s 得到原关节解，1 mm/s 对应约 64.8 µm 步长。转动请求 0.01、0.025、0.05°/s 也得到原关节解。<code>galbot_arm_control.py</code> 在目标通过原有边界检查、关节和 FK 同时确认无有效位移时跳过该帧，同一次按住 LB 可以继续加大推杆。<code>galbot_joint_trajectory.py</code> 将新目标的起点抖动与已发出轨迹不进展分开处理。实际反向解、碰撞和越限仍被拒绝。</p>
+<p>候选 <code>2fd1fc8b</code> 在机器人 CPython 3.8.10 通过 204 项回归。使用真实关节读数及原生规划，拦截电机写入后，两臂普通和精细档的 48 组阶跃及 48 组渐推各自全部生成首段。10:37 进入实机试运行，左右臂的运动、停稳及带样品断联效果待现场确认。</p>
+</section>
+<section><h2>2026-12-04 10:40:38　右臂渐推与夹持</h2>
+<p>普通档选右臂后，同一次 LB 持按期间，末端净移动约 42.0 mm。操作者观察到移动连贯、松 LB 后停稳，样品留在夹爪。独立关节反馈在稳定窗口中速度为零，夹口前后均为 32.36 mm。这一段原始记录显示摇杆先回中，无法从该段单独估算松 LB 的制动时间。</p>
+<p>首次运动中断开接收器驱动前，独立读数检测到右臂关节速度 0.0126 rad/s，但末端总行程只有 0.38 mm。输入驱动约 3 秒后接回，同一遥控进程重新等待松肩回中。操作者确认机器停稳、样品仍在夹口，但此次肉眼看不清移动。复验改为至少实际移动 6 mm 再断开。</p>
+</section>
+<section><h2>2026-12-04 10:57:35　整套应用切入正式自启</h2>
+<p>操作者决定直接部署整套功能，后续逐项实测。工作版本 <code>2fd1fc8b</code> 的两臂均观察到连贯运动及夹持。普通档在接近满杆的两次不同姿态采样中未显示出稳定的实际提速，因此正式版把独立 SDK 的普通平移和旋转请求上限分别提高到 30 mm/s、7°/s。精细档仍为 5 mm/s、1°/s。速度源别和对角线合成限幅涉及 <code>src/galbot_standalone_input.py</code>、<code>src/galbot_teleop_protocol.py</code> 及三组回归。每段物理上限继续为 2 mm、0.5°。</p>
+<table><thead><tr><th>项目</th><th>现场记录</th></tr></thead><tbody>
+<tr><td>右臂带载松键</td><td>10:46:38 至 10:46:45 的推杆行程约 25 mm，松 LB 时左杆仍偏离中心。随后一次松 LB 时原始纵轴仍为 −19740，停稳窗口关节速度为零，夹口前后约 32.36 mm。现场确认样品保持。</td></tr>
+<tr><td>右臂带载输入断开</td><td>10:48:00.972 捕捉到右臂已移动 6.05 mm 且关节仍有速度。10:48:01.046 开始断开指定接收器驱动，3 秒后恢复。末端净移动 7.33 mm，停稳窗口关节速度为零，夹口前后 32.361 / 32.354 mm。现场看见运动后自行停止，样品仍夹住。试运行进程 PID 保持 276307。</td></tr>
+<tr><td>左臂和无线关机</td><td>左臂一次推杆净移动约 19.7 mm，操作者确认连贯、停稳及样品保持。另一次左臂净移动 44.8 mm，10:52:23 已因关节限位或单步保护停止。手柄随后关机，10:52:42 记录到设备离开，10:52:58 接回。现场确认样品一直保持。这次动作的时间顺序不足以单独验证左臂在运动中无线断联制动。</td></tr>
+<tr><td>正式部署与回退</td><td>10:56:39 完成切换，发布版本 <code>f05754b0ce26da414d00ed5a778d19c058283ed7</code>。压缩包 SHA-256 为 <code>9b3208319f3838c059930cfd5391ed2adbec9b572f71613851692aaf96a1b1da</code>。上一版 <code>torso-6d59fdfb</code> 保留，配置、单元和原指向备份在 <code>/var/backups/galbot-joy-stream-20261204-105632.I1vT</code>。</td></tr>
+</tbody></table>
+<p>开发端 CPython 3.8.10 通过 191 项，另有 16 项 Linux 专属检查。目标机同版本解释器以最终发布字节码通过全部 207 项。10:57:35 复核 <code>galbot-joy.service</code> 已启用且运行，主进程 PID 为 354174，重启次数为 0。厂家 SDK、指定接收器和躯干输入均就绪。独立安装目录校验全部通过，运行包有 9 个字节码模块，发布目录下项目源码计数为 0。底盘直线 0.35 m/s、转向 0.20 rad/s，腰部 0.10 rad/s、躯干 0.01 m/s。试运行服务和临时恢复计时器已关闭。</p>
+<p>正式版普通档的实际速度、左臂带载运动中无线断联，以及整机冷启动后首次配对，留待操作者现场逐项确认。右臂驱动断开的实测与手柄无线关机的实测分别记录。</p></section>
+</body></html>
