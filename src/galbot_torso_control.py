@@ -3,7 +3,8 @@
 import math
 import time
 
-from galbot_joint_trajectory import TRAJECTORY_NS, TRAVEL_SECONDS, ScopedJointTrajectory
+from galbot_joint_trajectory import (POINT_SPACING_S, TRAJECTORY_NS, TRAVEL_SECONDS, CheckedPath,
+                                     FixedPointExecutionError, ScopedJointTrajectory, joint_positions)
 from galbot_teleop_protocol import BODY_LIMITS, LEAN_LIMIT, LOWER_LEAN_LIMIT
 
 SDK_MIN_HEIGHT = 0.96
@@ -37,6 +38,9 @@ LEAN_ROLL_RAD = math.radians(3.0)
 LEAN_SCOPES = ("lean", "lower_lean")
 HEIGHT_ANGLE_RAD = math.radians(1.0)
 HEIGHT_CURVE_TOLERANCE_RAD = 0.010
+HEIGHT_RECOVERY_TOLERANCE_RAD = 0.004
+HEIGHT_RECOVERY_START_DRIFT_RAD = 0.000125
+HEIGHT_RECOVERY_SCOPE = "height_recovery"
 HANDOVER_SPEED_RAD_S = 0.020
 LOWER_LEAN_OFFSET_RAD = 0.04
 LOWER_LEAN_HEIGHT_MARGIN_M = 0.004
@@ -147,7 +151,12 @@ def _leg_up_axis(transform, wall_ns, label):
 
 def leg_attitude(transform, wall_ns):
     """返回未受腰部关节影响的 leg_link4 上向量相对底盘的前倾角与横滚。"""
-    up_x, up_y, up_z = _leg_up_axis(transform, wall_ns, "腿部姿态")
+    return _attitude_from_up(_leg_up_axis(transform, wall_ns, "腿部姿态"))
+
+
+def _attitude_from_up(up):
+    """从底盘坐标系中的上向量提取前倾和横滚。"""
+    up_x, up_y, up_z = up
     if up_z <= 0:
         raise RuntimeError("实测腿部姿态超出俯仰允许范围")
     return math.atan2(up_x, up_z), math.atan2(up_y, math.hypot(up_x, up_z))
@@ -206,11 +215,89 @@ def lean_goal(positions, pitch, roll, rate, *, lower=False):
     return (*positions[:index], angle + joint_direction * step, *positions[index + 1:])
 
 
+def _height_curve_errors(positions):
+    """按实测 q1 返回 q2、q3 相对厂家升降曲线的偏角。"""
+    q1, q2, q3, _, _ = positions
+    return q2 - 3.0 * q1, q3 - 2.0 * q1
+
+
+def _height_recovery_goal(positions, errors):
+    """在原有物理及软限内同时回收两个偏角，按最紧速度预算等比缩短。"""
+    if (abs(errors[0]) > LOWER_LEAN_OFFSET_RAD + 1e-12 or
+            abs(errors[1]) > UPPER_LEAN_OFFSET_RAD + 1e-12):
+        return None
+    target = (3.0 * positions[0], 2.0 * positions[0])
+    if any(not low <= value <= high for value, (low, high) in zip(target, LEG_HARD_LIMITS[1:3])):
+        return None
+    magnitude = sum(map(abs, errors))
+    if magnitude <= 1e-9:
+        return None
+    # 两轴可能同向增加机身角速；按绝对值总量保守限速，保留横滚投影余量。
+    fraction = min(1.0, LEAN_LIMIT * TRAVEL_SECONDS * math.cos(LEAN_ROLL_RAD) / magnitude,
+                   *(rate * TRAVEL_SECONDS / abs(error)
+                     for rate, error in zip(LEG_RATE_LIMITS[1:3], errors) if error))
+    return (positions[0], *(value - fraction * error for value, error in zip(positions[1:3], errors)),
+            *positions[3:])
+
+
+def _rotate_axis(vector, axis, angle):
+    """用 Rodrigues 公式在底盘坐标系中旋转向量。"""
+    x, y, z = axis
+    vx, vy, vz = vector
+    cross = (y * vz - z * vy, z * vx - x * vz, x * vy - y * vx)
+    cosine, sine = math.cos(angle), math.sin(angle)
+    axial = (x * vx + y * vy + z * vz) * (1.0 - cosine)
+    return tuple(cosine * value + sine * tangent + axial * component
+                 for value, tangent, component in zip(vector, cross, axis))
+
+
+def _rotate_at(position, pivot, axis, angle):
+    """计算空间中一点绕实测枢纽旋转后的位置。"""
+    relative = tuple(value - center for value, center in zip(position, pivot))
+    return tuple(center + value for center, value in zip(pivot, _rotate_axis(relative, axis, angle)))
+
+
+def _height_recovery_samples(start, goal, head, up, lower, upper):
+    """核验整条短段的高度、姿态及相邻 8 ms 的总俯仰变化。"""
+    waypoints = joint_positions(start, goal)
+
+    def pose(q2, q3):
+        """先转上轴，再按下轴枢纽带动上轴与头部整体旋转。"""
+        a2, a3 = q2 - start[1], q3 - start[2]
+        if a2 == 0.0 and a3 == 0.0:
+            return (*head, *_attitude_from_up(up))
+        position = _rotate_at(_rotate_at(head, *upper, a3), *lower, a2)
+        normal = _rotate_axis(_rotate_axis(up, upper[1], a3), lower[1], a2)
+        return (*position, *_attitude_from_up(normal))
+
+    poses = tuple(pose(*point[1:3]) for point in waypoints)
+    middle = tuple(pose(*((a + b) * 0.5 for a, b in zip(first[1:3], second[1:3])))
+                   for first, second in zip(waypoints, waypoints[1:]))
+    for _, _, height, pitch, roll in poses + middle:
+        if (not SDK_MIN_HEIGHT <= height <= SDK_MAX_HEIGHT or
+                abs(pitch) > LEAN_PITCH_RAD - LEAN_MARGIN_RAD or abs(roll) >= LEAN_ROLL_RAD):
+            return None
+    if any(abs(end[3] - begin[3]) > LEAN_LIMIT * POINT_SPACING_S + 1e-9
+           for begin, end in zip(poses, poses[1:])):
+        return None
+    heights = tuple(result[2] for result in poses + middle)
+    lower_edge = SDK_MIN_HEIGHT + LOWER_LEAN_HEIGHT_MARGIN_M
+    upper_edge = SDK_MAX_HEIGHT - LOWER_LEAN_HEIGHT_MARGIN_M
+    initial, final = head[2], poses[-1][2]
+    if initial < lower_edge:
+        allowed = final > initial and min(heights) >= initial and max(heights) <= upper_edge
+    elif initial > upper_edge:
+        allowed = final < initial and max(heights) <= initial and min(heights) >= lower_edge
+    else:
+        allowed = lower_edge <= min(heights) <= max(heights) <= upper_edge
+    return CheckedPath(waypoints, poses) if allowed else None
+
+
 class TorsoController:
     """同一对象独占管理厂家升降控制器与腿部 PVT 队列。"""
 
     def __init__(self, robot, sdk, clock=time.monotonic_ns, wall_clock=time.time_ns, *,
-                 native_height=False, lean_enabled=False):
+                 native_height=False, lean_enabled=False, auto_height_recovery=False):
         """保存厂家对象及双时钟，SDK 预热期间不读取或操作躯干。"""
         self._robot = robot
         self._sdk = sdk
@@ -226,6 +313,14 @@ class TorsoController:
         self._pvt = self._new_pvt() if lean_enabled else None
         self._pvt_scope = None
         self._next_pvt_ns = 0
+        self._auto_height_recovery = auto_height_recovery and self._pvt is not None
+        self._height_recovering = False
+        self._height_recovery_blocked = False
+
+    @property
+    def height_recovery_active(self):
+        """报告高度通道是否占用回正与交接阶段，供调用者保留独占授权。"""
+        return self._height_recovering
 
     def _new_pvt(self):
         """创建只限 leg 五轴的有限轨迹与停止责任，不执行 SDK 操作。"""
@@ -275,10 +370,88 @@ class TorsoController:
         positions = self._leg_positions(verify_current, require_still=require_still)
         if positions is None:
             return False
-        q1, q2, q3, _, _ = positions
         pitch, roll = self._leg_attitude(verify_current)
-        return (max(abs(q2 - 3.0 * q1), abs(q3 - 2.0 * q1)) <= HEIGHT_CURVE_TOLERANCE_RAD and
+        return (max(map(abs, _height_curve_errors(positions))) <= HEIGHT_CURVE_TOLERANCE_RAD and
                 max(abs(pitch), abs(roll)) <= HEIGHT_ANGLE_RAD)
+
+    def _height_recovery_plan(self, verify_current):
+        """在实测静止快照上构造已检查的回正段，或报告回正完成。"""
+        positions = self._leg_positions(verify_current, require_still=True)
+        if positions is None:
+            return None
+        leg = self._leg_transform("leg_link4", verify_current)
+        pitch, roll = leg_attitude(leg, self._wall_clock())
+        errors = _height_curve_errors(positions)
+        aligned = (max(map(abs, errors)) <= HEIGHT_RECOVERY_TOLERANCE_RAD and
+                   max(abs(pitch), abs(roll)) <= HEIGHT_ANGLE_RAD)
+        if aligned:
+            return None, True
+        if abs(pitch) > LEAN_PITCH_RAD - LEAN_MARGIN_RAD or abs(roll) >= LEAN_ROLL_RAD:
+            return None, False
+        goal = _height_recovery_goal(positions, errors)
+        if goal is None:
+            return None, False
+        lower = self._leg_transform("leg_link2", verify_current)
+        upper = self._leg_transform("leg_link3", verify_current)
+        head = self._leg_transform("head_base_link", verify_current)
+        wall_ns = self._wall_clock()
+        up = _leg_up_axis(leg, wall_ns, "腿部姿态")
+        q2_axis = _leg_up_axis(lower, wall_ns, "下轴枢纽")
+        q3_axis = _leg_up_axis(upper, wall_ns, "上轴枢纽")
+        _height_feedback(head, wall_ns, LEAN_FEEDBACK_NS)
+        path = _height_recovery_samples(positions, goal, head[0][:3], up,
+                                        (lower[0][:3], q2_axis), (upper[0][:3], q3_axis))
+        return path, False
+
+    def _recover_height(self, verify_current, before_switch):
+        """独占腿组执行回正，失败或未到位时保持并屏蔽本帧其他运动。"""
+        if self._height_recovery_blocked or self._clock() < self._next_pvt_ns:
+            return True
+        if self._pvt_scope not in (None, HEIGHT_RECOVERY_SCOPE):
+            self._hold_pvt()
+            return True
+        active = self._active_leg(verify_current)
+        if active != PVT_CONTROLLER:
+            if self._pvt.owned:
+                raise RuntimeError("持有的腿部 PVT 控制器已切换")
+            self._pvt = self._new_pvt()
+        try:
+            if self._pvt.fixed_point_ready(verify_current, lambda: self._leg_positions(verify_current)):
+                self._send_height_recovery(verify_current, before_switch)
+        except FixedPointExecutionError:
+            self._hold_pvt(HEIGHT_RECOVERY_SCOPE)
+            self._height_recovery_blocked = True
+        return True
+
+    def _send_height_recovery(self, verify_current, before_switch):
+        """切换前停车，切换后重读起点，最多提交一个已检查的有限段。"""
+        plan = self._height_recovery_plan(verify_current)
+        if plan is None:
+            return
+        path, aligned = plan
+        if path is not None and not self._pvt.owned:
+            verify_current()
+            before_switch()
+            verify_current()
+            self._pvt_scope = HEIGHT_RECOVERY_SCOPE
+            self._pvt.acquire(verify_current, error_type=FixedPointExecutionError)
+            self._waist_controller_selected = False
+            if self._active_leg(verify_current) != PVT_CONTROLLER:
+                raise RuntimeError("回正切换未得到活动控制器确认")
+            plan = self._height_recovery_plan(verify_current)
+            path, aligned = plan if plan is not None else (None, False)
+        if path is None:
+            self._hold_pvt(HEIGHT_RECOVERY_SCOPE)
+            self._height_recovering = not aligned
+            return
+        if self._active_leg(verify_current) != PVT_CONTROLLER:
+            raise RuntimeError("回正发送前腿部控制器已切换")
+        measured = self._leg_positions(verify_current, require_still=True)
+        if measured is None or any(abs(a - b) > HEIGHT_RECOVERY_START_DRIFT_RAD
+                                   for a, b in zip(measured, path.positions[0])):
+            self._hold_pvt(HEIGHT_RECOVERY_SCOPE)
+            return
+        self._next_pvt_ns = self._pvt.send_fixed_point(path, measured, verify_current, verify_current)
 
     def lean(self, rate, verify_current, *, lower=False):
         """沿所选轴独占前后俯仰，归零时保持已有的俯仰目标。"""
@@ -402,7 +575,11 @@ class TorsoController:
         self._move_pvt("waist", goal, verify_current)
 
     def move(self, height_rate, waist_rate, verify_current, *, before_switch=lambda: None):
-        """分别限制两条目标发送频率，同时发令时共用一份已验证的直立 TF。"""
+        """按实测姿态选择升降或回正，回正和交接帧返回 True 以独占运动。"""
+        if self._height_recovering:
+            if height_rate:
+                return self._recover_height(verify_current, before_switch)
+            self.stop(waist=False, lean=False)
         now = self._clock()
         height_due = height_rate and now >= self._next_height_ns
         waist_due = waist_rate and now >= self._next_waist_ns
@@ -412,6 +589,9 @@ class TorsoController:
             active = self._active_leg(verify_current)
             if height_due and not self._safe_height_pose(verify_current):
                 self.stop(waist=False, lean=False)
+                if self._auto_height_recovery:
+                    self._height_recovering = True
+                    return self._recover_height(verify_current, before_switch)
                 self._next_height_ns = self._clock() + UPDATE_NS
                 height_due = False
             if active == PVT_CONTROLLER:
@@ -572,8 +752,12 @@ class TorsoController:
 
     def stop(self, height=True, waist=True, lean=True):
         """撤销选中作用域，未发过目标的控制器不接受停止或 CLEAR。"""
-        if (self._pvt_scope == "waist" and waist) or (self._pvt_scope in LEAN_SCOPES and lean):
+        if ((self._pvt_scope == "waist" and waist) or (self._pvt_scope in LEAN_SCOPES and lean) or
+                (self._pvt_scope == HEIGHT_RECOVERY_SCOPE and height)):
             self._hold_pvt()
+        if height:
+            self._height_recovering = False
+            self._height_recovery_blocked = False
         height = height and self._height_active
         waist = waist and self._waist_active
         if not (height or waist):
