@@ -67,4 +67,14 @@
 </tbody></table>
 <p>代码涉及 <code>src/galbot_arm_control.py</code>、<code>src/galbot_joint_trajectory.py</code>、独立输入、私有协议、SDK 桥接与运行入口、<code>src/galbot_torso_control.py</code>，以及运行配置和回归测试。俯仰默认关闭，启用方式和回正后升降的操作见<a href="../README.md">手柄说明</a>。腿部高度和分组控制接口见<a href="https://developer.galbot.com/docs/SDK/1.10.0/g1/zh/api_python_reference/#设置腿部高度set_leg_height">厂家 G1 SDK 1.10.0 说明</a>。</p>
 <p>本轮待验证项为新版实物连续运动、实际前后倾幅度、松键/断联机械制动和夹持。上版的实物记录保留在前文。</p></section>
+<section><h2>2026-12-04 14:00:19　.191 正式启用躯干前后倾</h2>
+<p>操作者确认在现场，要求直接部署并自行试动。13:58:28 完成正式切换，运行代码为 <code>6ff9cf358e940f7a1767420c3f1583ea236ada66</code>。仅更新发布指针与实机配置的 <code>GALBOT_JOY_LEAN_ENABLED=1</code>。底盘前后上限 0.35 m/s，原躯干升降、腰转、双臂和头部保持启用。服务单元与其他环境配置逐项校验。</p>
+<table><thead><tr><th>时间</th><th>检查</th><th>结果</th></tr></thead><tbody>
+<tr><td>13:57:32–13:57:44</td><td>首次切换与回退</td><td>新版已完成 SDK 握手。部署核验脚本读取当前内核未提供的进程子节点，触发自动恢复旧发布和原环境文件。旧服务重新启动并进入安全待命。</td></tr>
+<tr><td>13:58:19–13:58:28</td><td>修正核验后重试</td><td>用进程的父子关系和命令行确认主进程 17545、SDK 子进程 17559 均执行独立字节码。两个进程启用俯仰。包 SHA-256 为 <code>a15b92d9ba0ae292f8c8f7307233b936f024a3e0d28350c4258d8ac24b3457ce</code>，安装后逐文件哈希通过，归档含 9 个字节码模块及配置、清单。</td></tr>
+<tr><td>13:59:06</td><td>正式运行与 USB 等待</td><td><code>enabled / active / running</code>，服务自动重启计数为 0。SDK 就绪，指定 USB 输入节点当前缺席，服务在底盘模式等待接收器。临时传输归档已清理。</td></tr>
+<tr><td>14:00:13–14:00:19</td><td>真实 USB 插回</td><td>同一主进程 17545 从等待状态自动打开指定接收器，约 51 ms 后记录底盘和躯干输入就绪。复核时主进程仍为 17545，服务自动重启计数为 0。</td></tr>
+<tr><td>现场自测</td><td>左右臂连续推杆、运动中松 LB、身体前倾和后仰</td><td>由操作者实测。等待状态和服务状态已核对，实物动作结果待记录。</td></tr>
+</tbody></table>
+<p>正式发布位于 <code>/opt/galbot-joy/releases/sdk-lean-6ff9cf35</code>。备份 <code>/var/backups/galbot-joy-lean-20261204-135819.ZJMVfz2F</code> 保存旧发布指针、环境文件和单元文件，退回版本为 <code>c92e8817</code>。按键与回正操作见<a href="../README.md">手柄说明</a>。</p></section>
 </body></html>
