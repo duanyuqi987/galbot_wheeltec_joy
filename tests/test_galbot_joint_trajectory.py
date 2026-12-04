@@ -21,7 +21,28 @@ def trajectory_sdk():
 class JointTrajectoryTest(unittest.TestCase):
     """Validate sampled joint profiles and malformed-input rejection without an SDK."""
 
-    def test_exclusive_scopes_endpoints_and_smoothstep_velocity(self):
+    def test_running_segment_continues_on_a_fresh_50_ms_refresh(self):
+        """A progressing, same-direction group must have time to build a continuation."""
+        now = [0]
+        batches = []
+        sdk = SimpleNamespace(**trajectory_sdk(), JointCommand=SimpleNamespace,
+                              ControlStatus=SimpleNamespace(SUCCESS=0))
+        robot = SimpleNamespace(switch_controller=lambda _: 0,
+                                set_joint_commands_batch=lambda batch: batches.append(batch) or 0,
+                                check_trajectory_execution_status=lambda _: ["running"])
+        scope = motion.ScopedJointTrajectory(robot, sdk, lambda: now[0], "head",
+                                             "head_pvt_ctrl", ("head_joint1", "head_joint2"))
+
+        def verify():
+            """Provide live authorization while the mock trajectory runs."""
+
+        scope.acquire(verify)
+        self.assertTrue(scope.ready(verify))
+        scope.send((0.0, 0.0), (0.006, 0.0), verify)
+        now[0] = 50_000_000
+        self.assertTrue(scope.ready(verify))
+
+    def test_exclusive_scopes_endpoints_and_finite_position_ramp(self):
         """The OEM shape samples one group at 8 ms with measured start and no overshoot."""
         sdk = SimpleNamespace(**trajectory_sdk(), JointCommand=SimpleNamespace)
         for group, width in (("head", 2), ("left_arm", 7), ("right_arm", 7)):
@@ -33,14 +54,17 @@ class JointTrajectoryTest(unittest.TestCase):
                 self.assertEqual(path.joint_names, list(names))
                 self.assertEqual(path.joint_groups, [])
                 self.assertEqual([pt.time_from_start_second for pt in path.points],
-                                 [i * 0.008 for i in range(1, 26)])
+                                 [i * 0.008 for i in range(1, 14)])
                 for i in range(width):
                     joints = [p.joint_command_vec[i] for p in path.points]
                     positions = [j.position for j in joints]
                     self.assertEqual((positions[0], positions[-1]), (start[i], end[i]))
                     self.assertEqual(positions, sorted(positions, reverse=end[i] < start[i]))
                     self.assertEqual((joints[0].velocity, joints[-1].velocity), (0.0, 0.0))
-                    self.assertAlmostEqual(joints[12].position, (start[i] + end[i]) / 2)
+                    self.assertAlmostEqual(joints[6].position, (start[i] + end[i]) / 2)
+                    deltas = [abs(right - left) for left, right in zip(positions, positions[1:])]
+                    self.assertLess(deltas[0], deltas[3])
+                    self.assertLess(deltas[-1], deltas[-4])
 
     def test_malformed_inputs_are_rejected_before_sdk_object_creation(self):
         """Malformed feedback or mismatched vectors cannot reach native serialization."""

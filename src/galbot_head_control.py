@@ -3,9 +3,9 @@
 import math
 import time
 
-from galbot_joint_trajectory import (ScopedJointTrajectory, joint_trajectory, pvt_clear_target,
-                                     pvt_hold_target)
-from galbot_teleop_protocol import MODE_HEAD, validate
+from galbot_joint_trajectory import (TRAVEL_SECONDS, ScopedJointTrajectory, joint_trajectory,
+                                     pvt_clear_target, pvt_hold_target)
+from galbot_teleop_protocol import HEAD_LIMITS, MODE_HEAD, validate
 from galbot_torso_control import fresh_feedback
 
 
@@ -15,8 +15,8 @@ HEAD_JOINTS = ("head_joint1", "head_joint2")
 # G1 v2.2 URDF hard limits, with tighter soft limits for commanded motion.
 HARD_LIMITS = ((-1.5208, 1.5208), (-0.2143461, 0.4935988))
 SOFT_LIMITS = ((-1.40, 1.40), (-0.18, 0.45))
-STEP_SECONDS = 0.05
-UPDATE_NS = 100_000_000
+STEP_SECONDS = TRAVEL_SECONDS
+UPDATE_NS = 40_000_000
 
 
 def head_position(states, wall_ns):
@@ -65,7 +65,8 @@ class HeadController:
         self._clock = clock
         self._wall_clock = wall_clock
         self._trajectory = ScopedJointTrajectory(robot, sdk, clock, HEAD_GROUP,
-                                                 HEAD_CONTROLLER, HEAD_JOINTS)
+                                                 HEAD_CONTROLLER, HEAD_JOINTS,
+                                                 rate_limits=HEAD_LIMITS)
         self._next_update_ns = 0
 
     def prepare(self):
@@ -101,12 +102,13 @@ class HeadController:
             self.stop()
             return
         verify_current()
-        if self._clock() < self._next_update_ns or not self._trajectory.ready(verify_current):
+        now_ns = self._clock()
+        if now_ns < self._next_update_ns or not self._trajectory.ready(verify_current):
             return
+        self._next_update_ns = now_ns + UPDATE_NS
         if not self._trajectory.owned:
             positions = self._feedback(verify_current)
             if positions == _step_from(positions, command.head):
-                self._next_update_ns = self._clock() + UPDATE_NS
                 return
             self._trajectory.acquire(verify_current)
             verify_current()
@@ -122,7 +124,6 @@ class HeadController:
             self._next_update_ns = self._clock() + UPDATE_NS
             return
         self._trajectory.send(positions, goal, verify_current)
-        self._next_update_ns = self._clock() + UPDATE_NS
 
     def stop(self):
         """Immediately hold the owned head angles or retry only unresolved cleanup."""

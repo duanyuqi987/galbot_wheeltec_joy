@@ -60,11 +60,11 @@ class ArmTest(unittest.TestCase):
         root_half = math.sqrt(0.5)
         pose = (0.4, 0.2, 0.8, 0, 0, root_half, root_half)
         moved = arms.pose_target(pose, (0.02, 0, 0), protocol.ZERO3)
-        self.assertAlmostEqual(moved[0], 0.4018)
+        self.assertAlmostEqual(moved[0], 0.401296)
         self.assertEqual(moved[1:], pose[1:])
         rotated = arms.pose_target(pose, protocol.ZERO3, (math.radians(5), 0, 0))
         self.assertEqual(rotated[:3], pose[:3])
-        half = math.radians(0.45) / 2
+        half = math.radians(0.324) / 2
         self.assertAlmostEqual(rotated[3], root_half * math.sin(half))
         self.assertAlmostEqual(rotated[4], root_half * math.sin(half))
         self.assertAlmostEqual(math.hypot(*rotated[3:]), 1.0)
@@ -296,6 +296,9 @@ class NativePlanner:
         self.result_override = None
         self.collision_result = [False, False, False]
         self.fk_offset = (0, 0, 0, 0, 0, 0, 0)
+        self.fk_hook = lambda: None
+        self.fk_curve = lambda _: 0.0
+        self.actual_pose = lambda: (0.4, 0.2, 1.0, 0, 0, 0, 1)
         self.collision_hook = lambda: None
         self.desired = None
 
@@ -315,13 +318,27 @@ class NativePlanner:
         result = {chains[0]: [position + 0.005 for position in current]}
         if self.result_override is not None:
             result = self.result_override
+        self.start_pose = self.actual_pose()
+        self.start_joints = current
+        self.goal_joints = result.get(chains[0])
         return "fault" if "ik" in self.fail else "ok", result
 
+    def pose_from(self, joints):
+        """Map the checked joint line to a deterministic FK curve for each test request."""
+        fraction = next(((value - start) / (goal - start)
+                         for value, start, goal in zip(joints, self.start_joints, self.goal_joints)
+                         if goal != start), 0.0)
+        target = tuple(value + offset for value, offset in zip(self.desired, self.fk_offset))
+        pose = [start + (goal - start) * fraction for start, goal in zip(self.start_pose, target)]
+        pose[0] += self.fk_curve(fraction)
+        return pose
+
     def forward_kinematics_by_state(self, frame, state, reference_frame, params):
-        """Record exactly which candidate state is used to check Cartesian error."""
+        """Record each native FK request and interpolate its simulated Cartesian position."""
         self.calls.append(("fk", frame, state, reference_frame, params))
-        pose = [position + offset for position, offset in zip(self.desired, self.fk_offset)]
-        return "fault" if "fk" in self.fail else "ok", pose
+        self.fk_hook()
+        segment = slice(7, 14) if frame.startswith("left") else slice(14, 21)
+        return "fault" if "fk" in self.fail else "ok", self.pose_from(state.whole_body_joint[segment])
 
     def check_collision(self, path, enable_collision_check, params):
         """Report all simulated collision states and optionally advance the test clock."""
@@ -351,6 +368,7 @@ class IkPvtBackendTest(unittest.TestCase):
         """Build a motion-less adapter; no SDK calls occur until deliberate input."""
         self.robot = NativeArmRobot()
         self.planner = NativePlanner()
+        self.planner.actual_pose = lambda: self.robot.pose
         self.sdk = fake_sdk(self.planner)
         self.now = 0
         self.backend = arms.IkPvtBackend(self.robot, self.sdk, lambda: self.robot.ns,
@@ -380,16 +398,18 @@ class IkPvtBackendTest(unittest.TestCase):
                 self.assertEqual(op, "trajectory")
                 self.assertEqual(native.joint_names, [f"{side}_joint{i}" for i in range(1, 8)])
                 self.assertEqual(native.joint_groups, [])
-                self.assertEqual(len(native.points), 25)
+                self.assertEqual(len(native.points), 13)
                 first, last = native.points[0], native.points[-1]
-                self.assertEqual((first.time_from_start_second, last.time_from_start_second),
-                                 (0.008, 0.200))
+                self.assertEqual(first.time_from_start_second, 0.008)
+                self.assertAlmostEqual(last.time_from_start_second, 0.104)
                 self.assertEqual([joint.position for joint in first.joint_command_vec],
                                  [samples[name] for name in native.joint_names])
                 q = [joint.position for joint in last.joint_command_vec]
                 self.assertEqual(q, [samples[name] + 0.005 for name in native.joint_names])
                 self.assertEqual(self.robot.joint_names[-1], list(arms.WHOLE_BODY_NAMES))
-                _, chains, tool_frame, ref, initial, enabled, params = self.planner.calls[-3]
+                _, chains, tool_frame, ref, initial, enabled, params = next(
+                    call for call in reversed(self.planner.calls) if call[0] == "ik"
+                )
                 self.assertEqual((chains, tool_frame, ref), ([side], "EndEffector", "base_link"))
                 self.assertEqual(initial.base_state, list(arms.BASE_IDENTITY))
                 self.assertEqual(initial.whole_body_joint, list(samples.values()))
@@ -397,7 +417,9 @@ class IkPvtBackendTest(unittest.TestCase):
                 self.assertTrue(params.collision)
                 self.assertFalse(params.execute or params.blocking)
                 self.assertEqual(params.timeout, 0.2)
-                _, path, checked, _ = self.planner.calls[-1]
+                _, path, checked, _ = next(
+                    call for call in reversed(self.planner.calls) if call[0] == "collision"
+                )
                 self.assertTrue(checked)
                 self.assertEqual(len(path), 3)
                 for state in path:
@@ -453,20 +475,20 @@ class IkPvtBackendTest(unittest.TestCase):
         self.assertEqual(tuple(self.robot.writes[-1][1].target_group_trajectory_map),
                          ("right_arm",))
 
-    def test_in_flight_status_is_scoped_and_later_steps_replan(self):
-        """Wait after submission returns, then resume only upon completion with new feedback."""
+    def test_in_flight_status_is_scoped_and_wait_without_progress_does_not_send(self):
+        """Measure the window from return and require progress to replace a running segment."""
         self.robot.submit_hook = lambda: setattr(self, "now", self.now + 30_000_000)
         self.move(protocol.ARM_LEFT)
         planner_entries = len(self.planner.calls)
         self.robot.execution_status = ["running"]
-        self.now = 229_999_999
+        self.now = 30_000_000 + motion.POINT_SPACING_NS - 1
         self.move(protocol.ARM_LEFT)
         self.assertEqual(self.robot.execution_checks, [])
         self.assertEqual(len(self.planner.calls), planner_entries)
-        self.now += 1
+        self.now = 30_000_000 + motion.REFRESH_NS
         self.move(protocol.ARM_LEFT)
         self.assertEqual(self.robot.execution_checks, [["left_arm"]])
-        self.assertEqual(len(self.planner.calls), planner_entries)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
         self.robot.execution_status = ["completed"]
         self.robot.position = 0.004
         self.now += motion.STATUS_GRACE_NS
@@ -492,6 +514,111 @@ class IkPvtBackendTest(unittest.TestCase):
                 self.assertEqual([op for op, *_ in self.robot.writes], ["pose"])
                 self.assertEqual(tuple(self.robot.writes[0][1].target_group_trajectory_map),
                                  ("right_arm",))
+
+    def test_nominal_frame_cadence_with_lag_keeps_progressing_without_restarting(self):
+        """Sample old positions after a lag and confirm the next real position points continue."""
+        self.robot.execution_status = ["running"]
+        self.planner.collision_hook = lambda: setattr(self, "now", self.now + 7_000_000)
+        self.move(protocol.ARM_LEFT)
+        last_sample = 0.0
+        for frame_ms in (50, 103, 149, 201, 251):
+            with self.subTest(frame_ms=frame_ms):
+                prior = self.robot.writes[-1][1]
+                lagged = tuple(joint.position for joint in prior.points[3].joint_command_vec)
+                self.robot.position = lagged[0]
+                self.robot.pose = tuple(self.planner.pose_from(lagged))
+                self.now = frame_ms * 1_000_000
+                self.move(protocol.ARM_LEFT)
+                latest = self.robot.writes[-1][1]
+                self.assertIsNot(latest, prior)
+                positions = [sample.joint_command_vec[0].position for sample in latest.points]
+                self.assertGreater(positions[0], prior.points[4].joint_command_vec[0].position)
+                self.assertGreater(positions[0], last_sample)
+                self.assertGreater(positions[1] - positions[0], 0.0001)
+                self.assertLess(positions[-1] - positions[-2], positions[3] - positions[2])
+                self.assertLessEqual(positions[-1] - self.robot.position, arms.MAX_JOINT_STEP_RAD)
+                last_sample = positions[0]
+        self.assertEqual([op for op, *_ in self.robot.writes].count("switch"), 1)
+        self.assertGreaterEqual(len(self.robot.execution_checks), 5)
+        self.assertTrue(all(check == ["left_arm"] for check in self.robot.execution_checks))
+        self.driver.stop()
+        self.assertEqual(tuple(self.robot.writes[-1][1].target_group_trajectory_map), ("left_arm",))
+
+    def test_planner_delay_past_replacement_cutoff_leaves_only_the_original_tail(self):
+        """An eligible refresh whose planning overshoots the window must not publish."""
+        self.robot.execution_status = ["running"]
+        self.move(protocol.ARM_RIGHT)
+        self.now = 50_000_000
+        self.robot.position = 0.001
+        self.planner.collision_hook = lambda: setattr(self, "now", motion.REFRESH_CUTOFF_NS)
+        self.move(protocol.ARM_RIGHT)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+        self.robot.execution_status = ["completed"]
+        self.planner.collision_hook = lambda: None
+        self.now = motion.TRAJECTORY_NS
+        self.move(protocol.ARM_RIGHT)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory", "trajectory"])
+
+    def test_continuation_with_fk_latency_up_to_35_ms_preserves_live_refresh(self):
+        """Start planning early enough for actual FK workload on 20 Hz source input."""
+        fk_ns = [2_000_000]
+        self.robot.execution_status = ["running"]
+        self.planner.collision_hook = lambda: setattr(self, "now", self.now + 6_000_000)
+        self.planner.fk_hook = lambda: setattr(self, "now", self.now + fk_ns[0])
+        self.move(protocol.ARM_LEFT)
+        sent_ns = self.now
+        for frame_ms, latency_ns in zip((50, 100, 150, 200, 250),
+                                       (1_300_000, 2_100_000, 1_700_000, 2_100_000, 1_300_000)):
+            self.now = frame_ms * 1_000_000
+            fk_ns[0] = latency_ns
+            previous = self.robot.writes[-1][1]
+            # Model an 8 ms feedback lag at input arrival, before the entire read-only plan.
+            elapsed_ns = max(0, self.now - sent_ns - 8_000_000)
+            index = min(len(previous.points) - 2, max(0, elapsed_ns // 8_000_000 - 1))
+            fraction = max(0.0, min(1.0, elapsed_ns / 8_000_000 - (index + 1)))
+            lagged = tuple(before.position + (after.position - before.position) * fraction
+                           for before, after in zip(previous.points[index].joint_command_vec,
+                                                     previous.points[index + 1].joint_command_vec))
+            self.robot.position = lagged[0]
+            self.robot.pose = tuple(self.planner.pose_from(lagged))
+            self.move(protocol.ARM_LEFT)
+            current = self.robot.writes[-1][1]
+            self.assertTrue(current is not previous, f"no live continuation at {frame_ms} ms")
+            self.assertGreater(current.points[0].joint_command_vec[0].position, lagged[0])
+            sent_ns = self.now
+
+    def test_positive_joint_space_alignment_does_not_hide_single_axis_reversal(self):
+        """An IK branch that reverses a significant joint must wait for the old finite tail."""
+        self.robot.execution_status = ["running"]
+        self.planner.result_override = {"left_arm": [0.02, 0.02] + [0.0] * 5}
+        self.move(protocol.ARM_LEFT)
+        original = self.robot.writes[-1][1]
+        measured = tuple(joint.position for joint in original.points[4].joint_command_vec)
+        self.robot.pose = tuple(self.planner.pose_from(measured))
+        names = arms.WHOLE_BODY_NAMES[arms.ARM_SLICES[protocol.ARM_LEFT]]
+        positions = dict(zip(names, measured))
+        self.robot.joint_hook = lambda name: positions.get(name, 0.0)
+        self.planner.result_override = {
+            "left_arm": [measured[0] - 0.01, measured[1] + 0.02, *measured[2:]],
+        }
+        self.now = 50_000_000
+        self.move(protocol.ARM_LEFT)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+        self.robot.execution_status = ["completed"]
+        self.now = 110_000_000
+        self.move(protocol.ARM_LEFT)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory", "trajectory"])
+
+    def test_false_completion_with_stationary_feedback_never_restarts_motion(self):
+        """An SDK completion report cannot renew the progress deadline without physical movement."""
+        self.move(protocol.ARM_RIGHT)
+        for self.now in (104_000_000, 160_000_000, 210_000_000, 260_000_000):
+            self.move(protocol.ARM_RIGHT)
+        self.now = motion.PROGRESS_DEADLINE_NS
+        with self.assertRaisesRegex(RuntimeError, "实测位置未推进"):
+            self.move(protocol.ARM_RIGHT)
+        self.driver.stop()
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory", "pose"])
 
     def test_rejected_native_batch_reports_failure_and_holds_owned_arm(self):
         """A rejected submission never progresses to closing the gripper or a new segment."""
@@ -612,11 +739,11 @@ class IkPvtBackendTest(unittest.TestCase):
 
     def test_fk_agreement_with_intent_cannot_exceed_actual_cartesian_range(self):
         """A small FK residual never extends the actual position or rotation ceiling."""
-        self.planner.fk_offset = (0.0004, 0, 0, 0, 0, 0, 0)
+        self.planner.fk_offset = (0.00075, 0, 0, 0, 0, 0, 0)
         with self.assertRaisesRegex(arms.ArmPlanRejected, "末端相对实测位姿"):
             self.move(protocol.ARM_LEFT)
         self.driver.stop()
-        extra = math.sin(math.radians(0.10) / 2)
+        extra = math.sin(math.radians(0.19) / 2)
         self.planner.fk_offset = (0, 0, 0, extra, 0, 0, 0)
         rotate = protocol.Command(
             1, protocol.MODE_ARM, protocol.ARM_LEFT, True, True,
@@ -626,11 +753,65 @@ class IkPvtBackendTest(unittest.TestCase):
             self.driver.drive(rotate, lambda: None)
         self.assertEqual(self.robot.writes, [])
 
+    def test_fk_translation_within_step_cap_still_retimes_for_requested_speed(self):
+        """A forward FK residual may require more time even below the hard 2 mm step cap."""
+        self.planner.fk_offset = (0.0004, 0, 0, 0, 0, 0, 0)
+        self.move(protocol.ARM_LEFT)
+        trajectory = self.robot.writes[-1][1]
+        self.assertGreater(len(trajectory.points), 13)
+        self.assertLessEqual(trajectory.points[-1].time_from_start_second, 0.2)
+
+    def test_fine_fk_step_in_opposite_direction_is_rejected(self):
+        """A loose positional IK tolerance cannot authorize an opposite fine step."""
+        self.planner.fk_offset = (-0.00072, 0, 0, 0, 0, 0, 0)
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                               linear=(0.005, 0, 0))
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "方向"):
+            self.driver.drive(cmd, lambda: None)
+        self.assertEqual(self.robot.writes, [])
+
+    def test_fine_multi_axis_fk_rotation_retimes_using_shortest_angle(self):
+        """The fine rate limit applies to the requested local rotation vector's total norm."""
+        half_error = math.sin(math.radians(0.05) / 2) / math.sqrt(2.0)
+        self.planner.fk_offset = (0, 0, 0, half_error, half_error, 0, 0)
+        rate = math.radians(1.0) / math.sqrt(2.0)
+        cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True, True,
+                               angular=(rate, rate, 0.0))
+        self.driver.drive(cmd, lambda: None)
+        path = self.robot.writes[-1][1]
+        self.assertGreater(len(path.points), 13)
+        poses = [arms._normalized_fk(self.planner.pose_from(
+            tuple(joint.position for joint in point.joint_command_vec)
+        )) for point in path.points]
+        for before, after in zip(poses, poses[1:]):
+            _, angular = arms._tcp_delta(before, after)
+            self.assertLessEqual(math.hypot(*angular), math.radians(1.0) * 0.008 + 1e-10)
+
+    def test_fk_position_drift_in_rotation_only_request_is_bounded(self):
+        """Uncommanded translation gets only its explicit small measurement allowance."""
+        rotation = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_RIGHT, True, True,
+                                    angular=(0.0, math.radians(1.0), 0.0))
+        self.planner.fk_offset = (0.0002, 0.0, 0.0, 0, 0, 0, 0)
+        with self.assertRaisesRegex(arms.ArmPlanRejected, "分量发生漂移"):
+            self.driver.drive(rotation, lambda: None)
+        self.assertEqual(self.robot.writes, [])
+
+    def test_fk_curvature_checks_interior_intervals_even_if_final_pose_agrees(self):
+        """A nonlinear TCP path consumes an adjusted 8 ms budget though the endpoint is exact."""
+        self.planner.fk_curve = lambda fraction: 0.001 * fraction * (1.0 - fraction)
+        self.move(protocol.ARM_LEFT)
+        trajectory = self.robot.writes[-1][1]
+        positions = [self.planner.pose_from(tuple(j.position for j in pt.joint_command_vec))[0]
+                     for pt in trajectory.points]
+        self.assertGreater(len(trajectory.points), 13)
+        self.assertTrue(all(abs(end - start) <= 0.02 * 0.008 + 1e-10
+                            for start, end in zip(positions, positions[1:])))
+
     def test_latest_tcp_after_switch_still_bounds_the_actual_step(self):
         """Feedback drift at controller handover cannot push a previously valid FK over its cap."""
         original = self.robot.pose
         self.robot.switch_hook = lambda: setattr(
-            self.robot, "pose", (original[0] - 0.0004, *original[1:])
+            self.robot, "pose", (original[0] - 0.00075, *original[1:])
         )
         with self.assertRaisesRegex(arms.ArmPlanRejected, "末端相对实测位姿"):
             self.move(protocol.ARM_LEFT)

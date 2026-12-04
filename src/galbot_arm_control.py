@@ -5,17 +5,18 @@ import os
 import time
 from typing import NamedTuple
 
-from galbot_joint_trajectory import ScopedJointTrajectory
+from galbot_joint_trajectory import (MAX_POINT_COUNT, POINT_COUNT, POINT_SPACING_S, CheckedPath,
+                                     ScopedJointTrajectory, TRAVEL_SECONDS, joint_positions)
 from galbot_teleop_protocol import ARM_LEFT, ARM_NONE, ARM_RIGHT
 from galbot_torso_control import fresh_feedback
 
 
-POSE_STEP_SECONDS = 0.10
+POSE_STEP_SECONDS = TRAVEL_SECONDS
 # Leave room for the IK solution's tracking error below the actual step ceiling.
 POSE_REQUEST_FRACTION = 0.90
 MAX_POSE_DELTA = 0.002
 MAX_ROTATION_DELTA = math.radians(0.5)
-ARM_UPDATE_NS = 50_000_000
+ARM_UPDATE_NS = 40_000_000
 GRIPPER_STEP_SECONDS = 0.25
 GRIPPER_MAX_STEP_M = 0.0025
 GRIPPER_UPDATE_NS = 50_000_000
@@ -50,6 +51,9 @@ MAX_OTHER_JOINT_DRIFT_RAD = 0.002
 MAX_SELECTED_JOINT_DRIFT_RAD = 0.003
 FK_POSITION_ERROR_M = 0.0008
 FK_ROTATION_ERROR_RAD = math.radians(0.3)
+INACTIVE_TRANSLATION_M = 0.00015
+INACTIVE_ROTATION_RAD = math.radians(0.05)
+WAYPOINT_DIRECTION_NOISE = (0.000001, math.radians(0.001))
 
 
 class ArmPlanRejected(RuntimeError):
@@ -170,14 +174,19 @@ def verify_pose_delta(first, second, max_translation, max_rotation, error):
         raise ArmPlanRejected(error)
 
 
-def verify_candidate_pose(pose, desired):
-    """Validate a candidate FK, normalize its quaternion and require agreement with the intent."""
+def _normalized_fk(pose):
+    """Validate and normalize a finite position and quaternion returned by native FK."""
     if len(pose) != 7 or not all(math.isfinite(value) for value in pose):
         raise RuntimeError("手臂候选正解位姿不完整")
     norm = math.hypot(*pose[3:])
     if not 0.99 <= norm <= 1.01:
         raise RuntimeError("手臂候选正解姿态未归一化")
-    normalized = (*pose[:3], *(value / norm for value in pose[3:]))
+    return (*pose[:3], *(value / norm for value in pose[3:]))
+
+
+def verify_candidate_pose(pose, desired):
+    """Require that the normalized native FK agrees with the intended TCP target."""
+    normalized = _normalized_fk(pose)
     verify_pose_delta(normalized, desired, FK_POSITION_ERROR_M, FK_ROTATION_ERROR_RAD,
                       "手臂逆解的正解校验超过位姿误差限制")
     return normalized
@@ -187,6 +196,66 @@ def verify_actual_pose_step(candidate, current):
     """Enforce the hard Cartesian step against a real TCP measurement."""
     verify_pose_delta(candidate, current, MAX_POSE_DELTA, MAX_ROTATION_DELTA,
                       "手臂候选末端相对实测位姿超过单步范围")
+
+
+def _tcp_delta(before, after):
+    """Return base-frame displacement and shortest local rotation vectors between two poses."""
+    x, y, z, w = before[3:]
+    a, b, c, d = after[3:]
+    relative = (w * a - x * d - y * c + z * b, w * b + x * c - y * d - z * a,
+                w * c - x * b + y * a - z * d)
+    scalar = x * a + y * b + z * c + w * d
+    norm = math.hypot(*relative)
+    factor = math.copysign(2.0 * math.atan2(norm, abs(scalar)) / norm, scalar) if norm else 0.0
+    return (tuple(new - old for old, new in zip(before[:3], after[:3])),
+            tuple(axis * factor for axis in relative))
+
+
+def _verify_tcp_intent(before, after, rates):
+    """Reject opposite motion and measurable excursion in an uncommanded TCP component."""
+    for change, request, inactive in zip(_tcp_delta(before, after), rates,
+                                         (INACTIVE_TRANSLATION_M, INACTIVE_ROTATION_RAD)):
+        if any(request):
+            if sum(delta * command for delta, command in zip(change, request)) <= 0.0:
+                raise ArmPlanRejected("手臂实测正解方向与请求不一致")
+        elif math.hypot(*change) > inactive + 1e-9:
+            raise ArmPlanRejected("手臂未请求的末端分量发生漂移")
+
+
+def _rate_ratio(before, after, rates, duration):
+    """Compare actual model displacement and angle to the live request's timed budgets."""
+    inactive = (INACTIVE_TRANSLATION_M, INACTIVE_ROTATION_RAD)
+    result = 0.0
+    for change, request, tolerance in zip(_tcp_delta(before, after), rates, inactive):
+        speed = math.hypot(*request) or tolerance / TRAVEL_SECONDS
+        result = max(result, math.hypot(*change) / (speed * duration))
+    return result
+
+
+def _opposes_waypoint_request(before, after, rates):
+    """Ignore only a tiny projection error when checking each sampled TCP direction."""
+    for change, request, noise in zip(_tcp_delta(before, after), rates, WAYPOINT_DIRECTION_NOISE):
+        forward = sum(delta * speed for delta, speed in zip(change, request))
+        if forward < -noise * math.hypot(*request):
+            return True
+    return False
+
+
+def _timed_count(count, ratio):
+    """Scale peak speed by more 8 ms intervals while preserving a hard 200 ms horizon."""
+    needed = 1 + math.ceil((count - 1) * max(1.0, ratio) - 1e-8)
+    if needed > MAX_POINT_COUNT:
+        raise ArmPlanRejected("手臂实际末端速度超出有限轨迹时标")
+    return needed
+
+
+def _seam_pose(before, after, fraction):
+    """Interpolate between the two checked TCP sample poses adjacent to a live splice."""
+    sign = -1.0 if sum(a * b for a, b in zip(before[3:], after[3:])) < 0 else 1.0
+    xyz = tuple(a + (b - a) * fraction for a, b in zip(before[:3], after[:3]))
+    quaternion = tuple(a + (sign * b - a) * fraction for a, b in zip(before[3:], after[3:]))
+    norm = math.hypot(*quaternion)
+    return (*xyz, *(component / norm for component in quaternion))
 
 
 class IkPvtBackend:
@@ -205,7 +274,7 @@ class IkPvtBackend:
         self._active = ARM_NONE
         self._trajectories = {
             arm: ScopedJointTrajectory(robot, sdk, clock, side, f"{side}_pvt_ctrl",
-                                       WHOLE_BODY_NAMES[ARM_SLICES[arm]])
+                                       WHOLE_BODY_NAMES[ARM_SLICES[arm]], plan_ahead=True)
             for arm, side in SIDE_NAMES.items()
         }
         self._tool_history = {}
@@ -314,7 +383,55 @@ class IkPvtBackend:
             raise RuntimeError("手臂路径碰撞检查返回的数据无效")
         if any(collisions):
             raise ArmPlanRejected("手臂当前点、中点或目标点存在模型碰撞")
-        return target_joints, candidate_pose
+        return target_joints, candidate_pose, params
+
+    def _verified_path(self, arm, current, goal, target, params, rates, verify_current, *, replacing):
+        """FK-check the exact 8 ms command grid and try one finite retiming if necessary."""
+        origin = current.whole_body[ARM_SLICES[arm]]
+        count = _timed_count(POINT_COUNT, _rate_ratio(current.pose, target, rates, TRAVEL_SECONDS))
+        poses = {goal: target}
+        entry = 1.0 if replacing else None
+        for _ in range(2):
+            positions = joint_positions(origin, goal, entry=entry, point_count=count)
+            for sample in positions:
+                if sample not in poses:
+                    poses[sample] = self._fk_at(arm, current.whole_body, sample, params, verify_current)
+            path = tuple(poses[sample] for sample in positions)
+            ratio = self._path_rate_ratio(path, current.pose, rates)
+            if ratio <= 1.0 + 1e-8:
+                return CheckedPath(positions, path)
+            # A changed grid can reveal a steeper interval between the old sampled points.
+            count = min(MAX_POINT_COUNT, _timed_count(count, ratio) + 1)
+        raise ArmPlanRejected("手臂实际末端轨迹超过请求速度")
+
+    def _fk_at(self, arm, whole_body, joints, params, verify_current):
+        """Read-only forward kinematics for one selected-arm waypoint in the current body state."""
+        body = list(whole_body)
+        body[ARM_SLICES[arm]] = joints
+        state = self._robot_state(body)
+        frame = f"{SIDE_NAMES[arm]}_end_effector_mount_link"
+        pose = self._checked_query(
+            verify_current,
+            lambda: self._motion.forward_kinematics_by_state(frame, state, "base_link", params),
+            "手臂路点正解", params,
+        )
+        return _normalized_fk(pose)
+
+    @staticmethod
+    def _path_rate_ratio(path, measured, rates):
+        """Bound every modeled waypoint and all actual adjacent 8 ms displacement samples."""
+        for point in path:
+            verify_actual_pose_step(point, measured)
+            for delta, rate, limit in zip(_tcp_delta(measured, point), rates,
+                                          (INACTIVE_TRANSLATION_M, INACTIVE_ROTATION_RAD)):
+                if not any(rate) and math.hypot(*delta) > limit + 1e-9:
+                    raise ArmPlanRejected("手臂未请求的末端分量发生漂移")
+        peak = 0.0
+        for first, second in zip(path, path[1:]):
+            if _opposes_waypoint_request(first, second, rates):
+                raise ArmPlanRejected("手臂实际末端路点方向与请求不一致")
+            peak = max(peak, _rate_ratio(first, second, rates, POINT_SPACING_S))
+        return peak
 
     def _solve(self, side, arm, desired, initial, current, params, verify_current):
         """Retry at most once for no solution or an excessive step under the same deadline."""
@@ -346,14 +463,34 @@ class IkPvtBackend:
             xyz = (value - torso for value, torso in zip(pose[:3], current.torso_xyz))
             if math.hypot(*xyz) > MAX_TORSO_RADIUS_M:
                 raise ArmPlanRejected("手臂末端超出相对躯干的工作范围")
-        joints, candidate_pose = self._plan(arm, current, target_pose, verify_current)
+        joints, candidate_pose, params = self._plan(arm, current, target_pose, verify_current)
+        rates = linear, angular
+        _verify_tcp_intent(current.pose, candidate_pose, rates)
         trajectory = self._trajectories[arm]
+        path = self._verified_path(arm, current, joints, candidate_pose, params, rates, verify_current,
+                                   replacing=trajectory.replacing)
         if self._active != arm:
             trajectory.acquire(verify_current)
             self._active = arm
             verify_current()
-        self._check_latest_start(arm, current, joints, candidate_pose, verify_current)
-        trajectory.send(current.whole_body[ARM_SLICES[arm]], joints, verify_current)
+        measured, latest_pose = self._check_latest_start(
+            arm, current, joints, candidate_pose, verify_current
+        )
+        _verify_tcp_intent(latest_pose, candidate_pose, rates)
+        for point in path.poses:
+            verify_actual_pose_step(point, latest_pose)
+        duration = TRAVEL_SECONDS * ((len(path.positions) - 1) / (POINT_COUNT - 1))
+        if _rate_ratio(latest_pose, candidate_pose, rates, duration) > 1.0 + 1e-8:
+            raise ArmPlanRejected("手臂最新实测末端已使轨迹超过请求速度")
+
+        def seam_safe(bracket, fraction, next_pose):
+            """Keep the first checked point within one period of the preceding TCP reference."""
+            reference = _seam_pose(*bracket, fraction)
+            return (not _opposes_waypoint_request(reference, next_pose, rates) and
+                    _rate_ratio(reference, next_pose, rates, POINT_SPACING_S) <= 1.0 + 1e-8)
+
+        trajectory.send(current.whole_body[ARM_SLICES[arm]], joints, verify_current,
+                        measured=measured, checked=path, seam_safe=seam_safe)
 
     def _check_latest_start(self, arm, current, joints, candidate_pose, verify_current):
         """Fail before submission if the collision-checked origin has drifted too far."""
@@ -371,6 +508,7 @@ class IkPvtBackend:
         if any(abs(goal - actual) > MAX_JOINT_STEP_RAD
                for goal, actual in zip(joints, latest[arm_slice])):
             raise ArmPlanRejected("手臂目标与最新实测关节的偏差超过单步范围")
+        return latest[arm_slice], latest_pose
 
     def _selected_joints(self, arm):
         """Read freshly measured positions for the exact arm allowed to receive a hold."""
@@ -506,10 +644,11 @@ class ArmController:
         """Read fresh pose and joint state, then send just one small owned target."""
         if self._pose_arm not in (ARM_NONE, command.arm):
             raise RuntimeError("切换手臂前必须撤销上一个末端目标")
+        started_ns = self._clock()
         if not self._backend.ready(command.arm, verify_current):
             return
         current = self._backend.read_pose(command.arm, verify_current)
-        self._next_pose_ns = self._clock() + ARM_UPDATE_NS
+        self._next_pose_ns = started_ns + ARM_UPDATE_NS
         verify_current()
         self._pose_arm = command.arm
         self._backend.send_pose(
