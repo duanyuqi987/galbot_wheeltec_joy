@@ -4,7 +4,7 @@ import math
 import time
 
 from galbot_joint_trajectory import TRAJECTORY_NS, TRAVEL_SECONDS, ScopedJointTrajectory
-from galbot_teleop_protocol import BODY_LIMITS, LEAN_LIMIT
+from galbot_teleop_protocol import BODY_LIMITS, LEAN_LIMIT, LOWER_LEAN_LIMIT
 
 SDK_MIN_HEIGHT = 0.96
 SDK_MAX_HEIGHT = 1.54
@@ -28,15 +28,20 @@ LEG_JOINTS = tuple(f"leg_joint{index}" for index in range(1, 6))
 LEG_HARD_LIMITS = (
     (0.0, 0.9374), (0.0, 2.5847), (0.0, 2.3262), (-1.5906, 1.5906), (-0.1645, 0.1645),
 )
-LEG_RATE_LIMITS = (0.0, 0.0, LEAN_LIMIT, BODY_LIMITS[1], 0.0)
+LEG_RATE_LIMITS = (0.0, LOWER_LEAN_LIMIT, LEAN_LIMIT, BODY_LIMITS[1], 0.0)
 LEAN_STEP_RAD = 0.010
 LEAN_FEEDBACK_NS = 100_000_000
 LEAN_PITCH_RAD = math.radians(5.0)
 LEAN_MARGIN_RAD = math.radians(0.25)
 LEAN_ROLL_RAD = math.radians(3.0)
+LEAN_SCOPES = ("lean", "lower_lean")
 HEIGHT_ANGLE_RAD = math.radians(1.0)
 HEIGHT_CURVE_TOLERANCE_RAD = 0.010
 HANDOVER_SPEED_RAD_S = 0.020
+LOWER_LEAN_OFFSET_RAD = 0.04
+LOWER_LEAN_HEIGHT_MARGIN_M = 0.004
+# 即使两个俯仰轴相互抵消，总俯仰的余量也不能被反复用于累计上轴偏移。
+UPPER_LEAN_OFFSET_RAD = LEAN_PITCH_RAD - LEAN_MARGIN_RAD + HEIGHT_CURVE_TOLERANCE_RAD
 
 
 def bounded_target(position, rate, lower, upper, max_step):
@@ -144,19 +149,25 @@ def leg_attitude(transform, wall_ns):
     return math.atan2(up_x, up_z), math.atan2(up_y, math.hypot(up_x, up_z))
 
 
-def lean_goal(positions, pitch, roll, rate):
-    """只增加或减小 q3，以剩余姿态余量和有限段峰速限制实测步幅。"""
+def lean_goal(positions, pitch, roll, rate, *, lower=False):
+    """在关节硬限、直立曲线偏移和实测姿态允许内，仅改变所选俯仰轴。"""
     if abs(roll) >= LEAN_ROLL_RAD:
         return positions
-    lower, upper = LEG_HARD_LIMITS[2]
-    q3 = positions[2]
-    direction = math.copysign(1.0, rate)
-    joint_room = upper - q3 if rate > 0.0 else q3 - lower
-    pitch_room = LEAN_PITCH_RAD - LEAN_MARGIN_RAD - pitch * direction
+    index = 1 if lower else 2
+    offset = LOWER_LEAN_OFFSET_RAD if lower else UPPER_LEAN_OFFSET_RAD
+    reference = (3.0 if lower else 2.0) * positions[0]
+    hard_min, hard_max = LEG_HARD_LIMITS[index]
+    angle = positions[index]
+    pitch_direction = math.copysign(1.0, rate)
+    joint_direction = -pitch_direction if lower else pitch_direction
+    # 标定两轴的前倾角符号相反，以独立的机身前倾语义检查余量。
+    joint_room = (min(hard_max, reference + offset) - angle if joint_direction > 0.0
+                  else angle - max(hard_min, reference - offset))
+    pitch_room = LEAN_PITCH_RAD - LEAN_MARGIN_RAD - pitch * pitch_direction
     step = min(LEAN_STEP_RAD, abs(rate) * TRAVEL_SECONDS, joint_room, pitch_room)
     if step <= 0.0:
         return positions
-    return (*positions[:2], q3 + direction * step, *positions[3:])
+    return (*positions[:index], angle + joint_direction * step, *positions[index + 1:])
 
 
 class TorsoController:
@@ -223,23 +234,35 @@ class TorsoController:
         return (max(abs(q2 - 3.0 * q1), abs(q3 - 2.0 * q1)) <= HEIGHT_CURVE_TOLERANCE_RAD and
                 max(abs(pitch), abs(roll)) <= HEIGHT_ANGLE_RAD)
 
-    def lean(self, rate, verify_current):
-        """以 BASE 独占俯仰速率沿 q3 前/后倾，零速只保持原作用域。"""
-        if self._pvt is None or not -LEAN_LIMIT <= rate <= LEAN_LIMIT:
+    def lean(self, rate, verify_current, *, lower=False):
+        """沿所选轴独占前后俯仰，归零时保持已有的俯仰目标。"""
+        limit = LOWER_LEAN_LIMIT if lower else LEAN_LIMIT
+        if self._pvt is None or not -limit <= rate <= limit:
             raise ValueError("腿部 PVT 俯仰未启用或超速")
         if not rate:
-            self._hold_pvt("lean")
+            if self._pvt_scope in LEAN_SCOPES:
+                self._hold_pvt()
             return
 
         def goal(positions):
-            """在每次实测五轴位置上计算方向匹配的 q3 单步。"""
+            """在每次实测五轴位置上计算已选轴的俯仰单步。"""
             pitch, roll = self._leg_attitude(verify_current)
-            return lean_goal(positions, pitch, roll, rate)
+            candidate = lean_goal(positions, pitch, roll, rate, lower=lower)
+            if lower and candidate != positions:
+                transform = self._leg_transform("head_base_link", verify_current)
+                height, _ = _height_feedback(transform, self._wall_clock(), LEAN_FEEDBACK_NS)
+                if not (SDK_MIN_HEIGHT + LOWER_LEAN_HEIGHT_MARGIN_M <= height <=
+                        SDK_MAX_HEIGHT - LOWER_LEAN_HEIGHT_MARGIN_M):
+                    return positions
+            return candidate
 
-        self._move_pvt("lean", goal, verify_current)
+        self._move_pvt("lower_lean" if lower else "lean", goal, verify_current)
 
     def _move_pvt(self, scope, goal_at, verify_current):
         """最多发送一个短段，等待执行结束，避免排队和超速拼接。"""
+        if self._pvt_scope not in (None, scope):
+            self._hold_pvt()
+            return
         if self._clock() < self._next_pvt_ns:
             return
         active = self._active_leg(verify_current)
@@ -506,7 +529,7 @@ class TorsoController:
 
     def stop(self, height=True, waist=True, lean=True):
         """撤销选中作用域，未发过目标的控制器不接受停止或 CLEAR。"""
-        if (self._pvt_scope == "waist" and waist) or (self._pvt_scope == "lean" and lean):
+        if (self._pvt_scope == "waist" and waist) or (self._pvt_scope in LEAN_SCOPES and lean):
             self._hold_pvt()
         height = height and self._height_active
         waist = waist and self._waist_active
