@@ -1198,9 +1198,10 @@ class ArmController:
         def verify_edge():
             """Preserve the original physical edge deadline until the finite path is published."""
             remaining = verify_current()
-            edge_remaining = (point_id + COMMAND_TIMEOUT_NS - self._clock()) / 1_000_000_000
-            if edge_remaining <= 0:
-                raise ArmSourceExpired("银河 SDK 发送前点按原始边沿已超时。")
+            age = self._clock() - point_id
+            if age < 0 or age >= COMMAND_TIMEOUT_NS:
+                raise ArmSourceExpired("银河 SDK 发送前点按原始边沿已超时或时间戳无效。")
+            edge_remaining = (COMMAND_TIMEOUT_NS - age) / 1_000_000_000
             return edge_remaining if remaining is None else min(remaining, edge_remaining)
 
         try:

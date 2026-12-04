@@ -1995,6 +1995,14 @@ class ArmPointTest(unittest.TestCase):
         self.move(1, verify_current=lambda: 0.25)
         self.assertEqual(self.robot.writes, [])
 
+    def test_first_seen_expired_edge_is_consumed_without_refreshing_its_permission(self):
+        self.move(1, edge_ns=self.now - 300_000_000, verify_current=lambda: 0.25)
+        self.move(1, verify_current=lambda: 0.25)
+        self.assertEqual(self.planner.calls, [])
+        self.assertEqual(self.robot.writes, [])
+        self.move(2, verify_current=lambda: 0.25)
+        self.assertEqual([op for op, *_ in self.robot.writes], ["switch", "trajectory"])
+
     def test_collision_and_uncommanded_interior_bow_reject_before_output(self):
         self.planner.collision_result[4] = True
         with self.assertRaisesRegex(arms.ArmPlanRejected, "碰撞"):
