@@ -977,7 +977,7 @@ class BridgeTest(unittest.TestCase):
                                + b"".join(raw_event(BUTTON | INITIAL, i, 0) for i in range(6)))
                     config = RuntimeConfig.from_env({"GALBOT_JOY_DEVICE_PATH": PATH,
                                                     "GALBOT_JOY_ARM_BACKEND": "ik_pvt"})
-                    source = StandaloneInput(config)
+                    source = StandaloneInput(config, arm_points=False)
 
                     def sample(*events):
                         """Decode original evdev-order events and marshal the actual source frame."""
@@ -1058,6 +1058,143 @@ class BridgeTest(unittest.TestCase):
                     bridge.serve_sdk(connection, session, lambda: now[0], arm_expiry_local=True)
                     self.assertEqual(writes,
                                      [("move", side), ("hold", side), ("move", side), ("hold", side)])
+
+    def test_raw_point_queue_accepts_new_edge_without_stopping_arm_and_cancels_only_the_tool(self):
+        """原始短拨和松扳机经过 v5 队列，真正松肩才完整保持当前臂。"""
+        from galbot_joy_device_guard import B_BUTTON, LB_BUTTON, X_BUTTON, Y_BUTTON
+        from test_galbot_standalone_input import StandaloneInputTest, shoulder, stick, tap
+
+        for side, selector in ((protocol.ARM_LEFT, X_BUTTON), (protocol.ARM_RIGHT, B_BUTTON)):
+            with self.subTest(side=side):
+                trace = StandaloneInputTest()
+                trace.configure(arm_points=True)
+                writes = []
+                point_ids = []
+
+                def packet(*events):
+                    """从真实 joydev 事件组装原始快照，并经父入口门禁打包。"""
+                    command = trace.step(*events)
+                    return protocol.pack(trace.now, command), command
+
+                class Arms:
+                    """Probe the receiver contract while an earlier authorized point is busy."""
+
+                    def __init__(self):
+                        """Start without arm or gripper ownership."""
+                        self.active = 0
+                        self.tool = False
+
+                    def prepare(self):
+                        """Leave initialization read-only."""
+
+                    def drive(self, command, verify_current, *, verify_tool=None):
+                        """During point preparation, receive a grip release and later point."""
+                        verify_current()
+                        if command.point_id and not self.active:
+                            release, centered = packet(stick(1, 0), stick(2, 1))
+                            later, second = packet(stick(4, -1))
+                            self.assert_kept_point(command, centered, second)
+                            point_ids.extend((command.point_id, second.point_id))
+                            connection.pending.extend((release, later))
+                            verify_current()
+                            self.active = command.point_id
+                            writes.append(("pose", command.arm, command.point_id))
+                        elif command.point_id and command.point_id != self.active:
+                            writes.append(("busy_drop", command.arm, command.point_id))
+                        if command.gripper:
+                            (verify_tool or verify_current)()
+                            self.tool = True
+                            writes.append(("grip", command.arm))
+                        else:
+                            self.stop_tool()
+
+                    @staticmethod
+                    def assert_kept_point(command, centered, second):
+                        """Verify center keeps authorization and the next legitimate edge is new."""
+                        if centered.point_id != command.point_id or second.point_id <= centered.point_id:
+                            raise AssertionError("point edge lost its original identifier")
+
+                    def stop_tool(self):
+                        """Freeze the current opening only, without affecting an active point."""
+                        if self.tool:
+                            writes.append(("tool_hold", side))
+                        self.tool = False
+
+                    def stop(self):
+                        """Hold the owned pose only for a real scoped interruption."""
+                        self.stop_tool()
+                        if self.active:
+                            writes.append(("pose_hold", side))
+                        self.active = 0
+
+                def frames():
+                    """Provide valid grip while LB is held, then a point and eventual LB release."""
+                    yield packet()[0]
+                    yield packet(tap(Y_BUTTON))[0]
+                    yield packet(tap(selector))[0]
+                    yield packet(shoulder(LB_BUTTON, 1), stick(2, -1))[0]
+                    yield packet(stick(1, 1))[0]
+                    # The regular transport advances after the dynamic drain has delivered the new id.
+                    yield packet(stick(4, 0), shoulder(LB_BUTTON, 0))[0]
+                    yield b""
+
+                connection = QueuedConnection(frames())
+                session = bridge.SdkSession(FakeRobot().sdk, clock=lambda: trace.now,
+                                            arm_factory=lambda *_: Arms(), log=lambda _: None)
+                bridge.serve_sdk(connection, session, lambda: trace.now, arm_expiry_local=True)
+                self.assertEqual(connection.sent, [protocol.SDK_READY])
+                self.assertEqual(writes, [("grip", side), ("pose", side, point_ids[0]),
+                                          ("tool_hold", side), ("busy_drop", side, point_ids[1]),
+                                          ("pose_hold", side)])
+
+    def test_expired_point_cannot_be_replayed_with_new_sample_time_after_release_batch(self):
+        """过期恢复批只解锁，回中后的后续新采样也不能续订已经被屏蔽的旧点。"""
+        now = [1_000]
+        writes = []
+        arm = protocol.ARM_LEFT
+
+        class Arms:
+            """Trace routed point identifiers at the actual child ingress."""
+
+            def prepare(self):
+                """Keep fake preparation read-only."""
+
+            def drive(self, command, verify_current):
+                """Record only writes authorized after queue and freshness checks."""
+                verify_current()
+                writes.append(command.point_id)
+
+            def stop(self):
+                """No physical hold for this ingress-only probe."""
+
+        def frames():
+            """Expire one point, release with a coalesced tap, then re-tap after the fence."""
+            zero = protocol.Command(1, protocol.MODE_ARM, arm, physical_neutral=True)
+            yield protocol.pack(now[0], zero)
+            now[0] += 50_000_000
+            point = replace(zero, enabled=True, physical_neutral=False, linear=(0.030, 0, 0),
+                            point_id=now[0])
+            yield protocol.pack(now[0], point)
+            now[0] += protocol.COMMAND_TIMEOUT_NS
+            yield protocol.pack(point.point_id + 1, point)
+            now[0] += 50_000_000
+            rearm = replace(zero, epoch=2)
+            zero_packet = protocol.pack(now[0], rearm)
+            now[0] += 50_000_000
+            frozen = replace(point, epoch=2, point_id=now[0])
+            connection.pending.append(protocol.pack(now[0], frozen))
+            yield zero_packet
+            now[0] += 50_000_000
+            yield protocol.pack(now[0], frozen)
+            now[0] += 50_000_000
+            yield protocol.pack(now[0], replace(frozen, point_id=now[0]))
+            yield b""
+
+        connection = QueuedConnection(frames())
+        session = bridge.SdkSession(FakeRobot().sdk, clock=lambda: now[0],
+                                    arm_factory=lambda *_: Arms(), log=lambda _: None)
+        bridge.serve_sdk(connection, session, lambda: now[0], arm_expiry_local=True)
+        self.assertEqual(writes, [50_001_000, 550_001_000])
 
     def test_idle_no_usb_cancels_without_rearming_or_restarting_transport(self):
         """取消心跳多次跨过 300 ms 仍待命，只有新鲜真零授权后才运动。"""

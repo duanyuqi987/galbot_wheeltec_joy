@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Route validated Galbot teleoperation commands to an independent G1 SDK worker."""
 
+from dataclasses import replace
 from importlib import import_module
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from galbot_arm_control import ArmController, ArmPlanRejected
+from galbot_arm_control import ArmController, ArmPlanRejected, ArmSourceExpired
 from galbot_head_control import HeadController
 from galbot_teleop_protocol import (
     COMMAND_TIMEOUT_NS, MODE_ARM, MODE_BASE, MODE_HEAD, MODE_LEAN, PACKET, SDK_READY, Command,
@@ -59,8 +60,8 @@ class ScopedCommandInterrupted(Exception):
     """Report queued revocation while a scoped command is being prepared."""
 
 
-class ArmSourceExpired(RuntimeError):
-    """Revoke one arm epoch whose original input expired while IPC stayed connected."""
+class ScopedToolInterrupted(Exception):
+    """Revoke only the moving tool while a valid discrete arm point remains authorized."""
 
 
 class SdkSession:
@@ -136,12 +137,15 @@ class SdkSession:
 
         arm = command.mode == MODE_ARM
 
-        def verify_current():
-            """Prioritize an already expired arm frame over buffered nonzero updates."""
+        def verify_current(*, tool=False):
+            """Check source freshness and apply queued tool cancellation only to tool writes."""
             if arm and deadline_exceeded(sent_ns, self._clock()):
                 self._require_current(sent_ns, arm=True)
-            check_pending()
-            return self._require_current(sent_ns, arm=arm)
+            tool_revoked = check_pending()
+            remaining = self._require_current(sent_ns, arm=arm)
+            if tool and tool_revoked:
+                raise ScopedToolInterrupted()
+            return remaining
 
         if command.mode == MODE_HEAD:
             self._arms.stop()
@@ -149,7 +153,15 @@ class SdkSession:
         else:
             if self._head is not None:
                 self._head.stop()
-            self._arms.drive(command, verify_current)
+            if command.point_id and command.gripper:
+                try:
+                    self._arms.drive(command, verify_current,
+                                     verify_tool=lambda: verify_current(tool=True))
+                except ScopedToolInterrupted:
+                    self._arms.stop_tool()
+                    command = replace(command, gripper=0.0)
+            else:
+                self._arms.drive(command, verify_current)
         # Later accepted commands can retain or add active components. Any release or
         # reversal of a previous component must pass through scoped stop first.
         self.accepted_scoped = command if command.moving else None
@@ -322,6 +334,7 @@ def check_scoped_queue(connection, buffered, scan, ready_ns, validate_command, d
         scan.add(sample_ns, command, live)
     if scan.scope_revoked:
         raise ScopedCommandInterrupted()
+    return scan.tool_revoked
 
 
 def apply_current_motion(session, connection, command, sample_ns, ready_ns, buffered,
@@ -447,7 +460,8 @@ def serve_sdk(connection, session, clock=time.monotonic_ns, *, validate_command=
                 arm_resume_after_ns = sample_ns
                 suppress_motion = True
             if (command.mode == MODE_ARM and command.moving and arm_resume_after_ns is not None and
-                    sample_ns <= arm_resume_after_ns):
+                    (sample_ns <= arm_resume_after_ns or
+                     (command.point_id and command.point_id <= arm_resume_after_ns))):
                 continue
             if command.mode == MODE_ARM and command.epoch == rejected_arm_epoch:
                 if command.enabled or command.moving:

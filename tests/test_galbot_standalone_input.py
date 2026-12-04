@@ -46,14 +46,15 @@ class StandaloneInputTest(unittest.TestCase):
         """默认同时启用头部与手臂，并从双肩松开状态开始。"""
         self.configure()
 
-    def configure(self, arm="ik_pvt", head="1", torso="0", *, hat=True, lb=0, rb=0, lean="0"):
+    def configure(self, arm="ik_pvt", head="1", torso="0", *, hat=True, lb=0, rb=0, lean="0",
+                  arm_points=False):
         """初始化配置、新接收器以及可控的单调和墙上时钟。"""
         config = RuntimeConfig.from_env({
             "GALBOT_JOY_DEVICE_PATH": PATH, "GALBOT_JOY_ARM_BACKEND": arm,
             "GALBOT_JOY_HEAD_ENABLED": head, "GALBOT_JOY_TORSO_ENABLED": torso,
             "GALBOT_JOY_LEAN_ENABLED": lean,
         })
-        self.runtime_input = StandaloneInput(config)
+        self.runtime_input = StandaloneInput(config, arm_points=arm_points)
         axes = (0, 0, -32767, 0, 0, -32767) + ((0, 0) if hat else ())
         self.raw = JoyState(len(axes), 6, check_hat_at_press=True)
         self.raw.ingest(
@@ -197,6 +198,73 @@ class StandaloneInputTest(unittest.TestCase):
         self.step(shoulder(LB_BUTTON, 1))
         command = self.step(stick(HAT_AXES[1], 1), stick(2, -1))
         self.assertEqual((command.mode, command.lean, command.gripper), (MODE_ARM, 0.0, 0.020))
+
+    def test_arm_point_threshold_latches_one_vector_until_observed_center_and_next_tap(self):
+        """约40%越阈只取一次真实时间，回中仍保活，下一次重新采方向。"""
+        self.configure(arm_points=True)
+        self.enter_arm(B_BUTTON)
+        below = self.step(shoulder(LB_BUTTON, 1), raw_event(AXIS, 1, -13_000))
+        self.assertEqual((below.point_id, below.moving), (0, False))
+        age = 19_000_000
+        point = self.step(raw_event(AXIS, 1, -13_120), raw_event(AXIS, 0, 7_000), age=age)
+        self.assertEqual(point.point_id, self.now - age)
+        self.assertGreater(point.linear[0], 0.0)
+        self.assertLess(point.linear[1], 0.0)
+        hold = self.step(stick(1, -1), stick(0, 1))
+        self.assertEqual((hold.point_id, hold.linear), (point.point_id, point.linear))
+        for _ in range(5):
+            self.assertEqual(self.step().point_id, point.point_id)
+        center = self.step(stick(1, 0), stick(0, 0))
+        self.assertEqual((center.point_id, center.linear), (point.point_id, point.linear))
+        new = self.step(stick(4, -1))
+        self.assertEqual(new.point_id, self.now)
+        self.assertGreater(new.point_id, point.point_id)
+        self.assertEqual(new.linear, (0.0, 0.0, -0.030))
+
+    def test_arm_point_layer_conflict_and_hidden_shoulder_release_need_full_neutral(self):
+        """零帧不能假装松肩，点按途中换层和采样内松开重按都要物理回中。"""
+        self.configure(arm_points=True)
+        self.enter_arm()
+        self.step(shoulder(LB_BUTTON, 1), shoulder(RB_BUTTON, 1))
+        self.assertFalse(self.step().moving)
+        rotation = self.step(stick(3, 1))
+        self.assertGreater(rotation.point_id, 0)
+        self.assertGreater(rotation.angular[0], 0)
+        revoked = self.step(shoulder(RB_BUTTON, 0))
+        self.assertEqual((revoked.point_id, revoked.moving, revoked.physical_neutral), (0, False, False))
+        self.assertGreater(revoked.epoch, rotation.epoch)
+        self.step(stick(3, 0))
+        self.assertFalse(self.step(stick(1, 1)).moving)
+        released = self.step(stick(1, 0), shoulder(LB_BUTTON, 0))
+        self.assertTrue(released.physical_neutral)
+        recovered = self.step(shoulder(LB_BUTTON, 1), stick(1, 1))
+        self.assertGreater(recovered.point_id, rotation.point_id)
+        hidden_edge = self.step(shoulder(LB_BUTTON, 0), shoulder(LB_BUTTON, 1))
+        self.assertGreater(hidden_edge.epoch, recovered.epoch)
+        self.assertEqual(hidden_edge.point_id, 0)
+        self.assertFalse(self.step(stick(1, 0)).moving)
+        self.assertFalse(self.step(stick(1, -1)).moving)
+
+    def test_point_preserves_gripper_sequences_but_hat_revokes_and_reset_cannot_replay(self):
+        """先扣扳机不能点按，先按LB可独立夹爪；帽键与新设备会话清掉旧点。"""
+        self.configure(arm_points=True)
+        self.enter_arm()
+        self.step(stick(2, -1))
+        grip_only = self.step(shoulder(LB_BUTTON, 1))
+        self.assertEqual((grip_only.point_id, grip_only.gripper), (0, 0.020))
+        self.assertFalse(self.step(stick(1, 1)).moving)
+        self.step(shoulder(LB_BUTTON, 0), stick(1, 0), stick(2, 1))
+        point = self.step(shoulder(LB_BUTTON, 1), stick(1, 1))
+        grip = self.step(stick(2, -1))
+        self.assertEqual((grip.point_id, grip.gripper), (point.point_id, 0.020))
+        both = self.step(stick(5, -1))
+        self.assertEqual((both.point_id, both.gripper), (point.point_id, 0.0))
+        kick = self.step(stick(HAT_AXES[1], 1))
+        self.assertEqual((kick.point_id, kick.moving), (0, False))
+        self.assertGreater(kick.epoch, point.epoch)
+        self.runtime_input.reset()
+        self.assertEqual((self.step().mode, self.previous.point_id), (MODE_BASE, 0))
+        self.assertFalse(self.previous.moving)
 
     def test_arm_normal_rates_scale_proportionally_outside_the_deadzone(self):
         """普通档平移和旋转保持死区外的线性比例，精细旋转仍为 1 度每秒。"""

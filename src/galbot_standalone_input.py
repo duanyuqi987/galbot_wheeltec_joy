@@ -14,6 +14,7 @@ from galbot_teleop_protocol import (
 )
 
 DEADZONE = 0.12
+POINT_TRIGGER = (0.40 - DEADZONE) / (1.0 - DEADZONE)
 FACE_MASK = sum(1 << button for button in FACE_BUTTONS)
 
 
@@ -126,10 +127,11 @@ class LeanInput:
 class ManipulatorInput:
     """解读已验证硬件的边沿与摇杆，生成互斥的 ARM、HEAD 指令。"""
 
-    def __init__(self, *, arm_enabled, head_enabled):
+    def __init__(self, *, arm_enabled, head_enabled, arm_points):
         """每次物理连接从 BASE、未选臂、普通档和无授权开始。"""
         self._arm_enabled = arm_enabled
         self._head_enabled = head_enabled
+        self._arm_points = arm_points
         self.mode = MODE_BASE
         self.arm = ARM_NONE
         self.precision = False
@@ -143,8 +145,15 @@ class ManipulatorInput:
         self._head_active = False
         self._head_locked = False
         self.physical_neutral = False
+        self._clear_point()
 
-    def consume(self, joy):
+    def _clear_point(self, rearm=False):
+        """撤销锁存方向，只有已合格的回中事件可以预备下一次触发。"""
+        self._point_id = 0
+        self._point_motion = (0.0, 0.0, 0.0)
+        self._point_ready = rearm
+
+    def consume(self, joy, sample_ns):
         """返回当前组选路和速度，以及是否必须在新 epoch 先发送零帧。"""
         inputs = Controls.from_snapshot(joy, self._head_enabled)
         self.physical_neutral = inputs.neutral
@@ -156,6 +165,7 @@ class ManipulatorInput:
                 and self._face_press(presses)):
             self._arm_ready = self._grip_ready = self.arm != ARM_NONE
             self._rotation = self._layer_pending = False
+            self._clear_point(rearm=self._arm_ready)
             return self._idle(), True
         if self.mode == MODE_BASE:
             return Command(), False
@@ -169,7 +179,7 @@ class ManipulatorInput:
         if self._head_enabled and inputs.rb and not inputs.lb:
             return self._enter_head(was_neutral and inputs.centered and
                                     not (lb_released or rb_released))
-        return self._arm(inputs, lb_released, rb_released, joy.lb_pressed_with_trigger)
+        return self._arm(inputs, lb_released, rb_released, joy.lb_pressed_with_trigger, sample_ns)
 
     def _edges(self, joy):
         """消耗原始代次，每个快照只认一个有资格的单次面键按下沿。"""
@@ -218,6 +228,7 @@ class ManipulatorInput:
     def _enter_head(self, qualified):
         """RB 从完全中立单独按下才进入 HEAD。其他 RB 持按需重新松开回中。"""
         self._arm_ready = self._grip_ready = self._rotation = self._layer_pending = False
+        self._clear_point()
         self._head_active = qualified
         self._head_locked = not qualified
         return (Command(mode=MODE_HEAD) if qualified else self._idle()), True
@@ -232,7 +243,7 @@ class ManipulatorInput:
         rates = tuple(axis * limit for axis, limit in zip(inputs.hat, HEAD_LIMITS))
         return Command(mode=MODE_HEAD, enabled=any(rates), head=rates), False
 
-    def _arm(self, inputs, lb_released, rb_released, lb_pressed_with_trigger):
+    def _arm(self, inputs, lb_released, rb_released, lb_pressed_with_trigger, sample_ns):
         """普通 LB 周期保留末端控制，扳机先按的周期单独处理夹爪。"""
         if self.arm == ARM_NONE:
             return self._idle(), lb_released or rb_released
@@ -243,6 +254,17 @@ class ManipulatorInput:
         rotation = inputs.lb and inputs.rb
         layer_changed = rotation != self._rotation or (rotation and rb_released)
         self._rotation = rotation
+        boundary = layer_changed or lb_released or rb_released
+        if self._arm_points and (self._arm_ready or self._point_id):
+            conflicted = inputs.lb and any(inputs.hat)
+            mixed_layer = layer_changed and inputs.lb and not inputs.centered
+            if conflicted or mixed_layer or (boundary and self._point_id and not inputs.neutral):
+                self._arm_ready = False
+                self._clear_point()
+                self._layer_pending = False
+                return self._idle(), True
+        if self._arm_points and (boundary or not inputs.lb):
+            self._clear_point(rearm=inputs.neutral)
         if not inputs.lb or lb_released:
             self._arm_ready = inputs.neutral
             self._layer_pending = False
@@ -251,12 +273,13 @@ class ManipulatorInput:
         elif self._layer_pending and inputs.centered:
             # 当前帧只提供新的零证据，下一帧才可动作。
             self._layer_pending = False
+            if self._arm_points and self._arm_ready:
+                self._point_ready = True
             return self._idle(), False
-        boundary = layer_changed or lb_released or rb_released
         if boundary or not inputs.lb or self._layer_pending:
             return self._idle(), boundary
         if self._arm_ready:
-            return self._arm_motion(inputs), False
+            return self._arm_motion(inputs, sample_ns), False
         if self._grip_ready and grip_centered:
             return Command(mode=MODE_ARM, arm=self.arm, enabled=True, precision=self.precision,
                            gripper=self._gripper_rate(inputs.triggers)), False
@@ -280,16 +303,25 @@ class ManipulatorInput:
         limit = GRIPPER_FINE_MPS if self.precision else GRIPPER_NORMAL_MPS
         return (lt - rt) * limit if not (lt and rt) else 0.0
 
-    def _arm_motion(self, inputs):
-        """按普通或精细档限制单臂 XYZ/RPY 合成速度，双扳机冲突时停止夹爪。"""
+    def _arm_motion(self, inputs, sample_ns):
+        """按当前映射生成方向；独立入口只捕获已获权的单次有效拨杆。"""
         left_x, left_y, right_x, right_y = inputs.sticks
-        fine = self.precision
-        linear_limit, angular_limit = ARM_FINE_LIMITS if fine else ARM_NORMAL_LIMITS
-        motion = (
-            {"angular": bounded((right_x, left_y, left_x), angular_limit)}
-            if self._rotation else
-            {"linear": bounded((left_y, left_x, right_y), linear_limit)}
-        )
-        return Command(mode=MODE_ARM, arm=self.arm, enabled=True, precision=fine,
+        linear_limit, angular_limit = ARM_FINE_LIMITS if self.precision else ARM_NORMAL_LIMITS
+        if self._rotation:
+            stick_vector, limit = (right_x, left_y, left_x), angular_limit
+        else:
+            stick_vector, limit = (left_y, left_x, right_y), linear_limit
+        motion = bounded(stick_vector, limit)
+        if self._arm_points:
+            if not any(inputs.sticks):
+                self._point_ready = True
+            elif self._point_ready and max(map(abs, stick_vector)) >= POINT_TRIGGER:
+                self._point_ready = False
+                self._point_id = sample_ns
+                self._point_motion = motion
+            motion = self._point_motion
+        return Command(mode=MODE_ARM, arm=self.arm, enabled=True, precision=self.precision,
                        rotation_mode=self._rotation, gripper=self._gripper_rate(inputs.triggers),
-                       **motion)
+                       linear=(0.0, 0.0, 0.0) if self._rotation else motion,
+                       angular=motion if self._rotation else (0.0, 0.0, 0.0),
+                       point_id=self._point_id)

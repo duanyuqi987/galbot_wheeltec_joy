@@ -1,6 +1,6 @@
 """Validation and versioned IPC for the Galbot teleoperation command."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import struct
 
@@ -8,7 +8,7 @@ import struct
 MODE_BASE, MODE_ARM, MODE_HEAD, MODE_LEAN = 0, 1, 2, 3
 ARM_NONE, ARM_LEFT, ARM_RIGHT = 0, 1, 2
 COMMAND_TIMEOUT_NS = 300_000_000
-SDK_READY = b"galbot-teleop-ready/arms-head-lean-4"
+SDK_READY = b"galbot-teleop-ready/arms-head-lean-5"
 ZERO2 = (0.0, 0.0)
 ZERO3 = (0.0, 0.0, 0.0)
 ZERO4 = (0.0, 0.0, 0.0, 0.0)
@@ -24,8 +24,8 @@ GRIPPER_FINE_MPS = 0.005
 ROS_GRIPPER_MAX_MPS = 0.010
 # Source monotonic time, epoch, mode/arm/enabled/rotation/precision,
 # then base X, waist, torso, base yaw, arm XYZ, arm RPY, gripper, head yaw/pitch, torso lean.
-# Flags distinguish source-authorized heartbeats and verified standalone physical neutral.
-PACKET = struct.Struct("!QQ7B14d")
+# Flags distinguish authorized source and physical neutral; the final uint64 identifies a point.
+PACKET = struct.Struct("!QQ7B14dQ")
 UINT64_MAX = (1 << 64) - 1
 
 
@@ -46,6 +46,7 @@ class Command:
     head: tuple = ZERO2
     lean: float = 0.0
     physical_neutral: bool = False
+    point_id: int = 0
 
     @property
     def scope(self):
@@ -72,6 +73,7 @@ class Command:
             self.epoch, self.mode, self.arm, self.enabled, self.rotation_mode, self.precision,
             tuple(values[:4]), tuple(values[4:7]), tuple(values[7:10]), values[10],
             tuple(values[11:13]), values[13], self.physical_neutral,
+            self.point_id if any(values[4:10]) else 0,
         )
 
 
@@ -90,6 +92,8 @@ def validate(command, *, legacy_ros=False):
     """Validate shared limits, using the original rate norms during ROS conversion."""
     if type(command.epoch) is not int or not 0 <= command.epoch <= UINT64_MAX:
         raise ValueError("遥控 epoch 超出范围")
+    if type(command.point_id) is not int or not 0 <= command.point_id <= UINT64_MAX:
+        raise ValueError("手臂点按编号超出范围")
     if (type(command.mode) is not int or command.mode not in (MODE_BASE, MODE_ARM, MODE_HEAD, MODE_LEAN) or
             type(command.arm) is not int or command.arm not in (ARM_NONE, ARM_LEFT, ARM_RIGHT)):
         raise ValueError("遥控模式或选臂无效")
@@ -103,6 +107,9 @@ def validate(command, *, legacy_ros=False):
         raise ValueError("遥控速度包含非有限数值")
     if command.physical_neutral and (command.mode != MODE_ARM or command.enabled or command.moving):
         raise ValueError("只有真实机械臂中立零帧可以标记物理回中")
+    if command.point_id and (legacy_ros or command.mode != MODE_ARM or not command.enabled or
+                             command.arm == ARM_NONE or not any((*command.linear, *command.angular))):
+        raise ValueError("点按必须来自已使能、选臂且方向有效的独立手臂指令")
     if not command.enabled and command.moving:
         raise ValueError("未使能的遥控指令包含运动")
     if command.mode == MODE_LEAN:
@@ -148,7 +155,7 @@ def _validate_head(command):
 
 def validate_ros_source(command):
     """Enforce original ROS arm and tool limits on the already validated SDK packet."""
-    if command.mode not in (MODE_BASE, MODE_ARM) or command.physical_neutral:
+    if command.mode not in (MODE_BASE, MODE_ARM) or command.physical_neutral or command.point_id:
         raise ValueError("ROS 遥控消息只支持底盘与手臂模式")
     linear_limit, angular_limit = ARM_FINE_LIMITS if command.precision else ROS_ARM_NORMAL_LIMITS
     if math.hypot(*command.linear) > linear_limit or math.hypot(*command.angular) > angular_limit:
@@ -183,17 +190,21 @@ def pack(sample_ns, command, live=True):
     """Encode qualified source time or an explicit cancel-only heartbeat."""
     return PACKET.pack(
         sample_ns, command.epoch, command.mode, command.arm, command.enabled,
-        command.rotation_mode, command.precision, live, command.physical_neutral, *command.speeds,
+        command.rotation_mode, command.precision, live, command.physical_neutral,
+        *command.speeds, command.point_id,
     )
 
 
 def unpack(packet):
     """Decode and revalidate the entire packet in the independent SDK process."""
-    sent_ns, epoch, mode, arm, enabled, rotation, precision, live, neutral, *values = PACKET.unpack(packet)
+    sent_ns, epoch, mode, arm, enabled, rotation, precision, live, neutral, *values, point_id = PACKET.unpack(packet)
     if any(flag not in (0, 1) for flag in (enabled, rotation, precision, live, neutral)):
         raise ValueError("SDK 遥控授权标志无效")
-    cmd = validate(Command(epoch, mode, arm, bool(enabled), bool(rotation), bool(precision),
-                           physical_neutral=bool(neutral)).with_speeds(values))
+    base = Command(epoch, mode, arm, bool(enabled), bool(rotation), bool(precision),
+                   physical_neutral=bool(neutral)).with_speeds(values)
+    cmd = validate(replace(base, point_id=point_id))
+    if point_id > sent_ns:
+        raise ValueError("手臂点按编号晚于原始采样")
     if not live and (sent_ns != 0 or cmd.enabled or cmd.physical_neutral):
         raise ValueError("仅取消的 SDK 心跳不能包含来源时间或授权")
     return sent_ns, cmd, bool(live)
@@ -205,8 +216,16 @@ def verify_order(previous, command):
         return
     if command.epoch < previous.epoch:
         raise ValueError("遥控 epoch 倒退")
-    if command.epoch == previous.epoch and command.scope != previous.scope:
+    if command.epoch != previous.epoch:
+        return
+    if command.scope != previous.scope:
         raise ValueError("遥控模式、选臂或姿态层变化时必须更新 epoch")
+    if previous.point_id and command.point_id:
+        if command.point_id < previous.point_id or command.precision != previous.precision:
+            raise ValueError("手臂点按编号倒退或未经重授权切换档位")
+        if (command.point_id == previous.point_id and
+                (command.linear, command.angular) != (previous.linear, previous.angular)):
+            raise ValueError("同一手臂点按编号的方向发生改变")
 
 
 def _crosses_motion_epoch(previous, command):
@@ -246,6 +265,8 @@ class PacketBatch:
         self.previous = previous
         self._active_command = active_command
         self.scope_revoked = False
+        self.tool_revoked = False
+        self._point_blocked = False
         self.latest = None
         self.zero_ns = None
         self.physical_neutral_ns = None
@@ -260,10 +281,18 @@ class PacketBatch:
         active = self._active_command
         if active is None:
             return False
-        return (not live or not command.enabled or command.epoch != active.epoch or
-                command.scope != active.scope or
-                any(before and (not after or (before < 0) != (after < 0))
-                    for before, after in zip(active.speeds, command.speeds)))
+        if (not live or not command.enabled or command.epoch != active.epoch or
+                command.scope != active.scope):
+            return True
+        if active.point_id:
+            if not command.point_id:
+                return True
+            before, after = active.gripper, command.gripper
+            if before and (not after or (before < 0) != (after < 0)):
+                self.tool_revoked = True
+            return False
+        return any(before and (not after or (before < 0) != (after < 0))
+                   for before, after in zip(active.speeds, command.speeds))
 
     def add(self, sample_ns, command, live):
         """Keep cancellation across epochs, plus zero axes across compatible BASE epochs."""
@@ -273,6 +302,7 @@ class PacketBatch:
             if _crosses_motion_epoch(self.previous, command):
                 self.crossed_scope_boundary = True
                 self.stopped = None
+                self._point_blocked = False
             self.zero_ns = None
             self.physical_neutral_ns = None
         self.previous = command
@@ -280,6 +310,8 @@ class PacketBatch:
             if self.last_sample_ns is not None and sample_ns < self.last_sample_ns:
                 raise ValueError("SDK 遥控采样时间倒退")
             self.last_sample_ns = sample_ns
+            if command.mode == MODE_ARM and not command.point_id:
+                self._point_blocked = True
             if command.mode == MODE_ARM and command.moving and self.oldest_arm_motion_ns is None:
                 self.oldest_arm_motion_ns = sample_ns
             if command.physical_neutral:
@@ -301,6 +333,11 @@ class PacketBatch:
         sample_ns, command = self.latest
         if self.cancel:
             return 0, command.stopped(), None, False, self.crossed_scope_boundary
-        speeds = tuple(0.0 if stopped else value
-                       for stopped, value in zip(self.stopped, command.speeds))
+        speeds = [0.0 if stopped else value
+                  for stopped, value in zip(self.stopped, command.speeds)]
+        if command.point_id:
+            # A point is indivisible. Per-axis zeroes from another point cannot bend its direction.
+            speeds[4:10] = (*ZERO3, *ZERO3) if self._point_blocked else command.speeds[4:10]
+        if self.tool_revoked:
+            speeds[10] = 0.0
         return sample_ns, command.with_speeds(speeds), self.zero_ns, True, self.crossed_scope_boundary

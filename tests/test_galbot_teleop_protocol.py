@@ -115,6 +115,50 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(protocol.unpack(protocol.pack(0, cmd.stopped(), False)),
                          (0, cmd.stopped(), False))
 
+    def test_point_wire_is_frozen_to_a_live_selected_arm_direction_and_original_edge(self):
+        """Only native enabled directions retain a positive timestamp id across fresh samples."""
+        point = protocol.Command(3, protocol.MODE_ARM, protocol.ARM_RIGHT, True,
+                                 linear=(0.01, -0.02, 0), point_id=100)
+        self.assertEqual(protocol.unpack(protocol.pack(150, point)), (150, point, True))
+        self.assertEqual(point.stopped().point_id, 0)
+        self.assertEqual(point.with_speeds((0.0,) * 14).point_id, 0)
+        with self.assertRaises(ValueError):
+            protocol.unpack(protocol.pack(99, point))
+        with self.assertRaises(ValueError):
+            protocol.unpack(protocol.pack(150, point, False))
+        for bad in (replace(point, enabled=False), replace(point, arm=protocol.ARM_NONE),
+                    replace(point, mode=protocol.MODE_BASE), replace(point, linear=(0, 0, 0)),
+                    replace(point, point_id=True), replace(point, point_id=-1)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                protocol.validate(bad)
+        with self.assertRaises(ValueError):
+            protocol.validate_ros_source(point)
+        with self.assertRaises(ValueError):
+            protocol.validate(point, legacy_ros=True)
+        for bad in (replace(point, point_id=99), replace(point, linear=(-0.01, 0, 0))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                protocol.verify_order(point, bad)
+
+    def test_packet_batch_treats_different_points_as_atomic_and_latches_the_tool_cancel(self):
+        """Direction changes between identifiers do not revoke pose or splice their vectors."""
+        first = protocol.Command(2, protocol.MODE_ARM, protocol.ARM_LEFT, True,
+                                 linear=(0.01, 0.0, 0.0), gripper=0.01, point_id=100)
+        newest = replace(first, linear=(0.0, -0.02, 0.01), gripper=-0.01, point_id=110)
+        batch = protocol.PacketBatch(first, first)
+        batch.add(100, first, True)
+        batch.add(110, newest, True)
+        batch.add(120, newest, True)
+        self.assertFalse(batch.scope_revoked)
+        self.assertTrue(batch.tool_revoked)
+        self.assertEqual(batch.result()[1], replace(newest, gripper=0.0))
+        release = replace(first.stopped(), epoch=3)
+        rebound = replace(newest, epoch=3, point_id=140)
+        batch.add(130, release, True)
+        batch.add(140, rebound, True)
+        self.assertTrue(batch.scope_revoked)
+        self.assertEqual((batch.result()[1].point_id, batch.result()[1].linear),
+                         (0, protocol.ZERO3))
+
     def test_physical_neutral_is_exclusive_to_live_standalone_arm_zero(self):
         """Forged physical release cannot enter ROS, cancel-only, or moving packets."""
         neutral = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, physical_neutral=True)
@@ -218,11 +262,11 @@ class ProtocolTest(unittest.TestCase):
     def test_head_wire_isolated_and_old_packets_rejected(self):
         """HEAD appends two bounded axes to the existing shape with a new handshake."""
         head = protocol.Command(12, protocol.MODE_HEAD, enabled=True, head=(0.12, -0.08))
-        self.assertEqual(protocol.PACKET.format, "!QQ7B14d")
+        self.assertEqual(protocol.PACKET.format, "!QQ7B14dQ")
         self.assertNotEqual(protocol.SDK_READY, b"galbot-teleop-ready/arms-1")
         self.assertEqual(protocol.unpack(protocol.pack(100, head)), (100, head, True))
         self.assertEqual(head.stopped().head, (0.0, 0.0))
-        for old_size in (1, 9, 25):
+        for old_size in (8, 9, 17, 33):
             with self.subTest(removed=old_size), self.assertRaises(struct.error):
                 protocol.unpack(protocol.pack(100, head)[:-old_size])
         invalid = (

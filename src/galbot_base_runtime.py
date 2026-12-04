@@ -140,9 +140,10 @@ class ShoulderInput:
 class StandaloneInput:
     """为底盘、躯干、手臂和头部共享原始采样时效与控制代次。"""
 
-    def __init__(self, config):
+    def __init__(self, config, *, arm_points=True):
         """新进程从未获使能的代次开始。"""
         self._config = config
+        self._arm_points = arm_points
         self.epoch = 0
         self.reset()
 
@@ -156,7 +157,8 @@ class StandaloneInput:
         config = self._config
         allow_arm = config.arm_backend == "ik_pvt"
         self._manipulator = (ManipulatorInput(arm_enabled=allow_arm,
-                                              head_enabled=config.head_enabled)
+                                              head_enabled=config.head_enabled,
+                                              arm_points=self._arm_points)
                              if allow_arm or config.head_enabled else None)
 
     def _reset_shoulders(self):
@@ -193,7 +195,7 @@ class StandaloneInput:
         sample_ns = self._fresh_sample(joy, now_ns, wall_ns)
         if self._manipulator is not None:
             previous_mode = self._manipulator.mode
-            command, boundary = self._manipulator.consume(joy)
+            command, boundary = self._manipulator.consume(joy, sample_ns)
             if boundary:
                 self.epoch += 1
             if self._manipulator.mode != previous_mode:
@@ -425,7 +427,7 @@ class Runtime:
         if self._worker is not None:
             self._worker.send(command, sample_ns or 0, sample_ns is not None)
             return
-        result = (command.mode, command.speeds)
+        result = (command.mode, command.point_id, command.speeds)
         if result != self._last_dry:
             self._last_dry = result
             self._log(dry_motion(command))
@@ -551,7 +553,8 @@ def dry_motion(command):
         vector = command.angular if command.rotation_mode else command.linear
         units = "rad/s" if command.rotation_mode else "m/s"
         x, y, z = vector
-        return (f"干运行 末端三轴 {x:.4f}，{y:.4f}，{z:.4f} {units}，"
+        prefix = f"干运行 点按 {command.point_id} 方向" if command.point_id else "干运行 末端三轴"
+        return (f"{prefix} {x:.4f}，{y:.4f}，{z:.4f} {units}，"
                 f"夹爪 {command.gripper:.4f} m/s")
     x, waist, height, yaw = command.body
     return (f"干运行 底盘前后 {x:.3f} m/s，转向 {yaw:.3f} rad/s，"
