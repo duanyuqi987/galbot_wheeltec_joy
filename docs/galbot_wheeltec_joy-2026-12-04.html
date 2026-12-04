@@ -125,4 +125,7 @@
 <p>按用户要求将 <code>118073200aada6bd5deafdeb8379a0136bf9a947</code> 切换为 <code>.191</code> 正式版本。归档 SHA-256 为 <code>7840b074ec8635c9f6659c5de46c6677e240b9e7f463a17546decc797ea33d59</code>。切换前用真实接收器确认肩键、摇杆、扳机和十字中立。17:30:43 启动 <code>/opt/galbot-joy/releases/sdk-lower-lean-11807320</code>，17:30:49 独立 SDK 及指定 USB 接收器就绪，默认进入底盘模式。</p>
 <p>复核主进程 1402663、SDK 子进程 1402675、服务自启且在线，自动重启计数为 0。现网单元和配置哈希与备份一致，10 个项目模块为字节码，项目源码文件计数为 0。上传暂存已清理。回退备份为 <code>/var/backups/galbot-joy-lower-lean-20261204-173015.I3yJNEaW</code>，对应 <code>9831d947</code>。</p>
 <p>从底盘模式按 LB＋十字左或右将分别前倾或后仰，控制 <code>leg_joint2</code>。现场由操作者验收新增方向与松肩后的停持。</p></section>
+<section><h2>2026-12-04 18:15:47　前后倾后的升降交接排查</h2>
+<p>现场反馈在 LB＋十字控制后直上直下失效。核对 <code>src/galbot_base_runtime.py</code> 的升降映射与 <code>src/galbot_torso_control.py</code> 的交接条件，并在 <code>.191</code> 只读检查。正式服务 <code>11807320</code> 在线，升降已启用。日志记录下轴俯仰后返回底盘模式。六份静止反馈显示前倾约 1.38°，<code>q2-3q1</code> 约 −0.0242 rad，<code>q3-2q1</code> 约 −0.0019 rad。前两项分别超过 1° 和 0.010 rad 的交接门槛，活动腿部控制器为 <code>leg_pvt_ctrl</code>。</p>
+<p>先用 LB＋十字右收回下轴的前倾，松开肩键并回中，再用 RB＋右摇杆上下请求升降。两根俯仰轴都移动过时需要分别恢复其联动位置。相关高度与俯仰回归通过。本轮补充<a href="../README.md">手柄说明</a>和问题台账，现场恢复效果由后续反馈确认。</p></section>
 </body></html>
