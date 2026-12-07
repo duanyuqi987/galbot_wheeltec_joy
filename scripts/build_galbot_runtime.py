@@ -15,6 +15,9 @@ import tempfile
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MODULES = (
+    "run",
+    "continuous_control",
+    "rolling_control",
     "galbot_base_runtime",
     "galbot_standalone_input",
     "galbot_joy_device_guard",

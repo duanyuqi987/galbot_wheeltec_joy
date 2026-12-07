@@ -2,6 +2,7 @@
 Description=Galbot G1 gamepad teleoperation without ROS
 Wants=network-online.target galbot_daemon.service galbot_svc_hpu_comm.service
 After=network-online.target galbot_daemon.service galbot_svc_hpu_comm.service launcher.service
+Conflicts=continue-lh.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -13,7 +14,7 @@ EnvironmentFile=/etc/default/galbot-joy
 RuntimeDirectory=galbot-joy
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=restart
-ExecStart=/usr/bin/python3 -E -s -B -u /opt/galbot-joy/current/lib/galbot_base_runtime.pyc
+ExecStart=/usr/bin/python3 -E -s -B -u /opt/galbot-joy/current/lib/run.pyc
 KillMode=control-group
 KillSignal=SIGINT
 TimeoutStopSec=22s

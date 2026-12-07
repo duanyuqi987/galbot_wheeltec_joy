@@ -1111,7 +1111,7 @@ def _load_calibrated_model():
     return load_kinematics(WHOLE_BODY_NAMES)
 
 
-def _configured_backend(robot, sdk, wall_clock, clock):
+def _configured_backend(robot, sdk, wall_clock, clock, *, backend_type=IkPvtBackend):
     """Enable collision-checked arm control only by explicit deployment selection."""
     name = os.environ.get("GALBOT_JOY_ARM_BACKEND", "disabled")
     if name == "disabled":
@@ -1122,16 +1122,18 @@ def _configured_backend(robot, sdk, wall_clock, clock):
     model = _load_calibrated_model()
     if model is None:
         raise RuntimeError("手臂标定模型加载失败")
-    return IkPvtBackend(robot, sdk, wall_clock, effort, clock=clock, model=model)
+    return backend_type(robot, sdk, wall_clock, effort, clock=clock, model=model)
 
 
 class ArmController:
     """Apply rate-limited non-accumulating pose and tool goals behind SDK ownership."""
 
     def __init__(self, robot, sdk, clock=time.monotonic_ns, wall_clock=time.time_ns,
-                 backend_factory=_configured_backend):
+                 backend_factory=_configured_backend, *, pose_update_ns=ARM_UPDATE_NS):
         """Initialize local arm control state without calling physical setters."""
         self._backend = backend_factory(robot, sdk, wall_clock, clock) if backend_factory else None
+        self._set_precision = getattr(self._backend, "set_precision", None)
+        self._pose_update_ns = pose_update_ns
         self._clock = clock
         self._pose_arm = ARM_NONE
         self._tool_arm = ARM_NONE
@@ -1222,9 +1224,11 @@ class ArmController:
         if self._pose_arm not in (ARM_NONE, command.arm):
             raise RuntimeError("切换手臂前必须撤销上一个末端目标")
         started_ns = self._clock()
+        if self._set_precision is not None:
+            self._set_precision(command.precision)
         if not self._backend.ready(command.arm, verify_current):
             return
-        self._next_pose_ns = started_ns + ARM_UPDATE_NS
+        self._next_pose_ns = started_ns + self._pose_update_ns
         try:
             current = self._backend.read_pose(command.arm, verify_current)
             verify_current()

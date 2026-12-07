@@ -17,11 +17,14 @@ import time
 from types import SimpleNamespace
 from typing import NamedTuple
 
+from galbot_arm_control import ArmController
 from galbot_base_bridge import (
     COMMAND_BATCH_LIMIT, SdkSession, SdkWorker, SourceClock, load_galbot_sdk, queued_packets,
     serve_sdk, stop_on_signal,
 )
-from galbot_joy_device_guard import BoundReceiver, LB_BUTTON, RB_BUTTON, STICK_AXES, joystick_path
+from galbot_joy_device_guard import (
+    BoundReceiver, LB_BUTTON, POLL_TIMEOUT_MS, RB_BUTTON, STICK_AXES, joystick_path,
+)
 from galbot_standalone_input import DEADZONE, LeanInput, ManipulatorInput, scale
 from galbot_teleop_protocol import (
     ARM_LEFT, ARM_NONE, ARM_RIGHT, BODY_LIMITS, COMMAND_TIMEOUT_NS, LEAN_LIMITS, MODE_ARM,
@@ -405,14 +408,16 @@ class Runtime:
 
     def __init__(self, config, worker, receiver_factory=None, *,
                  clock=time.monotonic_ns, wall_clock=time.time_ns, log=print,
-                 shutdown_requested=lambda: False):
+                 shutdown_requested=lambda: False, input_factory=StandaloneInput,
+                 poll_timeout_ms=POLL_TIMEOUT_MS, arm_tick_seconds=TICK_SECONDS):
         """注入设备和工厂以便干运行和自动回归不需要 ROS 或 SDK。"""
         self._config = config
         self._worker = worker
         self._receiver_factory = receiver_factory or partial(
             BoundReceiver, check_hat=config.arm_backend == "ik_pvt",
-            require_hat=config.head_enabled or config.lean_enabled,
+            require_hat=config.head_enabled or config.lean_enabled, poll_timeout_ms=poll_timeout_ms,
         )
+        self._arm_tick_seconds = arm_tick_seconds
         self._clock = clock
         self._wall_clock = wall_clock
         self._log = log
@@ -420,11 +425,16 @@ class Runtime:
         self._resources = ExitStack()
         self._receiver = None
         self._next_attempt_ns = 0
-        self._input = StandaloneInput(config)
+        self._input = input_factory(config)
         self._worker_ready = False
         self._wait_status = None
         self._last_dry = None
         self._last_route = None
+
+    @property
+    def tick_interval(self):
+        """只在机械臂作用域使用所选的采样周期，其余仍保持原定频率。"""
+        return self._arm_tick_seconds if self._input.route[0] == MODE_ARM else TICK_SECONDS
 
     def _report_route(self):
         """报告实际模式、选臂与档位。仅启用头部时用头部待命标识。"""
@@ -596,7 +606,7 @@ def journal(message):
     print(message, flush=True)
 
 
-def run_sdk_worker(fd):
+def run_sdk_worker(fd, *, arm_factory=ArmController):
     """接管继承的套接字，关闭父通道时由 SDK 明确停车。"""
     enabled = torso_enabled(os.environ)
     arm = arm_backend(os.environ)
@@ -611,13 +621,16 @@ def run_sdk_worker(fd):
             load_galbot_sdk, connected=lambda: not monitor.poll(0),
             log=lambda _: journal("银河 G1 SDK 已就绪"),
             torso_enabled=enabled, arm_backend=arm, head_enabled=head, lean_enabled=lean,
+            arm_factory=arm_factory,
         )
         serve_sdk(connection, session, validate_command=session.validate_command,
                   apply_body=session.apply_buffered_body if enabled else None, arm_expiry_local=True)
 
 
-def main(argv=None):
-    """区分公开底盘入口与内部工作进程，终止信号统一关闭控制。"""
+def main(argv=None, *, worker_path=None, input_factory=StandaloneInput,
+         arm_factory=ArmController, poll_timeout_ms=POLL_TIMEOUT_MS,
+         arm_tick_seconds=TICK_SECONDS, startup_message=None):
+    """让公开入口和继承套接字的子进程使用同一显式控制配置。"""
     parser = argparse.ArgumentParser(description="银河 G1 飞智手柄无 ROS 遥控")
     parser.add_argument("--dry-run", action="store_true", help="只显示速度，不连接 SDK")
     parser.add_argument("--sdk-worker", type=int, help=argparse.SUPPRESS)
@@ -626,9 +639,11 @@ def main(argv=None):
         if args.sdk_worker is not None:
             if args.dry_run:
                 parser.error("--dry-run 不能启动 SDK 子进程")
-            run_sdk_worker(args.sdk_worker)
+            run_sdk_worker(args.sdk_worker, arm_factory=arm_factory)
             return 0
         config = RuntimeConfig.from_env(os.environ)
+        if startup_message:
+            journal(startup_message)
         stopping = False
 
         def request_stop(_signum, _frame):
@@ -643,16 +658,19 @@ def main(argv=None):
             if not args.dry_run:
                 lock_control(resources)
                 worker = BaseOnlyWorker(
-                    worker_path=__file__, arm_backend=config.arm_backend,
+                    worker_path=__file__ if worker_path is None else worker_path,
+                    arm_backend=config.arm_backend,
                     head_enabled=config.head_enabled, torso_enabled=config.torso_enabled,
                     lean_enabled=config.lean_enabled,
                 )
                 resources.callback(worker.close)
-            runtime = Runtime(config, worker, log=journal, shutdown_requested=lambda: stopping)
+            runtime = Runtime(config, worker, log=journal, shutdown_requested=lambda: stopping,
+                              input_factory=input_factory, poll_timeout_ms=poll_timeout_ms,
+                              arm_tick_seconds=arm_tick_seconds)
             resources.callback(runtime.close)
             while not stopping:
                 runtime.tick()
-                time.sleep(TICK_SECONDS)
+                time.sleep(runtime.tick_interval)
     except KeyboardInterrupt:
         return 0
     except Exception as error:

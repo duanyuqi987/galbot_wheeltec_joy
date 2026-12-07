@@ -277,9 +277,9 @@ class JoyReader:
             )
 
 
-def wait_for_input(poller):
+def wait_for_input(poller, timeout_ms=POLL_TIMEOUT_MS):
     """在限定时间内等待输入，设备错误优先于同一轮已就绪的可读位。"""
-    events = poller.poll(POLL_TIMEOUT_MS)
+    events = poller.poll(timeout_ms)
     fault = select.POLLERR | select.POLLHUP | select.POLLNVAL
     if any(flags & fault for _, flags in events):
         raise RuntimeError("飞智接收器已断开")
@@ -290,7 +290,7 @@ class BoundReceiver:
     """保持唯一的设备身份和当前按键，拔出后交给 systemd 重新启动。"""
 
     def __init__(self, event_path, expected_name, resources, deadzone=0.12, *,
-                 check_hat=False, require_hat=False):
+                 check_hat=False, require_hat=False, poll_timeout_ms=POLL_TIMEOUT_MS):
         """只读打开两个 by-id 接口并验证设备名及相同的物理输入节点。"""
         self._paths = (event_path, joystick_path(event_path))
         self._fds = [self._open(path, resources) for path in self._paths]
@@ -310,7 +310,7 @@ class BoundReceiver:
         poller.register(joystick_fd, select.POLLIN)
         self._reader = JoyReader(
             JoyState(axes, buttons, deadzone, check_hat_at_press=check_hat or require_hat),
-            lambda: wait_for_input(poller),
+            lambda: wait_for_input(poller, poll_timeout_ms),
             lambda: os.read(joystick_fd, EVENT.size * 64),
         )
         # ExitStack 后入先出，确保读者退出后才关闭两个设备。
