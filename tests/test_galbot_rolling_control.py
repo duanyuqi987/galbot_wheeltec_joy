@@ -5,9 +5,11 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import galbot_arm_control as arm  # noqa: E402
+import galbot_joint_trajectory as native  # noqa: E402
 from galbot_teleop_protocol import ARM_NORMAL_LIMITS  # noqa: E402
 from rolling_control import Curve, DT, LEAD, LimitWindowUnavailable, RollingBackend, Timeline  # noqa: E402
 from test_galbot_arm_control import (LinearCalibratedModel, NativeArmRobot, NativePlanner,
@@ -265,6 +267,23 @@ class RollingPathTests(unittest.TestCase):
         with self.assertRaisesRegex(arm.ArmSourceExpired, "released"):
             self.send(verify=release)
         self.assertEqual(tuple(self.robot.writes), initial)
+
+    def test_tail_expiry_during_encoding_cannot_publish_the_old_anchor(self):
+        self.send()
+        end = self.backend._rolling[arm.ARM_LEFT].end
+        self.now = end - 0.002
+        encode = native._encode_path
+
+        def slow_encode(*args):
+            """Let the old trajectory expire after the replacement packet was built."""
+            packet = encode(*args)
+            self.now += 0.003
+            return packet
+
+        with patch.object(native, "_encode_path", side_effect=slow_encode):
+            with self.assertRaises(arm._ArmFrameUnverified):
+                self.send()
+        self.assertEqual(len(self.robot.batches), 1)
 
     def test_completed_tail_can_only_restart_at_a_new_measured_anchor(self):
         self.send()

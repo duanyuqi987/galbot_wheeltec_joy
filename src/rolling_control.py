@@ -517,7 +517,7 @@ class RollingBackend(arm.IkPvtBackend):
         old = previous if previous is not None and previous.end > started else None
         if previous is not None and old is None:
             self._require_owner(side, verify_source)
-        deadline = started + LEAD - DT - ENCODE_TIME if old is not None else None
+        deadline = min(old.end, started + LEAD - DT - ENCODE_TIME) if old is not None else None
         verify = self._planning_verifier(verify_source, deadline)
         try:
             timeline, curve, params = self.prepare_curve(side, current, linear, angular, verify)
