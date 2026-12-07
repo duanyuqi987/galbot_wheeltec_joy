@@ -18,7 +18,7 @@ LEAN_LIMIT = 0.04  # leg_joint3 radians per second
 LOWER_LEAN_LIMIT = 0.02  # leg_joint2 radians per second
 LEAN_LIMITS = {MODE_LEAN: LEAN_LIMIT, MODE_LEAN_LOWER: LOWER_LEAN_LIMIT}
 # Cartesian and rotation rate norms in m/s and rad/s.
-ARM_NORMAL_LIMITS = (0.035, math.radians(7.0))
+ARM_NORMAL_LIMITS = (0.030, math.radians(7.0))
 ARM_FINE_LIMITS = (0.005, math.radians(1.0))
 ROS_ARM_NORMAL_LIMITS = (0.020, math.radians(5.0))
 GRIPPER_NORMAL_MPS = 0.020

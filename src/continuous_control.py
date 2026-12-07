@@ -13,14 +13,14 @@ from galbot_joy_device_guard import LB_BUTTON
 from galbot_teleop_protocol import ARM_NONE, COMMAND_TIMEOUT_NS, MODE_ARM, validate
 
 
-VERSION = "continue-lh-v4-speed1-35mmps"
+VERSION = "continue-lh-v4"
 INPUT_PERIOD = 0.02
 POSE_UPDATE_NS = 20_000_000
 POLL_PERIOD_MS = 10
 MAX_FILTER_GAP_NS = 80_000_000
 LOG_INTERVAL_SECONDS = 5.0
 STARTUP_MESSAGE = (
-    VERSION + " 连续速度模式：按住 LB 拨杆持续移动；回中渐停，松肩立即撤销；原厂碰撞检查保留"
+    VERSION + " 仓库融合连续速度模式：按住 LB 拨杆持续移动；回中渐停，松肩立即撤销；原厂碰撞检查保留"
 )
 
 

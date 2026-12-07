@@ -118,7 +118,7 @@ class StandaloneInputTest(unittest.TestCase):
         self.enter_arm()
         moving = self.step(shoulder(LB_BUTTON, 1), stick(0, -1), stick(1, 1),
                            stick(4, 1), stick(2, -1))
-        self.assertAlmostEqual(math.hypot(*moving.linear), 0.035)
+        self.assertAlmostEqual(math.hypot(*moving.linear), 0.03)
         self.assertEqual(tuple(math.copysign(1, value) for value in moving.linear), (1, -1, 1))
         self.assertEqual(moving.gripper, 0.02)
         self.assertEqual(moving.body + moving.angular + moving.head, (0,) * 9)
@@ -273,7 +273,7 @@ class StandaloneInputTest(unittest.TestCase):
         new = self.step(stick(4, -1))
         self.assertEqual(new.point_id, self.now)
         self.assertGreater(new.point_id, point.point_id)
-        self.assertEqual(new.linear, (0.0, 0.0, -0.035))
+        self.assertEqual(new.linear, (0.0, 0.0, -0.030))
 
     def test_arm_point_can_switch_layer_with_lb_held_after_centering(self):
         """正常回中后加按或松开 RB 都撤销旧点，并允许同次 LB 下再次点拨。"""
@@ -351,7 +351,7 @@ class StandaloneInputTest(unittest.TestCase):
         half = raw_event(AXIS, 1, -16_384)
         scale = (16_384 / 32_767 - 0.12) / (1 - 0.12)
         linear = self.step(half)
-        self.assertAlmostEqual(linear.linear[0], 0.035 * scale)
+        self.assertAlmostEqual(linear.linear[0], 0.03 * scale)
         self.assertEqual(linear.linear[1:], (0.0, 0.0))
         self.assertFalse(self.step(shoulder(RB_BUTTON, 1)).moving)
         self.assertFalse(self.step(stick(1, 0)).moving)
@@ -401,7 +401,7 @@ class StandaloneInputTest(unittest.TestCase):
         self.assertFalse(self.step(shoulder(LB_BUTTON, 0)).moving)
         self.assertFalse(self.step(shoulder(LB_BUTTON, 1)).moving)
         self.step(shoulder(LB_BUTTON, 0), stick(5, 1))
-        self.assertEqual(self.step(shoulder(LB_BUTTON, 1), stick(1, 1)).linear[0], 0.035)
+        self.assertEqual(self.step(shoulder(LB_BUTTON, 1), stick(1, 1)).linear[0], 0.030)
 
     def test_centered_held_lb_recovers_only_the_gripper_after_a_preloaded_repress(self):
         """贴合实录末段：带 LT 松/重按 LB 后，保持 LB 回中，再换 RT 合拢。"""
@@ -463,7 +463,7 @@ class StandaloneInputTest(unittest.TestCase):
         self.assertFalse(self.step(stick(1, 0)).moving)
         self.assertFalse(self.step(stick(1, 1)).moving)
         self.step(shoulder(LB_BUTTON, 0), stick(1, 0))
-        self.assertEqual(self.step(shoulder(LB_BUTTON, 1), stick(1, 1)).linear[0], 0.035)
+        self.assertEqual(self.step(shoulder(LB_BUTTON, 1), stick(1, 1)).linear[0], 0.03)
 
     def test_fast_shoulder_releases_cannot_be_hidden_in_one_raw_read(self):
         """HEAD 和 ARM 在同批释放重按时均结束旧控制代次。"""
@@ -509,7 +509,7 @@ class StandaloneInputTest(unittest.TestCase):
         self.assertFalse(self.step(shoulder(RB_BUTTON, 1)).moving)
         self.assertEqual(self.previous.mode, MODE_ARM)
         self.step(shoulder(RB_BUTTON, 0))
-        self.assertEqual(self.step(shoulder(LB_BUTTON, 1), stick(1, 1)).linear[0], 0.035)
+        self.assertEqual(self.step(shoulder(LB_BUTTON, 1), stick(1, 1)).linear[0], 0.03)
 
     def test_stale_frame_rejected_and_reset_never_inherits_optional_scope(self):
         """源时限到期和断开重建后，旧选臂与持键不能自动开动。"""

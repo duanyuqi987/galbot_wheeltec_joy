@@ -69,7 +69,7 @@ class ContinuousInputTest(unittest.TestCase):
     """覆盖现场连续输入边界及同一父子入口配置。"""
 
     def test_both_arms_sustain_all_translation_directions_without_point_ids(self):
-        """两臂六向全行程连续速度都可达到 35 mm/s，不引入其他执行器。"""
+        """两臂六向全行程连续速度都可达到 30 mm/s，不引入其他执行器。"""
         for button, side in ((device.X_BUTTON, protocol.ARM_LEFT), (device.B_BUTTON, protocol.ARM_RIGHT)):
             for source_axis, target_axis in ((1, 0), (0, 1), (4, 2)):
                 for sign in (-1, 1):
@@ -78,8 +78,8 @@ class ContinuousInputTest(unittest.TestCase):
                         rig.select(button)
                         ramp = [rig.frame(shoulder(device.LB_BUTTON, 1), stick(source_axis, sign))]
                         ramp.extend(rig.frame() for _ in range(8))
-                        self.assertAlmostEqual(ramp[-1].linear[target_axis], sign * 0.035)
-                        self.assertTrue(all(abs(cmd.linear[target_axis]) <= 0.035 and
+                        self.assertAlmostEqual(ramp[-1].linear[target_axis], sign * 0.030)
+                        self.assertTrue(all(abs(cmd.linear[target_axis]) <= 0.030 and
                                             cmd.arm == side and not cmd.point_id and
                                             not any((*cmd.body, *cmd.angular)) for cmd in ramp))
 
@@ -115,7 +115,7 @@ class ContinuousInputTest(unittest.TestCase):
             same, stamp = rig.input.consume(snapshot, rig.now + age, rig.now + age)
             self.assertEqual((same, stamp), (first, rig.now))
         following = rig.frame()
-        self.assertAlmostEqual(following.linear[0], 0.035 * 4.0 / 27.0)
+        self.assertAlmostEqual(following.linear[0], 0.030 * 4.0 / 27.0)
         changed = rig.snapshot._replace(buttons=(0, 0, 0, 0, 0, 0))
         with self.assertRaisesRegex(RuntimeError, "同戳"):
             rig.input.consume(changed, rig.now, rig.now)
@@ -130,7 +130,7 @@ class ContinuousInputTest(unittest.TestCase):
 
     def test_fine_proportions_and_rotation_remain_separate(self):
         """精细仅限 5 mm/s 和 1°/s，普通姿态保持 7°/s。"""
-        for fine, x_limit, yaw_limit in ((False, 0.035, 7), (True, 0.005, 1)):
+        for fine, x_limit, yaw_limit in ((False, 0.030, 7), (True, 0.005, 1)):
             with self.subTest(fine=fine):
                 rig = InputTrace()
                 rig.select(fine=fine)
@@ -169,10 +169,10 @@ class ContinuousInputTest(unittest.TestCase):
         for _ in range(8):
             rig.frame()
         restarted = rig.frame(period=100_000_000)
-        self.assertAlmostEqual(restarted.linear[0], 0.035 / 27)
+        self.assertAlmostEqual(restarted.linear[0], 0.030 / 27)
         fir = continuous.VelocityFilter()
         for _ in range(8):
-            self.assertLessEqual(fir.update((0.035, 0, 0, 0, 0, 0))[0], 0.035)
+            self.assertLessEqual(fir.update((0.030, 0, 0, 0, 0, 0))[0], 0.030)
         with self.assertRaises(ValueError):
             fir.update((float("nan"),) * 6)
         self.assertEqual(fir.update((0, 0, 0, 0, 0, 0)), (0.0,) * 6)

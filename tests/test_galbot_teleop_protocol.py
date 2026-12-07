@@ -29,8 +29,8 @@ class ProtocolTest(unittest.TestCase):
         cases = (
             replace(quiet, mode=3), replace(quiet, arm=protocol.ARM_NONE),
             replace(quiet, epoch=-1), replace(quiet, body=(0.10, 0, 0, 0)),
-            replace(quiet, linear=(0.025, 0.025, 0)),
-            replace(quiet, linear=(0.035001, 0, 0)),
+            replace(quiet, linear=(0.022, 0.022, 0)),
+            replace(quiet, linear=(0.030001, 0, 0)),
             replace(quiet, linear=(0.006, 0, 0), precision=True),
             replace(quiet, angular=(0.001, 0, 0)),
             replace(quiet, linear=(0.001, 0, 0), rotation_mode=True),
@@ -75,7 +75,7 @@ class ProtocolTest(unittest.TestCase):
         """Faster TCP requests are native-only, including verification in the legacy worker."""
         zero = SimpleNamespace(x=0.0, y=0.0, z=0.0)
         for channel, native_cap, ros_cap, fine_cap in (
-                ("linear", 0.035, 0.020, 0.005),
+                ("linear", 0.030, 0.020, 0.005),
                 ("angular", math.radians(7), math.radians(5), math.radians(1))):
             with self.subTest(channel=channel):
                 msg = SimpleNamespace(epoch=2, mode=protocol.MODE_ARM, arm=protocol.ARM_RIGHT,
@@ -387,7 +387,7 @@ class ProtocolTest(unittest.TestCase):
     def test_hard_caps_remain_hard_when_source_rounds_over_boundary(self):
         """A representational overshoot is projected back, never passed to the SDK."""
         for channel, legacy, limit in (
-                ("linear", False, 0.035), ("linear", True, 0.02),
+                ("linear", False, 0.03), ("linear", True, 0.02),
                 ("angular", False, math.radians(7)), ("angular", True, math.radians(5))):
             with self.subTest(channel=channel, legacy=legacy):
                 rate = (limit * (1.0 + 4e-16), 0.0, 0.0)
