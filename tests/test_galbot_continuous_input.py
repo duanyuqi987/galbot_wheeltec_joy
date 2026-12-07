@@ -183,7 +183,9 @@ class ContinuousInputTest(unittest.TestCase):
         handlers = {}
         with patch.dict(os.environ, {"GALBOT_JOY_DEVICE_PATH": PATH}), patch.object(
                 runtime.signal, "signal", side_effect=handlers.__setitem__), patch.object(
-                runtime, "lock_control") as lock, patch.object(runtime, "BaseOnlyWorker") as worker,                 patch.object(runtime, "Runtime") as client, patch.object(runtime, "journal"),                 patch.object(runtime.time, "sleep",
+                runtime, "lock_control") as lock, patch.object(runtime, "BaseOnlyWorker") as worker, \
+                patch.object(runtime, "Runtime") as client, patch.object(runtime, "journal"), \
+                patch.object(runtime.time, "sleep",
                              side_effect=lambda *_: handlers[signal.SIGINT](None, None)):
             self.assertEqual(continuous.main([], worker_path=path), 0)
             lock.assert_called_once()
@@ -200,7 +202,8 @@ class ContinuousInputTest(unittest.TestCase):
 
     def test_run_py_dry_run_without_hardware_or_ros(self):
         """真实发布入口可启动待命、按原周期取消，并且不申请控制锁或加载 SDK。"""
-        path = Path(continuous.__file__).with_name("run.py")
+        module_path = Path(continuous.__file__)
+        path = module_path.with_name("run" + module_path.suffix)
         handlers = {}
         logs = []
 
@@ -234,7 +237,9 @@ class ContinuousInputTest(unittest.TestCase):
         factory = Mock(return_value=backend)
         now = [100_000_000]
         clock = lambda: now[0]
-        with patch.dict(sys.modules, {"rolling_control": SimpleNamespace(RollingBackend=factory)}),                 patch.dict(os.environ, {"GALBOT_JOY_ARM_BACKEND": "ik_pvt"}),                 patch.object(arm, "_load_calibrated_model", return_value=object()):
+        with patch.dict(sys.modules, {"rolling_control": SimpleNamespace(RollingBackend=factory)}), \
+                patch.dict(os.environ, {"GALBOT_JOY_ARM_BACKEND": "ik_pvt"}), \
+                patch.object(arm, "_load_calibrated_model", return_value=object()):
             controller = continuous._arm_controller(None, None, clock, clock)
         self.assertIsInstance(factory.call_args.kwargs["telemetry"], continuous.Telemetry)
         cmd = protocol.Command(1, protocol.MODE_ARM, protocol.ARM_LEFT, True,
