@@ -36,5 +36,18 @@
   </table>
   <p>包名为 <code>galbot-joy-runtime-dfeb7bfa.tar.gz</code>，构建提交 <code>dfeb7bfa048c0ac1dc9cc76edd28dd3b829c8312</code>，SHA-256 为 <code>99967c5eec9073dce64f7cbbbaae41f464ec5666b08f300e2f12dcdcaea3f18a</code>。确认真实 SDK 时延、实物运动、停距和抓握仍需现场试动。 <a href="../README.md">按键和使用说明</a></p>
 </section>
+<section>
+  <h2>2026-12-07 14:19:56　连续遥控源码学习注释</h2>
+  <p>在同事方案对应的三个文件中增加中文注释。<code>src/run.py</code> 说明启动入口与父子进程分工，<code>src/continuous_control.py</code> 说明摇杆速度滤波、采样时效、肩键授权和 SDK 后端装配，<code>src/rolling_control.py</code> 说明七轴逆解、预测续接、反馈匹配、碰撞与限位、过期处理和按组保持。</p>
+  <table>
+    <thead><tr><th>检查对象</th><th>方法</th><th>结果</th></tr></thead>
+    <tbody>
+      <tr><td>三份 Python 源码</td><td>CPython 3.8 对比基线 <code>361210f</code> 的语法树，并编译检查</td><td>逐文件语法树完全一致。差异为 78 行注释，<code>git diff --check</code> 通过。</td></tr>
+      <tr><td>公开启动入口</td><td><code>python -B src/run.py --help</code></td><td>正常显示帮助和干运行参数。</td></tr>
+      <tr><td>Windows 软件回归</td><td>CPython 3.8.10 执行 <code>unittest discover -s tests</code></td><td>319 项中 303 项通过，16 项 Linux 专属测试跳过。</td></tr>
+    </tbody>
+  </table>
+  <p>本次验收覆盖源码和软件回归。</p>
+</section>
 </body>
 </html>
