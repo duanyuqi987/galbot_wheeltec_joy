@@ -319,7 +319,7 @@ class RollingBackend(arm.IkPvtBackend):
 
     def _check_rates(self, linear, angular):
         """Reject invalid motion scope or speed before building a new packet."""
-        # 单帧必须是有效的纯平移或纯旋转，速度按普通档或精细档的模长限幅。
+        # 单帧必须是有效的纯平移或纯旋转，速度按普通档或精细档的模长校验，超限拒绝。
         # 普通档上限为 0.030 m/s 和 7°/s，精细档为 0.005 m/s 和 1°/s。
         # 标定模型缺失、数值异常或两类速度同时有值都不能规划。
         if (self._model is None or len(linear) != 3 or len(angular) != 3 or
@@ -389,7 +389,7 @@ class RollingBackend(arm.IkPvtBackend):
         """Intersect a common target scale against the full transition/cruise/brake joint margin."""
         # 在有限尾段检查距关节硬限 0.002 rad 的余量，起点已靠近边界时允许从起点退出。
         # 余量检查网格为 4 ms，随后仍按硬限检查。
-        # 全速不满足时所有关节共用目标速度比例，保持运动方向。
+        # 全速不满足时所有关节共用缩放比例，保留各目标关节速度的相对比例。
         full = Curve(anchor, q, v, acc, target)
         bounds = tuple((min(low + LIMIT_MARGIN, angle), max(high - LIMIT_MARGIN, angle))
                        for angle, (low, high) in zip(q, arm.ARM_LIMITS[side]))
@@ -495,7 +495,7 @@ class RollingBackend(arm.IkPvtBackend):
 
     def _check_nonselected(self, side, body, planning_body=None):
         """Invalidate an old or newly checked collision path if the other joints move."""
-        # 碰撞结果依赖全身姿态，其他关节相对已认证或本次规划快照变化时弃段。
+        # 碰撞结果依赖全身姿态，其他关节相对已认证或本次规划快照的偏移超过门槛时弃段。
         anchors = (self._certified_body.get(side), planning_body)
         if any(anchor is not None and self._other_joints_moved(side, anchor, body) for anchor in anchors):
             raise arm.ArmPlanRejected("碰撞检查使用的其他关节已改变，停止当前机械臂目标")

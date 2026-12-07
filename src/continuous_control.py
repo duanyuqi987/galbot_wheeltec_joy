@@ -13,7 +13,8 @@ from galbot_joy_device_guard import LB_BUTTON
 from galbot_teleop_protocol import ARM_NONE, COMMAND_TIMEOUT_NS, MODE_ARM, validate
 
 
-# 输入和机械臂规划按 20 ms 节拍运行，设备轮询等待上限为 10 ms。
+# ARM 场景的循环间隔配置和末端规划最短间隔均为 20 ms，BASE 为 50 ms。
+# 设备 poll 等待上限为 10 ms，实际循环还受处理耗时影响。
 # 时间戳以纳秒计，滤波连续采样间隔超过 80 ms 时从零重新积累。
 VERSION = "continue-lh-v4"
 INPUT_PERIOD = 0.02
@@ -79,7 +80,8 @@ class ContinuousInput(runtime.StandaloneInput):
     def consume(self, joy, now_ns, wall_ns):
         """用原始采样时间发送平滑速度，松肩和源异常立即清除滤波。"""
         # 原始快照同戳重读只复用结果，既不重复推进滤波，也不延长源时效。
-        # now_ns 是本机单调时钟，wall_ns 与设备时间戳处于墙钟域。
+        # now_ns 是本机单调时钟，wall_ns 是墙钟时间。
+        # joy.stamp_ns 是本机读线程写入的墙钟快照时间。
         try:
             if self._last_snapshot is not None and joy.stamp_ns == self._last_snapshot.stamp_ns:
                 if (joy != self._last_snapshot or
