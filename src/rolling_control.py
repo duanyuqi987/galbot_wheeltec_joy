@@ -409,6 +409,13 @@ class RollingBackend(arm.IkPvtBackend):
         old = self._rolling.get(side)
         self._check_nonselected(side, current.whole_body)
         self._tracking(side, current.whole_body, old, now)
+        if old is not None and old.end <= now:
+            # A stopped reference is no longer a valid moving splice. Wait until
+            # even the oldest possible matched feedback comes after its brake tail.
+            stamps = self._feedback_times.get(side, (now,) * 7)
+            if min(stamps) < old.end + TRACK_LAG:
+                raise FrameBudgetExpired("等待有限尾段结束后的选臂实测")
+            old = None
         part = arm.ARM_SLICES[side]
         timeline = old or Timeline(current.whole_body[part], now)
         anchor = now + LEAD
@@ -505,9 +512,12 @@ class RollingBackend(arm.IkPvtBackend):
         """Build, verify and publish at most one selected-arm batch from an original input."""
         self.ready(side, verify_source)
         self._check_rates(linear, angular)
-        old = self._rolling.get(side)
+        previous = self._rolling.get(side)
         started = self.now()
-        deadline = started + LEAD - DT - ENCODE_TIME if old is not None and old.end > started else None
+        old = previous if previous is not None and previous.end > started else None
+        if previous is not None and old is None:
+            self._require_owner(side, verify_source)
+        deadline = started + LEAD - DT - ENCODE_TIME if old is not None else None
         verify = self._planning_verifier(verify_source, deadline)
         try:
             timeline, curve, params = self.prepare_curve(side, current, linear, angular, verify)
@@ -528,7 +538,7 @@ class RollingBackend(arm.IkPvtBackend):
         if old is None:
             self._first_point(side, curve, current.whole_body, latest, params, verify)
         send_at = self.now()
-        if old is not None and old.end > send_at and send_at >= curve.stamp - DT:
+        if old is not None and send_at >= min(old.end, curve.stamp - DT):
             raise FrameBudgetExpired("原厂核验超过预测接续窗口，本帧未下发")
         if old is None:
             # Shift only a stationary curve whose absolute joint geometry already passed checks.

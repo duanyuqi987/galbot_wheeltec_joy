@@ -266,6 +266,29 @@ class RollingPathTests(unittest.TestCase):
             self.send(verify=release)
         self.assertEqual(tuple(self.robot.writes), initial)
 
+    def test_completed_tail_can_only_restart_at_a_new_measured_anchor(self):
+        self.send()
+        end = self.backend._rolling[arm.ARM_LEFT].end
+        self.now = end - 0.016
+        self.collision_delay = 0.025
+        with self.assertRaises(arm._ArmFrameUnverified):
+            self.send()
+        self.assertEqual(len(self.robot.batches), 1)
+        self.collision_delay = 0.0
+        self.robot.offsets["left_arm_joint1"] = 0.003
+        self.now = end + 0.05
+        with self.assertRaisesRegex(arm._ArmFrameUnverified, "尾段结束后"):
+            self.send()
+        self.assertEqual(len(self.robot.batches), 1)
+        self.now = end + 0.12
+        measured = self.robot.joint("left_arm_joint1")
+        self.send(rate=-ARM_NORMAL_LIMITS[0])
+        self.assertEqual(len(self.robot.batches), 2)
+        packet = self.robot.batches[-1][1]
+        self.assertEqual(packet.points[0].joint_command_vec[0].position, measured)
+        self.assertLess(packet.points[-1].joint_command_vec[0].position, measured)
+        self.assertEqual([op for op, *_ in self.robot.writes].count("switch"), 1)
+
     def test_branch_jump_retries_only_smaller_same_direction(self):
         original_solve = self.backend._solve_goal
         targets = []
