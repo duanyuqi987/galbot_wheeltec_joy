@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>银河 G1 手柄合并记录 · 2026-12-07</title>
+  <style>body{font:16px/1.6 system-ui,sans-serif;max-width:1050px;margin:32px auto;padding:0 20px;color:#182831}table{border-collapse:collapse;width:100%}th,td{border:1px solid #b7c4cc;padding:8px;text-align:left;vertical-align:top}th{background:#eff4f6}code{overflow-wrap:anywhere}</style>
+</head>
+<body>
+<h1>银河 G1 手柄合并记录</h1>
+<section>
+  <h2>2026-12-07 12:45:04　确定合并基准</h2>
+  <p>通过 SSH 只读检查 .191 上的 <code>/home/galbot/continue-lh/</code>。开始读取时运行 <code>v4-speed1-20261207-121534</code>。12:31 启动连续性试验版，12:37 现场服务切到 <code>v4-stable-20261207-114831</code>。对比这两份 v4 常规发布的三个入口源码，实际行为差别为普通档平移上限 35 与 30 mm/s。合并版的默认值跟随最终选中的稳定版。</p>
+  <p>现场 <code>vendor</code> 的十个模块逐个与本地 <code>9b54f8f8</code> 字节码发布包一致。稳定版 <code>continuous_control.py</code> SHA-256 为 <code>617b03f6c35d869e766d2908b4295cd1c93cc1bedd2e170863e61b911b98f795</code>，<code>rolling_control.py</code> 为 <code>20392168234150539f5bed8b157c3eefdcc04ffa25d942b195bdf49b9135f2d8</code>。原代码基线为 <code>c38513a</code>。</p>
+  <table>
+    <thead><tr><th>检查时间与对象</th><th>场景与方法</th><th>结果</th></tr></thead>
+    <tbody>
+      <tr><td>12:37 后选中版本</td><td>读取 <code>active-release</code>、systemd 状态和父子进程命令行</td><td><code>continue-lh.service</code> 已自启且运行。主进程及 SDK 子进程均执行 <code>v4-stable-20261207-114831/run.py</code>。旧 <code>galbot-joy.service</code> 已停用。</td></tr>
+      <tr><td>12:41–12:42 同事代码基准回放</td><td>使用原版 5 个测试模块、.191 本机标定模型及 SDK 内存替身</td><td>稳定版 38 项全部通过。35 mm/s 快照在原用例中有一项仍按 30 mm/s 断言，实测返回 35 mm/s。</td></tr>
+    </tbody>
+  </table>
+</section>
+<section>
+  <h2>2026-12-07 12:49:25　合并与运行包回归</h2>
+  <p>开发分支为 <code>codex/continue-lh</code>。<code>src/run.py</code> 启动输入进程及 SDK 子进程，<code>src/continuous_control.py</code> 负责手柄速度滤波、节拍和按臂诊断，<code>src/rolling_control.py</code> 负责标定逆解、轨迹续接和同组停持。原输入、桥接、躯干、底盘、头部和夹爪模块继续共用。旧点按入口和 ROS 入口可独立使用。</p>
+  <p>普通档为 30 mm/s 和 7°/s，精细档为 5 mm/s 和 1°/s。计划更新以 20 ms 为周期，正常续接在 48 ms 后衔接位置、速度和加速度，SDK 位置轨迹点间隔 8 ms。接管后以新鲜反馈复核首点，已知控权转移时退出本组控制。旧尾段在校验或编码中到期时撤销本帧，随后以新的实测位置起步。</p>
+  <table>
+    <thead><tr><th>时间和对象</th><th>入口与场景</th><th>验证结果</th></tr></thead>
+    <tbody>
+      <tr><td>12:46–12:48 标定回放</td><td>.191 标定 URDF、两臂姿态及 SDK 内存替身。覆盖普通和精细档的平移及腕部旋转，以及反馈延迟。</td><td>双臂 8 路均观察到同向推进和反向推进，点间速度均在档位上限内。第一帧需等待控制器切换后的新鲜实测。模拟 60 ms 反馈延迟时在约 60 ms 恢复发布，每组 80 帧中发出 76–77 包。</td></tr>
+      <tr><td>12:47–12:48 手柄和撤销</td><td>原始手柄输入到运行入口、私有协议和 SDK 替身。分别模拟松 LB、USB 拔出、输入过期及重新授权。</td><td>两臂控制均只保持所选关节组，夹爪维持原开度。按住肩键重连时无动作，回中重选后恢复。跨过零值的反向动作沿用原桥接的按组保持。</td></tr>
+      <tr><td>12:48 Windows CPython 3.8.10</td><td><code>unittest discover -s tests</code></td><td>319 项中 303 项通过，跳过 16 项 Linux 专属用例。</td></tr>
+      <tr><td>12:47–12:49 .191 Linux CPython 3.8.10</td><td>在临时目录对运行包、字节码测试和无硬件 SDK 的替身流程进行隔离回归。</td><td>首次 318 项通过，干运行测试因找固定 <code>run.py</code> 路径而失败。测试改为按实际入口后缀取文件。使用同一运行包复跑，319 项全部通过，临时目录已清理。</td></tr>
+      <tr><td>12:49 运行包和服务</td><td>核对两个字节码启动入口、归档白名单、版本和逐文件 SHA-256。复核线上进程与发布指针。</td><td>运行包内有 13 个 <code>.pyc</code>、配置和清单。正式服务继续运行同事的 <code>v4-stable-20261207-114831</code>，测试前后主进程 PID 均为 625348。</td></tr>
+    </tbody>
+  </table>
+  <p>包名为 <code>galbot-joy-runtime-dfeb7bfa.tar.gz</code>，构建提交 <code>dfeb7bfa048c0ac1dc9cc76edd28dd3b829c8312</code>，SHA-256 为 <code>99967c5eec9073dce64f7cbbbaae41f464ec5666b08f300e2f12dcdcaea3f18a</code>。确认真实 SDK 时延、实物运动、停距和抓握仍需现场试动。 <a href="../README.md">按键和使用说明</a></p>
+</section>
+</body>
+</html>
